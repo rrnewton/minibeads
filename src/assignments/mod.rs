@@ -15,6 +15,15 @@
 //! serializes claims, dependency edges, sequence assignment, and outbox
 //! admission, which is what makes those operations safe within one partition
 //! on one machine; cross-machine visibility still waits for a git push.
+//!
+//! Every stored struct and every event or outbox payload below carries a
+//! flattened `extra` map, because an unknown field from a known schema
+//! version has to survive a rewrite wherever it sits, and an event's hash
+//! has to cover it. Capturing only the envelope wasn't enough: the hash
+//! runs after deserialization, so a dropped nested field left the original
+//! hash verifying and the tamper invisible. The one level that can't carry
+//! them is the `kind`/`payload` wrapper serde builds for a tagged enum, and
+//! the readers refuse an unknown field there by name instead.
 
 mod fold;
 mod store;
@@ -504,13 +513,15 @@ pub fn transition_table_hash() -> String {
 /// Who acted. A lane names the stable place the work sits, the generation
 /// digest names one session in it, and the display name is for people only.
 /// Records never carry a raw token or session id.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Actor {
     pub registry: RegistryId,
     pub lane: LaneId,
     pub agent_generation_digest: GenerationDigest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl Actor {
@@ -520,6 +531,7 @@ impl Actor {
             lane: LaneId::parse(lane)?,
             agent_generation_digest: GenerationDigest::parse(digest)?,
             display_name: None,
+            extra: Map::new(),
         })
     }
     /// Identity ignores the display name, because names are presentation.
@@ -578,11 +590,13 @@ impl ExemptionKind {
 
 /// A lane allowed more than one active assignment, declared in config. The
 /// exemption is never inferred from a name.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LaneExemption {
     pub registry: RegistryId,
     pub lane: LaneId,
     pub kind: ExemptionKind,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl LaneExemption {
@@ -606,12 +620,14 @@ pub(crate) fn path_count_label(count: usize) -> String {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RetentionPolicy {
     /// Closed assignments stay until an explicit prune names a cutoff.
     pub closed: String,
     /// Slice 1 ships prune as a report only, and says so in its output.
     pub prune: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl Default for RetentionPolicy {
@@ -619,6 +635,7 @@ impl Default for RetentionPolicy {
         Self {
             closed: "explicit-prune".into(),
             prune: "report-only".into(),
+            extra: Map::new(),
         }
     }
 }
@@ -700,22 +717,26 @@ pub enum FreshSession {
     RevivalSameDeliverable,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DeliverableContinuation {
     pub deliverable_id: DeliverableId,
     pub previous_assignment_id: AssignmentId,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// A bounded writable set as policy data: path prefixes, an optional byte
 /// bound, and an optional lease end. Slice 1 enforces it by checking a path
 /// list and refusing the finish door, not by sandboxing a process.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WritableSet {
     pub prefixes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub byte_bound: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_until: Option<Timestamp>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// A relative path this prototype is willing to reason about lexically:
@@ -862,6 +883,8 @@ pub struct DispatchFacts {
     pub allocation_lease_until: Option<Timestamp>,
     #[serde(default)]
     pub dependencies: Vec<AssignmentId>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 fn default_role() -> String {
@@ -885,6 +908,7 @@ impl DispatchFacts {
             allocations: Vec::new(),
             allocation_lease_until: None,
             dependencies: Vec::new(),
+            extra: Map::new(),
         }
     }
     pub fn has_disk_declarations(&self) -> bool {
@@ -938,7 +962,7 @@ impl Claim {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Evidence {
     pub evidence_id: EvidenceId,
     pub kind: EvidenceKind,
@@ -948,16 +972,20 @@ pub struct Evidence {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<EvidenceId>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DeliverableHead {
     pub head: String,
     #[serde(default)]
     pub note: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Deliverable {
     pub deliverable_id: DeliverableId,
     #[serde(default)]
@@ -966,6 +994,8 @@ pub struct Deliverable {
     pub description: String,
     #[serde(default)]
     pub heads: Vec<DeliverableHead>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -995,11 +1025,13 @@ impl FromStr for MessagePurpose {
 /// A link to mail that lives elsewhere. Shared ids plus durable inboxes let a
 /// roster query join the two, and recovery replays the outbox without
 /// resending a message whose id is already linked.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LinkedMessage {
     pub inbox_id: InboxId,
     pub message_id: MessageId,
     pub purpose: MessagePurpose,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1013,7 +1045,7 @@ pub enum GuardStatus {
     NotApplicable,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Guard {
     pub name: String,
     pub status: GuardStatus,
@@ -1021,12 +1053,14 @@ pub struct Guard {
     pub holder: Option<String>,
     #[serde(default)]
     pub detail: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// What a worker claims at the finish door. Validation is pointers, not
 /// outcomes, because a pointer can be checked later and a claimed outcome
 /// can't.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct FinishRequest {
     #[serde(default)]
     pub deliverables: Vec<DeliverableId>,
@@ -1040,6 +1074,8 @@ pub struct FinishRequest {
     pub declared_outputs_collected: bool,
     #[serde(default)]
     pub summary: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1074,13 +1110,15 @@ impl fmt::Display for Reachability {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TimerPolicy {
     pub after_seconds: u64,
     pub action: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BlockedClaim {
     /// The named actor who can unblock this, not a vague dependency.
     pub actor_needed: String,
@@ -1090,17 +1128,21 @@ pub struct BlockedClaim {
     pub timer: Option<TimerPolicy>,
     #[serde(default)]
     pub summary: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WaitingClaim {
     pub event_id: WaitEventId,
     #[serde(default)]
     pub summary: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// The accepted or refused finish claim kept in history for one epoch.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FinishRecord {
     pub request: FinishRequest,
     pub guards: Vec<Guard>,
@@ -1116,85 +1158,129 @@ pub enum EventKind {
     Created {
         facts: Box<DispatchFacts>,
         task_ref_present_at_dispatch: bool,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     DependencyAdded {
         blocker: AssignmentId,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     DependencyRemoved {
         blocker: AssignmentId,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     Claimed {
         claim: Box<Claim>,
         to_state: Option<State>,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     ClaimRenewed {
         until: Timestamp,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     ClaimReleased {
         to_state: Option<State>,
         reason: String,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     ClaimTakenOver {
         claim: Box<Claim>,
         previous_generation: ClaimGeneration,
         previous_holder: Option<Box<Actor>>,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     StateChanged {
         from: State,
         to: State,
         reason: String,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     EvidenceAdded {
         evidence: Evidence,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     DeliverableAdded {
         deliverable: Deliverable,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     DeliverableHeadAdded {
         deliverable_id: DeliverableId,
         head: DeliverableHead,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     WritableSetChecked {
         paths: Vec<String>,
         violations: Vec<String>,
         byte_total: Option<u64>,
         passed: bool,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     FinishClaimed {
         request: FinishRequest,
         guards: Vec<Guard>,
         accepted: bool,
         refusals: Vec<String>,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     BlockedClaimed {
         claim: BlockedClaim,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     WaitingClaimed {
         claim: WaitingClaim,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     ConflictRecorded {
         name: String,
         detail: String,
         holder: Option<String>,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     MessageLinked {
         message: LinkedMessage,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     Reopened {
         reason: String,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     Closed {
         reason: String,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     Released {
         reason: String,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     Abandoned {
         reason: String,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     Recycled {
         removed: Vec<AllocationId>,
         kept: Vec<String>,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
 }
 
@@ -1248,9 +1334,10 @@ pub struct Event {
     pub transition_table_hash: String,
     pub event: EventKind,
     pub hash: String,
-    /// Unknown fields from a known schema version, captured so a rewrite
-    /// keeps them. Forbidden keys never land here, because the door refuses
-    /// them by name and the fold quarantines a hand-edited one.
+    /// Unknown envelope fields from a known schema version. Nested structs
+    /// and payloads each keep their own, and forbidden keys never land in
+    /// any of them, because the door refuses those by name and the fold
+    /// quarantines a hand-edited one at any depth.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -1266,19 +1353,78 @@ impl Event {
     }
 }
 
-/// Canonical SHA-256 of a JSON value without its `hash` field. `serde_json`
-/// keeps object keys sorted without the preserve-order feature, so the compact
-/// encoding is already canonical for our records.
+/// A JSON value rebuilt with object keys sorted at every depth.
+///
+/// This is the guard a Cargo.toml pin can't be. Cargo has no way to pin
+/// `serde_json`'s preserve_order feature off — feature unification means
+/// any future dependency could turn it on — so canonical order can't rest
+/// on whichever map serde_json happens to be built with. Sorting here
+/// gives the same bytes either way, and those bytes are the ones the
+/// sorted map already produced, so no existing hash moves.
+fn canonical_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = Map::new();
+            for key in keys {
+                out.insert(key.clone(), canonical_value(&map[key]));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical_value).collect()),
+        other => other.clone(),
+    }
+}
+
+/// The compact canonical encoding every hash and fingerprint covers.
+pub(crate) fn canonical_json(value: &Value) -> String {
+    serde_json::to_string(&canonical_value(value)).unwrap_or_default()
+}
+
+/// Canonical SHA-256 of a JSON value without its `hash` field. Unknown
+/// fields at any depth are still in the value when a stored record is
+/// re-serialized for this, which is what makes editing one break the hash.
 pub fn canonical_hash(value: &Value) -> String {
     let mut value = value.clone();
     if let Value::Object(map) = &mut value {
         map.remove("hash");
     }
-    sha256_hex(serde_json::to_string(&value).unwrap_or_default().as_bytes())
+    sha256_hex(canonical_json(&value).as_bytes())
 }
 
 pub(crate) fn fingerprint(value: &Value) -> String {
-    sha256_hex(serde_json::to_string(value).unwrap_or_default().as_bytes())
+    sha256_hex(canonical_json(value).as_bytes())
+}
+
+/// An unknown field beside `kind` and `payload`, if the wrapper carries one.
+///
+/// Serde's adjacently tagged enum has nowhere to put such a field, and
+/// `deny_unknown_fields` on the enum would refuse the payload's captured
+/// fields along with it, so the readers check the raw JSON at this one
+/// level and refuse by name. Everything inside the payload is captured.
+pub(crate) fn unknown_tag_field(value: &Value) -> Option<String> {
+    value.as_object().and_then(|map| {
+        let mut keys: Vec<&String> = map
+            .keys()
+            .filter(|key| key.as_str() != "kind" && key.as_str() != "payload")
+            .collect();
+        keys.sort();
+        keys.first().map(|key| (*key).clone())
+    })
+}
+
+/// Refuse a `kind`/`payload` wrapper carrying a field it can't keep.
+pub fn refuse_unknown_tag_fields(value: &Value, level: &str) -> Result<()> {
+    match unknown_tag_field(value) {
+        Some(key) => Err(conflict(
+            "unknown-field",
+            format!(
+                "{level} carries unknown field {key:?} beside `kind` and `payload`, and that wrapper is the one level that can't carry it through a rewrite; move it inside the payload, where unknown fields are captured, or use a schema version that defines it"
+            ),
+        )),
+        None => Ok(()),
+    }
 }
 
 const FORBIDDEN_KEYS: &[&str] = &[

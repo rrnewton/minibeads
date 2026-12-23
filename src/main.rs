@@ -1785,6 +1785,7 @@ fn lane_exemption(
         registry: assignments::RegistryId::parse(registry)?,
         lane: assignments::LaneId::parse(lane)?,
         kind,
+        extra: Default::default(),
     })
 }
 
@@ -1897,6 +1898,7 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                         .map(|deliverable_id| DeliverableContinuation {
                             deliverable_id,
                             previous_assignment_id: previous.clone(),
+                            extra: Default::default(),
                         })
                         .collect();
                 }
@@ -1907,6 +1909,7 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                         lease_until: writable_lease_until
                             .map(|t| Timestamp::parse(&t))
                             .transpose()?,
+                        extra: Default::default(),
                     });
                 }
                 facts.allocations = allocation;
@@ -2032,6 +2035,7 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                 reference,
                 text,
                 supersedes,
+                extra: Default::default(),
             };
             print_assignment(&store.add_evidence(&m, &id, evidence)?, json)
         }
@@ -2051,9 +2055,11 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                     .map(|head| DeliverableHead {
                         head,
                         note: String::new(),
+                        extra: Default::default(),
                     })
                     .into_iter()
                     .collect(),
+                extra: Default::default(),
             };
             print_assignment(
                 &store.add_deliverable(&assignment_mutation(&mutation)?, &id, deliverable)?,
@@ -2071,7 +2077,11 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                 &assignment_mutation(&mutation)?,
                 &id,
                 &deliverable,
-                DeliverableHead { head, note },
+                DeliverableHead {
+                    head,
+                    note,
+                    extra: Default::default(),
+                },
             )?,
             json,
         ),
@@ -2089,6 +2099,7 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                     inbox_id: InboxId::parse(&inbox)?,
                     message_id: MessageId::parse(&message)?,
                     purpose,
+                    extra: Default::default(),
                 },
             )?,
             json,
@@ -2128,18 +2139,18 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                     validation_refs,
                     declared_outputs_collected,
                     summary,
-                })?,
+                 extra: Default::default(), })?,
                 "blocked" => store.report_blocked(&m, &id, BlockedClaim {
                     actor_needed,
                     need,
                     reachability: reachability.unwrap_or(Reachability::Unknown),
                     timer: match (timer_after_seconds, timer_action) {
-                        (Some(after_seconds), Some(action)) => Some(TimerPolicy { after_seconds, action }),
+                        (Some(after_seconds), Some(action)) => Some(TimerPolicy { after_seconds, action , extra: Default::default(), }),
                         (None, None) => None,
                         _ => anyhow::bail!("a blocked timer needs both --timer-after-seconds and --timer-action"),
                     },
                     summary,
-                })?,
+                 extra: Default::default(), })?,
                 "waiting" => {
                     let Some(event_id) = event_id else {
                         anyhow::bail!("waiting needs --event-id naming a real external event");
@@ -2147,7 +2158,7 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                     store.report_waiting(&m, &id, WaitingClaim {
                         event_id: WaitEventId::parse(&event_id)?,
                         summary,
-                    })?
+                     extra: Default::default(), })?
                 }
                 other => anyhow::bail!("invalid report kind {other:?}; expected finished, blocked, or waiting"),
             };
@@ -2195,6 +2206,7 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                 let value: serde_json::Value =
                     serde_json::from_str(&action_json).context("--action-json isn't valid JSON")?;
                 refuse_forbidden_keys(&value)?;
+                refuse_unknown_tag_fields(&value, "--action-json")?;
                 let action: OfflineAction = serde_json::from_value(value)
                     .context("--action-json doesn't name a queueable intent")?;
                 let m = assignment_mutation(&mutation)?;

@@ -80,6 +80,7 @@ impl Fixture {
                     registry: RegistryId::parse("test-registry").unwrap(),
                     lane: LaneId::parse("coord").unwrap(),
                     kind: ExemptionKind::Coordinator,
+                    extra: Default::default(),
                 }],
             })
             .unwrap();
@@ -167,6 +168,7 @@ impl Fixture {
                     reference: String::new(),
                     text: text.to_owned(),
                     supersedes: None,
+                    extra: Default::default(),
                 },
             )
             .unwrap()
@@ -183,7 +185,9 @@ impl Fixture {
                     heads: vec![DeliverableHead {
                         head: "abc123".into(),
                         note: String::new(),
+                        extra: Default::default(),
                     }],
+                    extra: Default::default(),
                 },
             )
             .unwrap()
@@ -241,6 +245,7 @@ fn finish_request(deliverable: &str) -> FinishRequest {
         validation_refs: vec!["cargo test assignment".into()],
         declared_outputs_collected: true,
         summary: "did the thing".into(),
+        extra: Default::default(),
     }
 }
 
@@ -361,6 +366,7 @@ fn law02_newer_schema_refuses_by_name_and_unknown_fields_survive() {
                 reference: String::new(),
                 text: "x".into(),
                 supersedes: None,
+                extra: Default::default(),
             },
         )
         .unwrap_err()
@@ -480,6 +486,7 @@ fn law05_evidence_and_deliverables_only_grow_across_a_reopen() {
                 reference: String::new(),
                 text: "corrected".into(),
                 supersedes: Some(EvidenceId::parse("e1").unwrap()),
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -492,6 +499,7 @@ fn law05_evidence_and_deliverables_only_grow_across_a_reopen() {
             DeliverableHead {
                 head: "def456".into(),
                 note: "rebased".into(),
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -541,6 +549,7 @@ fn law06_superseded_generation_cant_move_and_expiry_is_contestable() {
             action: OfflineAction::State {
                 to: State::ReadyGate,
                 reason: "old session".into(),
+                extra: Default::default(),
             },
             extra: Default::default(),
         })
@@ -582,6 +591,7 @@ fn law07_illegal_sequence_is_a_named_conflict_with_last_legal_state() {
     event.claim_generation = view.claim_generation();
     event.event = EventKind::Closed {
         reason: "skipping the finish door".into(),
+        extra: Default::default(),
     };
     event.seal().unwrap();
     f.hand_write(&event);
@@ -603,7 +613,10 @@ fn law08_conflicts_are_named_and_timestamps_settle_nothing() {
     let mut cycle = f.craft(&events[0], "hand-cycle");
     cycle.assignment_id = id("a");
     cycle.recorded_at = at(999_999_999);
-    cycle.event = EventKind::DependencyAdded { blocker: id("b") };
+    cycle.event = EventKind::DependencyAdded {
+        blocker: id("b"),
+        extra: Default::default(),
+    };
     cycle.seal().unwrap();
     f.hand_write(&cycle);
     // Altered payload under an old hash, also from the future.
@@ -624,7 +637,9 @@ fn law08_conflicts_are_named_and_timestamps_settle_nothing() {
             reference: String::new(),
             text: "same sequence".into(),
             supersedes: None,
+            extra: Default::default(),
         },
+        extra: Default::default(),
     };
     duplicate.seal().unwrap();
     f.hand_write(&duplicate);
@@ -638,7 +653,9 @@ fn law08_conflicts_are_named_and_timestamps_settle_nothing() {
             reference: String::new(),
             text: "after a gap".into(),
             supersedes: None,
+            extra: Default::default(),
         },
+        extra: Default::default(),
     };
     gap.seal().unwrap();
     f.hand_write(&gap);
@@ -679,7 +696,10 @@ fn law09_offline_events_revalidate_and_offline_claims_refuse() {
         actor: worker2(),
         recorded_at: at(30),
         expected_claim_generation: None,
-        action: OfflineAction::Claim { lease_seconds: 60 },
+        action: OfflineAction::Claim {
+            lease_seconds: 60,
+            extra: Default::default(),
+        },
         extra: Default::default(),
     };
     let error = f.store.outbox_queue(claim).unwrap_err().to_string();
@@ -698,6 +718,7 @@ fn law09_offline_events_revalidate_and_offline_claims_refuse() {
                 reference: String::new(),
                 text: "written offline".into(),
                 supersedes: None,
+                extra: Default::default(),
             }),
             extra: Default::default(),
         })
@@ -737,6 +758,7 @@ fn law10_exact_round_trip_of_awkward_text_and_numeric_ids() {
                 reference: String::new(),
                 text: fenced.clone(),
                 supersedes: None,
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -749,6 +771,7 @@ fn law10_exact_round_trip_of_awkward_text_and_numeric_ids() {
                 kind: String::new(),
                 description: String::new(),
                 heads: Vec::new(),
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -809,6 +832,7 @@ fn law11_human_prose_untouched_and_init_on_a_store_with_issues() {
             prefixes: vec!["ext/minibeads".into()],
             byte_bound: None,
             lease_until: None,
+            extra: Default::default(),
         });
     });
     f.store.claim(&f.m(worker(), 20), &id("a"), 3_600).unwrap();
@@ -861,6 +885,7 @@ fn law12_unchanged_facts_write_nothing() {
                 inbox_id: InboxId::parse("inbox-1").unwrap(),
                 message_id: MessageId::parse("msg-1").unwrap(),
                 purpose: MessagePurpose::Brief,
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -884,6 +909,7 @@ fn law12_unchanged_facts_write_nothing() {
                 inbox_id: InboxId::parse("inbox-1").unwrap(),
                 message_id: MessageId::parse("msg-1").unwrap(),
                 purpose: MessagePurpose::Brief,
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -947,6 +973,7 @@ fn law13_partial_failure_leaves_a_readable_store_and_the_outbox_survives() {
                 reference: String::new(),
                 text: "waits".into(),
                 supersedes: None,
+                extra: Default::default(),
             }),
             extra: Default::default(),
         })
@@ -994,6 +1021,7 @@ fn opt_in_and_disk_declarations_are_optional_per_assignment() {
             prefixes: vec!["src".into()],
             byte_bound: Some(10),
             lease_until: None,
+            extra: Default::default(),
         });
     });
     assert_eq!(f.store.show(&id("plain")).unwrap().state, State::Finished);
@@ -1040,6 +1068,7 @@ fn finish_guards_children_writable_set_and_unverified_pointers() {
             prefixes: vec!["ext/minibeads".into()],
             byte_bound: Some(100),
             lease_until: None,
+            extra: Default::default(),
         });
     });
     f.store
@@ -1070,6 +1099,7 @@ fn finish_guards_children_writable_set_and_unverified_pointers() {
             WaitingClaim {
                 event_id: WaitEventId::parse("child-done-1").unwrap(),
                 summary: String::new(),
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -1159,6 +1189,7 @@ fn finish_guards_children_writable_set_and_unverified_pointers() {
                 reachability: Reachability::Unknown,
                 timer: None,
                 summary: String::new(),
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -1259,6 +1290,7 @@ fn recycle_plan_safety_and_recheck() {
                 kind: "code".into(),
                 description: String::new(),
                 heads: Vec::new(),
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -1400,8 +1432,10 @@ fn blocked_waiting_counters_and_prune_report_only() {
                 timer: Some(TimerPolicy {
                     after_seconds: 3_600,
                     action: "alarm the coordinator".into(),
+                    extra: Default::default(),
                 }),
                 summary: String::new(),
+                extra: Default::default(),
             },
         )
         .unwrap();
@@ -1448,6 +1482,7 @@ fn lane_exemption(registry: &str, lane: &str, kind: ExemptionKind) -> LaneExempt
         registry: RegistryId::parse(registry).unwrap(),
         lane: LaneId::parse(lane).unwrap(),
         kind,
+        extra: Default::default(),
     }
 }
 
@@ -1726,6 +1761,7 @@ fn note(evidence_id: &str, kind: &str, text: &str) -> Evidence {
         reference: String::new(),
         text: text.to_owned(),
         supersedes: None,
+        extra: Default::default(),
     }
 }
 
@@ -1735,6 +1771,7 @@ fn deliverable_record(deliverable: &str) -> Deliverable {
         kind: "code".into(),
         description: "the thing".into(),
         heads: Vec::new(),
+        extra: Default::default(),
     }
 }
 
@@ -1772,6 +1809,7 @@ impl Fixture {
                 prefixes: prefixes.iter().map(|p| (*p).to_owned()).collect(),
                 byte_bound,
                 lease_until: None,
+                extra: Default::default(),
             })
         });
     }
@@ -2150,6 +2188,7 @@ fn empty_and_absolute_writable_prefixes_are_refused_at_dispatch() {
             prefixes,
             byte_bound: Some(100),
             lease_until: None,
+            extra: Default::default(),
         });
         error_named(
             f.store.create(&f.m(coord(), 10), Some(id(name)), facts),
@@ -2227,7 +2266,7 @@ fn fold_names(folded: &FoldedStore) -> Vec<String> {
 }
 
 fn rewrite_evidence(event: &mut Event, evidence_id: &str, text: &str) {
-    let EventKind::EvidenceAdded { evidence } = &mut event.event else {
+    let EventKind::EvidenceAdded { evidence, .. } = &mut event.event else {
         panic!("expected an evidence event");
     };
     evidence.evidence_id = EvidenceId::parse(evidence_id).unwrap();
@@ -2593,7 +2632,7 @@ fn partial_recycle_records_what_went_and_what_stayed() {
         .unwrap()
         .into_iter()
         .find_map(|e| match e.event {
-            EventKind::Recycled { removed, kept } => Some((removed, kept)),
+            EventKind::Recycled { removed, kept, .. } => Some((removed, kept)),
             _ => None,
         })
         .expect("the partial removal is in the journal");
@@ -2624,7 +2663,9 @@ fn outbox_admits_a_head_queued_before_its_deliverable() {
                     head: DeliverableHead {
                         head: "def456".into(),
                         note: String::new(),
+                        extra: Default::default(),
                     },
+                    extra: Default::default(),
                 },
             ))
             .unwrap();
@@ -2875,6 +2916,7 @@ fn sequence_max_event(f: &Fixture, op: &str) -> Event {
     event.sequence = Some(Sequence(u64::MAX));
     event.event = EventKind::EvidenceAdded {
         evidence: note("e-max", "note", "at the ceiling"),
+        extra: Default::default(),
     };
     event
 }
@@ -3250,4 +3292,557 @@ fn check_writable_retry_returns_its_own_verdict() {
             .passed,
         "the latest check is still the latest"
     );
+}
+
+// Unknown fields at every stored level. The review found the envelope kept
+// and everything nested dropped, with the hash still verifying because it
+// ran after the drop.
+
+fn future(n: u64) -> serde_json::Value {
+    serde_json::json!({"n": n, "note": ["x", true, null], "deep": {"b": 1, "a": 2}})
+}
+
+fn event_file(f: &Fixture, name: &str, event: &Event) -> PathBuf {
+    f.store
+        .root()
+        .join("records")
+        .join(name)
+        .join("events")
+        .join(format!("{}.json", event.event_id))
+}
+
+/// Edit one stored event as raw JSON, the way a newer minor writer or a
+/// tamperer would, optionally resealing it with the canonical hash.
+fn edit_event_json(
+    f: &Fixture,
+    name: &str,
+    kind: &str,
+    reseal: bool,
+    change: impl FnOnce(&mut serde_json::Value),
+) -> Event {
+    let event = f
+        .store
+        .events(Some(&id(name)))
+        .unwrap()
+        .into_iter()
+        .find(|e| e.event.name() == kind)
+        .unwrap_or_else(|| panic!("no {kind} event on {name}"));
+    let path = event_file(f, name, &event);
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    change(&mut raw);
+    if reseal {
+        raw["hash"] = serde_json::json!(canonical_hash(&raw));
+    }
+    fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+    event
+}
+
+fn stored_event(f: &Fixture, name: &str, kind: &str) -> serde_json::Value {
+    let event = f
+        .store
+        .events(Some(&id(name)))
+        .unwrap()
+        .into_iter()
+        .find(|e| e.event.name() == kind)
+        .unwrap_or_else(|| panic!("no {kind} event on {name}"));
+    serde_json::to_value(event).unwrap()
+}
+
+#[test]
+fn nested_unknown_fields_survive_and_editing_one_breaks_the_hash() {
+    let f = Fixture::new();
+    f.dispatch_writable("a", &["out"], None);
+    f.store.claim(&f.m(worker(), 20), &id("a"), 3_600).unwrap();
+    f.write_work("out/real.txt", "real");
+    assert!(f.check(worker(), "a", 25, &["out/real.txt"]).passed);
+    f.evidence("a", "e1", "honest");
+    f.deliverable("a", "d1");
+    f.store
+        .link_message(
+            &f.held("a", worker(), 30),
+            &id("a"),
+            LinkedMessage {
+                inbox_id: InboxId::parse("inbox-1").unwrap(),
+                message_id: MessageId::parse("msg-1").unwrap(),
+                purpose: MessagePurpose::Brief,
+                extra: Default::default(),
+            },
+        )
+        .unwrap();
+
+    // A newer minor writer's fields, at every depth the journal has.
+    edit_event_json(&f, "a", "created", true, |raw| {
+        raw["future_top"] = future(1);
+        raw["actor"]["future_actor"] = future(2);
+        raw["event"]["payload"]["future_payload"] = future(3);
+        raw["event"]["payload"]["facts"]["future_facts"] = future(4);
+        raw["event"]["payload"]["facts"]["writable_set"]["future_writable"] = future(5);
+    });
+    edit_event_json(&f, "a", "claimed", true, |raw| {
+        raw["event"]["payload"]["future_payload"] = future(6);
+        raw["event"]["payload"]["claim"]["future_claim"] = future(7);
+        raw["event"]["payload"]["claim"]["holder"]["future_holder"] = future(8);
+    });
+    edit_event_json(&f, "a", "writable-set-checked", true, |raw| {
+        raw["event"]["payload"]["future_check"] = future(9);
+    });
+    edit_event_json(&f, "a", "evidence-added", true, |raw| {
+        raw["event"]["payload"]["evidence"]["future_evidence"] = future(10);
+    });
+    edit_event_json(&f, "a", "deliverable-added", true, |raw| {
+        raw["event"]["payload"]["deliverable"]["future_deliverable"] = future(11);
+        raw["event"]["payload"]["deliverable"]["heads"][0]["future_head"] = future(12);
+    });
+    edit_event_json(&f, "a", "message-linked", true, |raw| {
+        raw["event"]["payload"]["message"]["future_message"] = future(13);
+    });
+
+    // A later mutation repairs the claim projection from the journal, and
+    // the nested claim fields are in the projection it writes.
+    f.coord_evidence("a", "e2", "still here");
+    let view = f.store.show(&id("a")).unwrap();
+    assert_eq!(view.facts.extra["future_facts"], future(4));
+    assert_eq!(
+        view.facts.writable_set.as_ref().unwrap().extra["future_writable"],
+        future(5)
+    );
+    assert_eq!(view.evidence[0].extra["future_evidence"], future(10));
+    assert_eq!(view.deliverables[0].extra["future_deliverable"], future(11));
+    assert_eq!(
+        view.deliverables[0].heads[0].extra["future_head"],
+        future(12)
+    );
+    assert_eq!(view.messages[0].extra["future_message"], future(13));
+    let claim_file: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(f.store.root().join("claims/a.json")).unwrap())
+            .unwrap();
+    assert_eq!(claim_file["future_claim"], future(7));
+    assert_eq!(claim_file["holder"]["future_holder"], future(8));
+    let created = stored_event(&f, "a", "created");
+    assert_eq!(created["future_top"], future(1));
+    assert_eq!(created["actor"]["future_actor"], future(2));
+    assert_eq!(created["event"]["payload"]["future_payload"], future(3));
+    assert_eq!(
+        stored_event(&f, "a", "writable-set-checked")["event"]["payload"]["future_check"],
+        future(9)
+    );
+
+    // The finish door still opens over all of it, and its own nested fields
+    // ride the same way.
+    let outcome = f.finish("a", "d1");
+    assert!(outcome.accepted, "{}", outcome.projection);
+    edit_event_json(&f, "a", "finish-claimed", true, |raw| {
+        raw["event"]["payload"]["future_payload"] = future(14);
+        raw["event"]["payload"]["request"]["future_request"] = future(15);
+        raw["event"]["payload"]["guards"][0]["future_guard"] = future(16);
+    });
+    let view = f.store.show(&id("a")).unwrap();
+    let finish = view.finish.as_ref().unwrap();
+    assert_eq!(finish.request.extra["future_request"], future(15));
+    assert_eq!(finish.guards[0].extra["future_guard"], future(16));
+    assert_eq!(
+        stored_event(&f, "a", "finish-claimed")["event"]["payload"]["future_payload"],
+        future(14)
+    );
+
+    // Unknown fields arriving through the door aren't dropped either.
+    let view = f
+        .store
+        .create_from_json(
+            &f.m(coord(), 50),
+            Some(id("b")),
+            serde_json::json!({
+                "role": "worker",
+                "future_facts": future(17),
+                "writable_set": {"prefixes": ["out"], "future_writable": future(18)}
+            }),
+        )
+        .unwrap();
+    assert_eq!(view.facts.extra["future_facts"], future(17));
+    assert_eq!(
+        view.facts.writable_set.as_ref().unwrap().extra["future_writable"],
+        future(18)
+    );
+
+    // Tamper evidence, which is the half that used to fail silently: change
+    // a nested unknown field without resealing and the hash no longer
+    // verifies, so the fold quarantines the event by name.
+    edit_event_json(&f, "a", "created", false, |raw| {
+        raw["event"]["payload"]["facts"]["future_facts"]["n"] = serde_json::json!(999);
+    });
+    let names = conflict_names(&f);
+    assert!(
+        names.contains(&"altered-event-hash".to_owned()),
+        "{names:?}"
+    );
+    assert!(
+        f.store.show(&id("a")).is_err(),
+        "the tampered creation can't apply"
+    );
+}
+
+#[test]
+fn unknown_fields_round_trip_in_every_stored_struct_and_payload() {
+    fn round_trip<T: Serialize + serde::de::DeserializeOwned>(value: serde_json::Value) {
+        let typed: T = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(typed).unwrap(), value);
+    }
+    let actor = serde_json::json!({
+        "registry": "reg", "lane": "w1", "agent_generation_digest": "digest",
+        "display_name": "w1", "future": future(1)
+    });
+    round_trip::<Actor>(actor.clone());
+    round_trip::<LaneExemption>(serde_json::json!({
+        "registry": "reg", "lane": "coord", "kind": "coordinator", "future": future(2)
+    }));
+    round_trip::<RetentionPolicy>(serde_json::json!({
+        "closed": "explicit-prune", "prune": "report-only", "future": future(3)
+    }));
+    round_trip::<Config>(serde_json::json!({
+        "schema": "mb-assignment-config/1", "partition": "p1",
+        "created_at": "2026-12-23T12:00:00Z", "created_op": "op-1",
+        "retention": {"closed": "c", "prune": "p", "future": future(3)},
+        "transition_table_hash": "abc",
+        "lane_exemptions": [{"registry": "reg", "lane": "coord", "kind": "coordinator", "future": future(2)}],
+        "scratch_root": "assignments/scratch", "store_id": "store-1", "future": future(4)
+    }));
+    let facts = serde_json::json!({
+        "task_ref": "human-1", "partition": "p1", "role": "worker", "summary": "s",
+        "parent": "p0", "retention": "pinned", "standing": true,
+        "fresh_session": "revival-same-deliverable", "deliverables_owned": ["d1"],
+        "continued_deliverables": [{"deliverable_id": "d0", "previous_assignment_id": "a0", "future": future(5)}],
+        "writable_set": {"prefixes": ["out"], "byte_bound": 10,
+            "lease_until": "2026-12-23T12:00:00Z", "future": future(6)},
+        "allocations": ["scratch-a"], "allocation_lease_until": "2026-12-23T12:00:00Z",
+        "dependencies": ["a0"], "future": future(7)
+    });
+    round_trip::<DispatchFacts>(facts.clone());
+    let claim = serde_json::json!({
+        "schema": "mb-assignment-claim/1", "assignment_id": "a", "holder": actor,
+        "generation": 1, "claimed_at": "2026-12-23T12:00:00Z",
+        "until": "2026-12-23T13:00:00Z", "op_id": "op-1", "future": future(8)
+    });
+    round_trip::<Claim>(claim.clone());
+    let evidence = serde_json::json!({
+        "evidence_id": "e1", "kind": "note", "reference": "r", "text": "t",
+        "supersedes": "e0", "future": future(9)
+    });
+    let deliverable = serde_json::json!({
+        "deliverable_id": "d1", "kind": "code", "description": "d",
+        "heads": [{"head": "abc", "note": "n", "future": future(10)}], "future": future(11)
+    });
+    let message = serde_json::json!({
+        "inbox_id": "i1", "message_id": "m1", "purpose": "brief", "future": future(12)
+    });
+    let request = serde_json::json!({
+        "deliverables": ["d1"], "non_code_output": "x", "handoff_ref": "h.md",
+        "validation_refs": ["cargo test"], "declared_outputs_collected": true,
+        "summary": "s", "future": future(13)
+    });
+    let blocked = serde_json::json!({
+        "actor_needed": "coord", "need": "a decision", "reachability": "alive",
+        "timer": {"after_seconds": 60, "action": "alarm", "future": future(14)},
+        "summary": "s", "future": future(15)
+    });
+    let waiting = serde_json::json!({"event_id": "gate-1", "summary": "s", "future": future(16)});
+    round_trip::<Evidence>(evidence.clone());
+    round_trip::<Deliverable>(deliverable.clone());
+    round_trip::<LinkedMessage>(message.clone());
+    round_trip::<Guard>(serde_json::json!({
+        "name": "slot_audit", "status": "unverified", "holder": "wrkslots",
+        "detail": "d", "future": future(17)
+    }));
+    round_trip::<FinishRequest>(request.clone());
+    round_trip::<BlockedClaim>(blocked.clone());
+    round_trip::<WaitingClaim>(waiting.clone());
+
+    // Every event payload and every outbox action, each with a field this
+    // binary doesn't know.
+    let payloads = [
+        (
+            "created",
+            serde_json::json!({"facts": facts, "task_ref_present_at_dispatch": true}),
+        ),
+        ("dependency-added", serde_json::json!({"blocker": "b"})),
+        ("dependency-removed", serde_json::json!({"blocker": "b"})),
+        (
+            "claimed",
+            serde_json::json!({"claim": claim, "to_state": "working"}),
+        ),
+        (
+            "claim-renewed",
+            serde_json::json!({"until": "2026-12-23T13:00:00Z"}),
+        ),
+        (
+            "claim-released",
+            serde_json::json!({"to_state": "queued", "reason": "r"}),
+        ),
+        (
+            "claim-taken-over",
+            serde_json::json!({"claim": claim, "previous_generation": 1, "previous_holder": actor}),
+        ),
+        (
+            "state-changed",
+            serde_json::json!({"from": "working", "to": "ready-review", "reason": "r"}),
+        ),
+        ("evidence-added", serde_json::json!({"evidence": evidence})),
+        (
+            "deliverable-added",
+            serde_json::json!({"deliverable": deliverable}),
+        ),
+        (
+            "deliverable-head-added",
+            serde_json::json!({"deliverable_id": "d1", "head": {"head": "abc", "note": "n", "future": future(10)}}),
+        ),
+        (
+            "writable-set-checked",
+            serde_json::json!({"paths": ["out/a"], "violations": [], "byte_total": 3, "passed": true}),
+        ),
+        (
+            "finish-claimed",
+            serde_json::json!({"request": request, "guards": [{"name": "g", "status": "passed", "detail": "d", "future": future(17)}], "accepted": true, "refusals": []}),
+        ),
+        ("blocked-claimed", serde_json::json!({"claim": blocked})),
+        ("waiting-claimed", serde_json::json!({"claim": waiting})),
+        (
+            "conflict-recorded",
+            serde_json::json!({"name": "duplicate-claim", "detail": "d", "holder": "reg/w1"}),
+        ),
+        ("message-linked", serde_json::json!({"message": message})),
+        ("reopened", serde_json::json!({"reason": "r"})),
+        ("closed", serde_json::json!({"reason": "r"})),
+        ("released", serde_json::json!({"reason": "r"})),
+        ("abandoned", serde_json::json!({"reason": "r"})),
+        (
+            "recycled",
+            serde_json::json!({"removed": ["scratch-a"], "kept": []}),
+        ),
+    ];
+    for (index, (kind, mut payload)) in payloads.into_iter().enumerate() {
+        payload["future_payload"] = future(100 + index as u64);
+        round_trip::<EventKind>(serde_json::json!({"kind": kind, "payload": payload}));
+    }
+    let actions = [
+        ("evidence", evidence),
+        ("deliverable", deliverable),
+        (
+            "deliverable-head",
+            serde_json::json!({"deliverable_id": "d1", "head": {"head": "abc", "note": "n", "future": future(10)}, "future_payload": future(20)}),
+        ),
+        ("message", message),
+        (
+            "state",
+            serde_json::json!({"to": "ready-review", "reason": "r", "future_payload": future(21)}),
+        ),
+        (
+            "dependency-added",
+            serde_json::json!({"blocker": "b", "future_payload": future(22)}),
+        ),
+        (
+            "dependency-removed",
+            serde_json::json!({"blocker": "b", "future_payload": future(23)}),
+        ),
+        ("report-finished", request),
+        ("report-blocked", blocked),
+        ("report-waiting", waiting),
+        (
+            "claim",
+            serde_json::json!({"lease_seconds": 60, "future_payload": future(24)}),
+        ),
+    ];
+    for (kind, payload) in actions {
+        round_trip::<OfflineAction>(serde_json::json!({"kind": kind, "payload": payload}));
+    }
+}
+
+#[test]
+fn canonical_hash_sorts_keys_itself_and_keeps_the_old_bytes() {
+    // The vector is the compact sorted encoding the sorted serde_json map
+    // already produced, so sorting explicitly moves no existing hash. The
+    // same value written in the opposite order at every depth hashes the
+    // same, which is the property preserve_order would otherwise take away.
+    let one: serde_json::Value =
+        serde_json::from_str(r#"{"a":1,"z":{"a":2,"b":[3,{"w":2,"x":1}]}}"#).unwrap();
+    let other: serde_json::Value =
+        serde_json::from_str(r#"{"z":{"b":[3,{"x":1,"w":2}],"a":2},"a":1}"#).unwrap();
+    assert_eq!(
+        canonical_hash(&one),
+        "792c4b3fec0ff0c149d47aa79f23921c118073e9e23ce33a409e439e71602992"
+    );
+    assert_eq!(canonical_hash(&one), canonical_hash(&other));
+    assert_eq!(fingerprint(&one), fingerprint(&other));
+    assert_eq!(
+        canonical_json(&other),
+        r#"{"a":1,"z":{"a":2,"b":[3,{"w":2,"x":1}]}}"#
+    );
+}
+
+#[test]
+fn unknown_fields_survive_a_config_rewrite_and_an_outbox_flush() {
+    let f = Fixture::new();
+    // The config is the one stored record a later command really rewrites,
+    // so its nested fields have to ride through a re-init merge.
+    let config_path = f.store.root().join("config.json");
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    raw["future_top"] = future(1);
+    raw["retention"]["future_retention"] = future(2);
+    raw["lane_exemptions"][0]["future_lane"] = future(3);
+    fs::write(&config_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+    let outcome = f
+        .store
+        .init(init_request(
+            "p1",
+            500,
+            None,
+            vec![lane_exemption(
+                "test-registry",
+                "watch",
+                ExemptionKind::Standing,
+            )],
+        ))
+        .unwrap();
+    assert!(!outcome.added.is_empty());
+    let config = f.store.config().unwrap();
+    assert_eq!(config.extra["future_top"], future(1));
+    assert_eq!(config.retention.extra["future_retention"], future(2));
+    assert_eq!(config.lane_exemptions[0].extra["future_lane"], future(3));
+
+    // An intent becomes an event at flush, which is the other place fields
+    // could vanish — with the intent file, in this case. Envelope, actor,
+    // and payload fields all land on the event, and the fingerprint covers
+    // them, so an event without them can't acknowledge the intent.
+    f.working("a");
+    f.deliverable("a", "d1");
+    let mut who = worker();
+    who.extra.insert("future_actor".into(), future(4));
+    let mut queued = intent(
+        "op-state",
+        "a",
+        who,
+        30,
+        Some(1),
+        OfflineAction::State {
+            to: State::ReadyReview,
+            reason: "offline".into(),
+            extra: [("future_payload".to_owned(), future(5))]
+                .into_iter()
+                .collect(),
+        },
+    );
+    queued.extra.insert("future_top".into(), future(6));
+    f.store.outbox_queue(queued).unwrap();
+    let mut head = intent(
+        "op-head",
+        "a",
+        worker(),
+        31,
+        Some(1),
+        OfflineAction::DeliverableHead {
+            deliverable_id: DeliverableId::parse("d1").unwrap(),
+            head: DeliverableHead {
+                head: "def456".into(),
+                note: String::new(),
+                extra: [("future_head".to_owned(), future(7))]
+                    .into_iter()
+                    .collect(),
+            },
+            extra: [("future_payload".to_owned(), future(8))]
+                .into_iter()
+                .collect(),
+        },
+    );
+    head.extra.insert("future_top".into(), future(9));
+    f.store.outbox_queue(head).unwrap();
+    assert_eq!(f.store.outbox_list().unwrap().len(), 2);
+    let report = f.store.outbox_flush().unwrap();
+    assert_eq!(report.admitted.len(), 2, "{report:?}");
+    let state = stored_event(&f, "a", "state-changed");
+    assert_eq!(state["future_top"], future(6));
+    assert_eq!(state["actor"]["future_actor"], future(4));
+    assert_eq!(state["event"]["payload"]["future_payload"], future(5));
+    let head = stored_event(&f, "a", "deliverable-head-added");
+    assert_eq!(head["future_top"], future(9));
+    assert_eq!(head["event"]["payload"]["future_payload"], future(8));
+    assert_eq!(head["event"]["payload"]["head"]["future_head"], future(7));
+
+    // Envelope fields aren't hints. An intent claiming a sequence refuses
+    // at the door rather than being carried or quietly dropped.
+    let mut claiming_sequence = intent(
+        "op-seq",
+        "a",
+        worker(),
+        32,
+        Some(1),
+        OfflineAction::Evidence(note("e9", "note", "x")),
+    );
+    claiming_sequence
+        .extra
+        .insert("sequence".into(), serde_json::json!(1));
+    let error = error_named(f.store.outbox_queue(claiming_sequence), "unknown-field");
+    assert!(error.contains("sequence"), "{error}");
+}
+
+#[test]
+fn the_kind_payload_wrapper_refuses_what_it_cant_carry_by_name() {
+    // Serde gives a tagged enum nowhere to put a field beside `kind` and
+    // `payload`, and denying unknown fields on the enum would refuse the
+    // payload's captured ones too. The readers name this one level instead
+    // of applying a record and pretending they kept everything.
+    let f = Fixture::new();
+    f.working("a");
+    f.evidence("a", "e1", "honest");
+    edit_event_json(&f, "a", "evidence-added", true, |raw| {
+        raw["event"]["future_tag"] = future(1);
+    });
+    let conflicts = f.store.conflicts(at(1_000_000)).unwrap();
+    let unknown = conflicts
+        .iter()
+        .find(|c| c.name == "unknown-field")
+        .unwrap_or_else(|| panic!("no unknown-field conflict in {conflicts:?}"));
+    assert!(unknown.detail.contains("future_tag"), "{unknown:?}");
+    assert!(f.store.show(&id("a")).unwrap().evidence.is_empty());
+
+    // The outbox reader says the same thing and keeps the intent, because a
+    // conflict event wouldn't carry the payload a person needs.
+    f.store
+        .outbox_queue(intent(
+            "op-offline",
+            "a",
+            worker(),
+            30,
+            Some(1),
+            OfflineAction::Evidence(note("e2", "note", "offline")),
+        ))
+        .unwrap();
+    let path = f
+        .store
+        .root()
+        .join("outbox")
+        .join(format!("{}.json", sha256_hex(b"op-offline")));
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    raw["action"]["future_tag"] = future(2);
+    fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+    let error = f.store.outbox_list().unwrap_err().to_string();
+    assert!(error.contains("future_tag"), "{error}");
+    let report = f.store.outbox_flush().unwrap();
+    assert!(report.admitted.is_empty(), "{report:?}");
+    assert!(
+        report.kept.iter().any(|k| k.contains("future_tag")),
+        "{report:?}"
+    );
+    assert!(path.exists());
+
+    // Forbidden keys don't become legal by sitting deeper.
+    let g = Fixture::new();
+    g.working("a");
+    g.evidence("a", "e1", "honest");
+    edit_event_json(&g, "a", "evidence-added", true, |raw| {
+        raw["event"]["payload"]["evidence"]["future"] =
+            serde_json::json!({"reuse_claims": ["warm"]});
+    });
+    assert!(conflict_names(&g).contains(&"forbidden-key".to_owned()));
+    assert!(g.store.show(&id("a")).unwrap().evidence.is_empty());
 }

@@ -326,7 +326,9 @@ pub(crate) fn event_rejection(event: &Event) -> Option<Conflict> {
             .on(event),
         );
     }
-    if let Some(key) = forbidden_key(&Value::Object(event.extra.clone())) {
+    // The whole re-serialized event, not just the envelope: nested capture
+    // must not become a smuggling route at a depth the door didn't see.
+    if let Some(key) = forbidden_key(&serde_json::to_value(event).unwrap_or(Value::Null)) {
         return Some(
             Conflict::new(
                 "forbidden-key",
@@ -391,7 +393,7 @@ pub fn fold_events(input: Vec<Event>) -> FoldedStore {
         // though nobody can say which one a person meant.
         let mut distinct: Vec<(bool, String, Event, Option<Conflict>)> = Vec::new();
         for event in copies {
-            let bytes = serde_json::to_string(&event).unwrap_or_default();
+            let bytes = canonical_json(&serde_json::to_value(&event).unwrap_or(Value::Null));
             if distinct.iter().any(|(_, seen, _, _)| *seen == bytes) {
                 continue;
             }
@@ -505,6 +507,7 @@ fn apply(
     if let EventKind::Created {
         facts,
         task_ref_present_at_dispatch,
+        ..
     } = &event.event
     {
         if assignments.contains_key(&event.assignment_id) {
@@ -579,6 +582,7 @@ fn apply(
         name,
         detail,
         holder,
+        ..
     } = &event.event
     {
         let category = if name.contains("offline") {
@@ -657,7 +661,9 @@ fn apply_event(
 ) -> bool {
     match &event.event {
         EventKind::Created { .. } | EventKind::ConflictRecorded { .. } => false,
-        EventKind::Claimed { claim, to_state } => {
+        EventKind::Claimed {
+            claim, to_state, ..
+        } => {
             if view.active_claim().is_some() || claim.generation <= view.claim_generation() {
                 stale(conflicts, event, format!("{} is already claimed or generation {} doesn't advance past {}, so this claim doesn't take hold", view.assignment_id, claim.generation, view.claim_generation()));
                 return false;
@@ -685,7 +691,7 @@ fn apply_event(
             view.claim = Some((**claim).clone());
             true
         }
-        EventKind::ClaimRenewed { until } => match holder_ok(view, event) {
+        EventKind::ClaimRenewed { until, .. } => match holder_ok(view, event) {
             Err(detail) => {
                 stale(conflicts, event, detail);
                 false
@@ -739,7 +745,7 @@ fn apply_event(
             }
             moved
         }
-        EventKind::BlockedClaimed { claim } => {
+        EventKind::BlockedClaimed { claim, .. } => {
             if let Err(detail) = holder_ok(view, event) {
                 stale(conflicts, event, detail);
                 return false;
@@ -751,7 +757,7 @@ fn apply_event(
             view.waiting = None;
             true
         }
-        EventKind::WaitingClaimed { claim } => {
+        EventKind::WaitingClaimed { claim, .. } => {
             if let Err(detail) = holder_ok(view, event) {
                 stale(conflicts, event, detail);
                 return false;
@@ -768,6 +774,7 @@ fn apply_event(
             guards,
             accepted,
             refusals,
+            ..
         } => {
             if !accepted {
                 view.finish_refusals += 1;
@@ -854,14 +861,14 @@ fn apply_growing(
         return false;
     }
     match kind {
-        EventKind::DependencyAdded { blocker } => add_edge(graph, conflicts, event, blocker),
-        EventKind::DependencyRemoved { blocker } => {
+        EventKind::DependencyAdded { blocker, .. } => add_edge(graph, conflicts, event, blocker),
+        EventKind::DependencyRemoved { blocker, .. } => {
             if let Some(deps) = graph.get_mut(&view.assignment_id) {
                 deps.remove(blocker);
             }
             true
         }
-        EventKind::EvidenceAdded { evidence } => {
+        EventKind::EvidenceAdded { evidence, .. } => {
             match view
                 .evidence
                 .iter()
@@ -881,7 +888,7 @@ fn apply_growing(
                 }
             }
         }
-        EventKind::DeliverableAdded { deliverable } => {
+        EventKind::DeliverableAdded { deliverable, .. } => {
             if let Some(existing) = view
                 .deliverables
                 .iter_mut()
@@ -902,6 +909,7 @@ fn apply_growing(
         EventKind::DeliverableHeadAdded {
             deliverable_id,
             head,
+            ..
         } => {
             let Some(deliverable) = view
                 .deliverables
@@ -932,6 +940,7 @@ fn apply_growing(
             violations,
             byte_total,
             passed,
+            ..
         } => {
             view.writable_check = Some(WritableCheck {
                 paths: paths.clone(),
@@ -943,7 +952,7 @@ fn apply_growing(
             });
             true
         }
-        EventKind::MessageLinked { message } => {
+        EventKind::MessageLinked { message, .. } => {
             if !view.messages.contains(message) {
                 view.messages.push(message.clone());
             }

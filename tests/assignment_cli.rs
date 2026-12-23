@@ -656,3 +656,66 @@ fn a_relative_scratch_root_travels_with_the_repository_store() {
         "{help}"
     );
 }
+
+#[test]
+fn action_json_keeps_nested_unknown_fields_and_refuses_the_wrapper() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    setup(dir);
+    create(dir, "a1", "c1", &[]);
+    run(
+        dir,
+        Some("w1"),
+        &["assignment", "claim", "a1", "--op", "k1"],
+    );
+    // Inside the payload, a field this binary doesn't know rides through
+    // the outbox and onto the event flush admits.
+    run(
+        dir,
+        Some("w1"),
+        &[
+            "assignment",
+            "outbox",
+            "queue",
+            "a1",
+            "--op",
+            "q1",
+            "--claim-generation",
+            "1",
+            "--action-json",
+            r#"{"kind":"evidence","payload":{"evidence_id":"e1","kind":"note","text":"offline","future_hint":{"n":1}}}"#,
+        ],
+    );
+    run(dir, None, &["assignment", "outbox", "flush"]);
+    let shown = run(
+        dir,
+        None,
+        &["--json", "assignment", "show", "a1", "--events"],
+    );
+    assert!(shown.contains("future_hint"), "{shown}");
+
+    // Beside `kind` and `payload` there's nowhere to put one, so the door
+    // refuses it by name instead of queueing less than it was given.
+    let refused = mb(
+        dir,
+        Some("w1"),
+        &[
+            "assignment",
+            "outbox",
+            "queue",
+            "a1",
+            "--op",
+            "q2",
+            "--claim-generation",
+            "1",
+            "--action-json",
+            r#"{"kind":"evidence","future_tag":1,"payload":{"evidence_id":"e2","kind":"note","text":"x"}}"#,
+        ],
+    );
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(
+        text(&refused).contains("unknown-field") && text(&refused).contains("future_tag"),
+        "{}",
+        text(&refused)
+    );
+}

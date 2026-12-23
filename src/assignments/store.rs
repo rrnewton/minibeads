@@ -25,6 +25,9 @@ pub struct Mutation {
     pub actor: Actor,
     pub at: Timestamp,
     pub expected_claim_generation: Option<ClaimGeneration>,
+    /// Unknown envelope fields an offline intent carried, so flush puts
+    /// them on the event it admits instead of dropping them with the file.
+    pub(crate) event_extra: Map<String, Value>,
 }
 
 impl Mutation {
@@ -34,6 +37,7 @@ impl Mutation {
             actor,
             at,
             expected_claim_generation: None,
+            event_extra: Map::new(),
         }
     }
     pub fn expecting(mut self, generation: ClaimGeneration) -> Self {
@@ -207,18 +211,26 @@ pub enum OfflineAction {
     DeliverableHead {
         deliverable_id: DeliverableId,
         head: DeliverableHead,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     Message(LinkedMessage),
     State {
         to: State,
         #[serde(default)]
         reason: String,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     DependencyAdded {
         blocker: AssignmentId,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     DependencyRemoved {
         blocker: AssignmentId,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
     ReportFinished(FinishRequest),
     ReportBlocked(BlockedClaim),
@@ -227,6 +239,8 @@ pub enum OfflineAction {
     Claim {
         #[serde(default = "default_lease_seconds")]
         lease_seconds: u64,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
     },
 }
 
@@ -628,6 +642,14 @@ impl AssignmentStore {
                     ));
                     continue;
                 }
+                if let Some(key) = value.get("event").and_then(unknown_tag_field) {
+                    conflicts.push(Conflict::new(
+                        "unknown-field",
+                        ConflictCategory::Schema,
+                        format!("{location} carries unknown field {key:?} beside `kind` and `payload` in its event, and that wrapper is the one level that can't carry it through a rewrite, so the fold won't apply the event and pretend it kept everything"),
+                    ));
+                    continue;
+                }
                 match serde_json::from_value::<Event>(value) {
                     Ok(event) => events.push(event),
                     Err(error) => conflicts.push(Conflict::new(
@@ -705,13 +727,33 @@ enum Authority {
 }
 
 fn fp(action: &str, m: &Mutation, id: &AssignmentId, payload: Value) -> String {
-    fingerprint(&json!({
+    let mut value = json!({
         "action": action,
         "assignment_id": id.as_str(),
         "actor": [m.actor.registry.as_str(), m.actor.lane.as_str(), m.actor.agent_generation_digest.as_str()],
         "expected_claim_generation": m.expected_claim_generation.map(|g| g.get()),
         "payload": payload,
-    }))
+    });
+    // Unknown fields join the fingerprint only when there are any. A retry
+    // of an operation admitted before they were captured keeps its old
+    // fingerprint, while an intent carrying them can't be quietly
+    // acknowledged by an event that doesn't.
+    if !m.event_extra.is_empty() {
+        value["event_extra"] = Value::Object(m.event_extra.clone());
+    }
+    if !m.actor.extra.is_empty() {
+        value["actor_extra"] = Value::Object(m.actor.extra.clone());
+    }
+    fingerprint(&value)
+}
+
+/// A struct payload's fingerprint form, with its unknown fields beside the
+/// known ones when it has any.
+fn with_extra(mut payload: Value, extra: &Map<String, Value>) -> Value {
+    if !extra.is_empty() {
+        payload["extra"] = Value::Object(extra.clone());
+    }
+    payload
 }
 
 fn value<T: Serialize>(item: &T) -> Value {
@@ -729,31 +771,47 @@ fn action_fingerprint(m: &Mutation, id: &AssignmentId, action: &OfflineAction) -
         OfflineAction::DeliverableHead {
             deliverable_id,
             head,
+            extra,
         } => fp(
             "deliverable-head",
             m,
             id,
-            json!({ "deliverable_id": deliverable_id.as_str(), "head": value(head) }),
+            with_extra(
+                json!({ "deliverable_id": deliverable_id.as_str(), "head": value(head) }),
+                extra,
+            ),
         ),
         OfflineAction::Message(message) => fp("link-message", m, id, value(message)),
-        OfflineAction::State { to, reason } => fp(
+        OfflineAction::State { to, reason, extra } => fp(
             "state",
             m,
             id,
-            json!({ "to": to.as_str(), "reason": reason }),
+            with_extra(json!({ "to": to.as_str(), "reason": reason }), extra),
         ),
-        OfflineAction::DependencyAdded { blocker } => {
-            fp("dep-add", m, id, json!({ "blocker": blocker.as_str() }))
-        }
-        OfflineAction::DependencyRemoved { blocker } => {
-            fp("dep-remove", m, id, json!({ "blocker": blocker.as_str() }))
-        }
+        OfflineAction::DependencyAdded { blocker, extra } => fp(
+            "dep-add",
+            m,
+            id,
+            with_extra(json!({ "blocker": blocker.as_str() }), extra),
+        ),
+        OfflineAction::DependencyRemoved { blocker, extra } => fp(
+            "dep-remove",
+            m,
+            id,
+            with_extra(json!({ "blocker": blocker.as_str() }), extra),
+        ),
         OfflineAction::ReportFinished(request) => fp("report-finished", m, id, value(request)),
         OfflineAction::ReportBlocked(claim) => fp("report-blocked", m, id, value(claim)),
         OfflineAction::ReportWaiting(claim) => fp("report-waiting", m, id, value(claim)),
-        OfflineAction::Claim { lease_seconds } => {
-            fp("claim", m, id, json!({ "lease_seconds": lease_seconds }))
-        }
+        OfflineAction::Claim {
+            lease_seconds,
+            extra,
+        } => fp(
+            "claim",
+            m,
+            id,
+            with_extra(json!({ "lease_seconds": lease_seconds }), extra),
+        ),
     }
 }
 
@@ -842,7 +900,7 @@ impl AssignmentStore {
             transition_table_hash: transition_table_hash(),
             event: kind,
             hash: String::new(),
-            extra: Map::new(),
+            extra: m.event_extra.clone(),
         };
         event.seal()?;
         let path = self.event_path(id, &event.event_id);
@@ -891,6 +949,7 @@ impl AssignmentStore {
                 name: name.to_owned(),
                 detail: detail.clone(),
                 holder,
+                extra: Default::default(),
             },
         )?;
         Ok(conflict(name, detail))
@@ -1281,6 +1340,7 @@ impl AssignmentStore {
             EventKind::Created {
                 facts: Box::new(facts),
                 task_ref_present_at_dispatch: task_present,
+                extra: Default::default(),
             },
         )?;
         self.after(&id)
@@ -1474,6 +1534,7 @@ impl AssignmentStore {
             EventKind::Claimed {
                 claim: Box::new(claim),
                 to_state: (view.state == State::Queued).then_some(State::Working),
+                extra: Default::default(),
             },
         )?;
         self.after(id)
@@ -1543,6 +1604,7 @@ impl AssignmentStore {
                 claim: Box::new(new_claim),
                 previous_generation: claim.generation,
                 previous_holder: claim.holder.clone().map(Box::new),
+                extra: Default::default(),
             },
         )?;
         self.after(id)
@@ -1570,7 +1632,10 @@ impl AssignmentStore {
             id,
             view.epoch,
             view.claim_generation(),
-            EventKind::ClaimRenewed { until },
+            EventKind::ClaimRenewed {
+                until,
+                extra: Default::default(),
+            },
         )?;
         self.after(id)
     }
@@ -1604,6 +1669,7 @@ impl AssignmentStore {
             EventKind::ClaimReleased {
                 to_state,
                 reason: reason.to_owned(),
+                extra: Default::default(),
             },
         )?;
         self.after(id)
@@ -1665,19 +1731,21 @@ impl AssignmentStore {
         blocker: &AssignmentId,
     ) -> Result<AssignmentView> {
         let _lock = self.lock()?;
-        self.dep_add_inner(m, id, blocker)
+        self.dep_add_inner(m, id, blocker, Map::new())
     }
     fn dep_add_inner(
         &self,
         m: &Mutation,
         id: &AssignmentId,
         blocker: &AssignmentId,
+        extra: Map<String, Value>,
     ) -> Result<AssignmentView> {
         let fingerprint = action_fingerprint(
             m,
             id,
             &OfflineAction::DependencyAdded {
                 blocker: blocker.clone(),
+                extra: extra.clone(),
             },
         );
         self.simple(m, id, fingerprint, Authority::Coordinator, |loaded, view| {
@@ -1690,7 +1758,7 @@ impl AssignmentStore {
             if would_cycle(&loaded.folded, id, blocker) {
                 return Err(conflict("cyclic-dependency", format!("{id} depending on {blocker} would close a cycle; edges are admitted under the same lock as claims so this check can't race another edge")));
             }
-            Ok(Some(EventKind::DependencyAdded { blocker: blocker.clone() }))
+            Ok(Some(EventKind::DependencyAdded { blocker: blocker.clone(), extra }))
         })
     }
 
@@ -1701,19 +1769,21 @@ impl AssignmentStore {
         blocker: &AssignmentId,
     ) -> Result<AssignmentView> {
         let _lock = self.lock()?;
-        self.dep_remove_inner(m, id, blocker)
+        self.dep_remove_inner(m, id, blocker, Map::new())
     }
     fn dep_remove_inner(
         &self,
         m: &Mutation,
         id: &AssignmentId,
         blocker: &AssignmentId,
+        extra: Map<String, Value>,
     ) -> Result<AssignmentView> {
         let fingerprint = action_fingerprint(
             m,
             id,
             &OfflineAction::DependencyRemoved {
                 blocker: blocker.clone(),
+                extra: extra.clone(),
             },
         );
         self.simple(m, id, fingerprint, Authority::Coordinator, |_, view| {
@@ -1722,6 +1792,7 @@ impl AssignmentStore {
                 .contains(blocker)
                 .then(|| EventKind::DependencyRemoved {
                     blocker: blocker.clone(),
+                    extra,
                 }))
         })
     }
@@ -1752,7 +1823,7 @@ impl AssignmentStore {
                 {
                     Err(conflict("missing-evidence", format!("evidence {} supersedes {}, which {id} never recorded", evidence.evidence_id, evidence.supersedes.as_ref().expect("checked"))))
                 }
-                None => Ok(Some(EventKind::EvidenceAdded { evidence })),
+                None => Ok(Some(EventKind::EvidenceAdded { evidence , extra: Default::default(), })),
             }
         })
     }
@@ -1783,7 +1854,7 @@ impl AssignmentStore {
                     Err(conflict("duplicate-deliverable", format!("deliverable {} on {id} already exists; heads append to its stable id instead of redefining it", deliverable.deliverable_id)))
                 }
                 Some(existing) if deliverable.heads.iter().all(|h| existing.heads.contains(h)) => Ok(None),
-                _ => Ok(Some(EventKind::DeliverableAdded { deliverable })),
+                _ => Ok(Some(EventKind::DeliverableAdded { deliverable , extra: Default::default(), })),
             }
         })
     }
@@ -1796,7 +1867,7 @@ impl AssignmentStore {
         head: DeliverableHead,
     ) -> Result<AssignmentView> {
         let _lock = self.lock()?;
-        self.add_head_inner(m, id, deliverable_id, head)
+        self.add_head_inner(m, id, deliverable_id, head, Map::new())
     }
     fn add_head_inner(
         &self,
@@ -1804,6 +1875,7 @@ impl AssignmentStore {
         id: &AssignmentId,
         deliverable_id: &DeliverableId,
         head: DeliverableHead,
+        extra: Map<String, Value>,
     ) -> Result<AssignmentView> {
         let fingerprint = action_fingerprint(
             m,
@@ -1811,12 +1883,13 @@ impl AssignmentStore {
             &OfflineAction::DeliverableHead {
                 deliverable_id: deliverable_id.clone(),
                 head: head.clone(),
+                extra: extra.clone(),
             },
         );
         self.simple(m, id, fingerprint, Authority::HolderOrCoordinator, |_, view| match view.deliverable(deliverable_id) {
             None => Err(conflict("missing-deliverable", format!("{id} has no deliverable {deliverable_id}; add the deliverable before its heads"))),
             Some(existing) if existing.heads.contains(&head) => Ok(None),
-            Some(_) => Ok(Some(EventKind::DeliverableHeadAdded { deliverable_id: deliverable_id.clone(), head })),
+            Some(_) => Ok(Some(EventKind::DeliverableHeadAdded { deliverable_id: deliverable_id.clone(), head, extra })),
         })
     }
 
@@ -1842,8 +1915,12 @@ impl AssignmentStore {
             fingerprint,
             Authority::HolderOrCoordinator,
             |_, view| {
-                Ok((!view.messages.contains(&message))
-                    .then_some(EventKind::MessageLinked { message }))
+                Ok(
+                    (!view.messages.contains(&message)).then_some(EventKind::MessageLinked {
+                        message,
+                        extra: Default::default(),
+                    }),
+                )
             },
         )
     }
@@ -1861,7 +1938,7 @@ impl AssignmentStore {
         reason: &str,
     ) -> Result<AssignmentView> {
         let _lock = self.lock()?;
-        self.set_state_inner(m, id, to, reason)
+        self.set_state_inner(m, id, to, reason, Map::new())
     }
     fn set_state_inner(
         &self,
@@ -1869,6 +1946,7 @@ impl AssignmentStore {
         id: &AssignmentId,
         to: State,
         reason: &str,
+        extra: Map<String, Value>,
     ) -> Result<AssignmentView> {
         match to {
             State::Finished => return Err(invalid("finishing goes through the typed finish door: `mb assignment report --kind finished`")),
@@ -1885,6 +1963,7 @@ impl AssignmentStore {
             &OfflineAction::State {
                 to,
                 reason: reason.to_owned(),
+                extra: extra.clone(),
             },
         );
         // Releasing work outright is the coordinator's call; stepping
@@ -1910,12 +1989,14 @@ impl AssignmentStore {
             if to == State::Released {
                 return Ok(Some(EventKind::Released {
                     reason: reason.to_owned(),
+                    extra,
                 }));
             }
             Ok(Some(EventKind::StateChanged {
                 from: view.state,
                 to,
                 reason: reason.to_owned(),
+                extra,
             }))
         })
     }
@@ -1958,7 +2039,7 @@ impl AssignmentStore {
             }
             Ok(Some(EventKind::Closed {
                 reason: reason.to_owned(),
-            }))
+             extra: Default::default(), }))
         })
     }
 
@@ -1976,6 +2057,7 @@ impl AssignmentStore {
             }
             Ok(Some(EventKind::Reopened {
                 reason: reason.to_owned(),
+                extra: Default::default(),
             }))
         })
     }
@@ -1993,6 +2075,7 @@ impl AssignmentStore {
             }
             Ok(Some(EventKind::Abandoned {
                 reason: reason.to_owned(),
+                extra: Default::default(),
             }))
         })
     }
@@ -2025,6 +2108,7 @@ impl AssignmentStore {
                 violations,
                 byte_total,
                 passed,
+                ..
             } = &prior.event
             {
                 return Ok(WritableCheck {
@@ -2067,6 +2151,7 @@ impl AssignmentStore {
                 violations,
                 byte_total: Some(byte_total),
                 passed: check.passed,
+                extra: Default::default(),
             },
         )?;
         self.after(id)?;
@@ -2185,6 +2270,7 @@ fn guard(
         status,
         holder: holder.map(str::to_owned),
         detail: detail.into(),
+        extra: Default::default(),
     }
 }
 
@@ -2499,6 +2585,7 @@ impl AssignmentStore {
                 guards,
                 accepted,
                 refusals: refusals.clone(),
+                extra: Default::default(),
             },
         )?;
         Ok(ReportOutcome {
@@ -2547,7 +2634,10 @@ impl AssignmentStore {
             id,
             action_fingerprint(m, id, &OfflineAction::ReportBlocked(claim.clone())),
             State::BlockedActor,
-            EventKind::BlockedClaimed { claim },
+            EventKind::BlockedClaimed {
+                claim,
+                extra: Default::default(),
+            },
             "blocked",
             projection,
         )
@@ -2582,7 +2672,10 @@ impl AssignmentStore {
             id,
             action_fingerprint(m, id, &OfflineAction::ReportWaiting(claim.clone())),
             State::WaitingEvent,
-            EventKind::WaitingClaimed { claim },
+            EventKind::WaitingClaimed {
+                claim,
+                extra: Default::default(),
+            },
             "waiting",
             projection,
         )
@@ -2640,6 +2733,44 @@ impl AssignmentStore {
     }
 }
 
+/// An unknown intent field flush couldn't put on the event, if there is
+/// one. Envelope fields are the journal's to assign — an intent claiming a
+/// `sequence` isn't a hint — and a queued state move can't name the `from`
+/// the door reads out of the journal when it admits the move.
+fn intent_extra_problem(intent: &OfflineIntent) -> Option<String> {
+    const EVENT_KEYS: &[&str] = &[
+        "schema",
+        "event_id",
+        "op_id",
+        "op_fingerprint",
+        "assignment_id",
+        "epoch",
+        "claim_generation",
+        "sequence",
+        "actor",
+        "recorded_at",
+        "transition_table_hash",
+        "event",
+        "hash",
+    ];
+    if let Some(key) = intent
+        .extra
+        .keys()
+        .find(|key| EVENT_KEYS.contains(&key.as_str()))
+    {
+        return Some(format!(
+            "carries unknown field {key:?}, which is a journal envelope field the serializer assigns, so flush can't carry it into the event"
+        ));
+    }
+    if matches!(&intent.action, OfflineAction::State { extra, .. } if extra.contains_key("from")) {
+        return Some(
+            "carries unknown field \"from\" in a queued state move, and the door reads that from the journal when it admits the move"
+                .into(),
+        );
+    }
+    None
+}
+
 impl AssignmentStore {
     /// Queue an intent without the serializer. This deliberately doesn't take
     /// the store lock or assign a sequence, and it refuses a claim outright
@@ -2658,6 +2789,12 @@ impl AssignmentStore {
             });
         }
         refuse_forbidden_keys(&value(&intent))?;
+        if let Some(problem) = intent_extra_problem(&intent) {
+            return Err(conflict(
+                "unknown-field",
+                format!("the intent being queued {problem}"),
+            ));
+        }
         if matches!(intent.action, OfflineAction::Claim { .. }) {
             return Err(conflict(
                 "offline-claim-refused",
@@ -2720,6 +2857,13 @@ impl AssignmentStore {
                 ));
                 continue;
             }
+            if let Some(key) = value.get("action").and_then(unknown_tag_field) {
+                problems.push(format!(
+                    "{} carries unknown field {key:?} beside `kind` and `payload` in its action, and that wrapper is the one level that can't carry it through a rewrite, so the intent stays queued",
+                    path.display()
+                ));
+                continue;
+            }
             let schema = value.get("schema").and_then(Value::as_str).unwrap_or("");
             if schema != OUTBOX_SCHEMA {
                 problems.push(format!(
@@ -2735,7 +2879,13 @@ impl AssignmentStore {
                     intent.op_id,
                     self.outbox_path(&intent.op_id).display()
                 )),
-                Ok(intent) => intents.push((path, intent)),
+                Ok(intent) => match intent_extra_problem(&intent) {
+                    Some(problem) => problems.push(format!(
+                        "{} {problem}, so the intent stays queued",
+                        path.display()
+                    )),
+                    None => intents.push((path, intent)),
+                },
                 Err(error) => problems.push(format!(
                     "{} doesn't fit {OUTBOX_SCHEMA} ({error})",
                     path.display()
@@ -2775,6 +2925,7 @@ impl AssignmentStore {
             actor: intent.actor.clone(),
             at: intent.recorded_at,
             expected_claim_generation: intent.expected_claim_generation,
+            event_extra: intent.extra.clone(),
         };
         let id = &intent.assignment_id;
         if let OfflineAction::ReportFinished(request) = &intent.action {
@@ -2802,18 +2953,19 @@ impl AssignmentStore {
             OfflineAction::DeliverableHead {
                 deliverable_id,
                 head,
+                extra,
             } => self
-                .add_head_inner(&m, id, &deliverable_id, head)
+                .add_head_inner(&m, id, &deliverable_id, head, extra)
                 .map(|_| ()),
             OfflineAction::Message(message) => self.link_message_inner(&m, id, message).map(|_| ()),
-            OfflineAction::State { to, reason } => {
-                self.set_state_inner(&m, id, to, &reason).map(|_| ())
+            OfflineAction::State { to, reason, extra } => {
+                self.set_state_inner(&m, id, to, &reason, extra).map(|_| ())
             }
-            OfflineAction::DependencyAdded { blocker } => {
-                self.dep_add_inner(&m, id, &blocker).map(|_| ())
+            OfflineAction::DependencyAdded { blocker, extra } => {
+                self.dep_add_inner(&m, id, &blocker, extra).map(|_| ())
             }
-            OfflineAction::DependencyRemoved { blocker } => {
-                self.dep_remove_inner(&m, id, &blocker).map(|_| ())
+            OfflineAction::DependencyRemoved { blocker, extra } => {
+                self.dep_remove_inner(&m, id, &blocker, extra).map(|_| ())
             }
             OfflineAction::ReportBlocked(claim) => {
                 self.report_blocked_inner(&m, id, claim).map(|_| ())
@@ -2952,6 +3104,7 @@ impl AssignmentStore {
                 actor: intent.actor.clone(),
                 at: intent.recorded_at,
                 expected_claim_generation: intent.expected_claim_generation,
+                event_extra: intent.extra.clone(),
             };
             let fingerprint = action_fingerprint(&m, &intent.assignment_id, &intent.action);
             let loaded = self.load_mutable()?;
@@ -2985,6 +3138,7 @@ impl AssignmentStore {
                     name: "offline-conflict".into(),
                     detail: detail.clone(),
                     holder: Some(m.actor.label()),
+                    extra: Default::default(),
                 },
             )?;
             fs::remove_file(&path)?;
@@ -3242,7 +3396,7 @@ impl AssignmentStore {
         let loaded = self.load_mutable()?;
         let fingerprint = fp("recycle", m, id, json!({ "plan_hash": expected_plan_hash }));
         if let Some(prior) = Self::prior(&loaded, m, &fingerprint)? {
-            if let EventKind::Recycled { removed, kept } = &prior.event {
+            if let EventKind::Recycled { removed, kept, .. } = &prior.event {
                 return Ok(RecycleReport {
                     removed: removed.clone(),
                     kept: kept.clone(),
@@ -3318,6 +3472,7 @@ impl AssignmentStore {
             EventKind::Recycled {
                 removed: removed.clone(),
                 kept: kept.clone(),
+                extra: Default::default(),
             },
         )?;
         Ok(RecycleReport {

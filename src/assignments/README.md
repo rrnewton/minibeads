@@ -114,3 +114,27 @@ journal refuses reads and mutations alike by name, which is what keeps
 `--readonly` honest and human issues untouched; a core command recovers it.
 Flush, recycle, and doctor exit 3 when live trouble needs a person, while
 historical refused claims stay in doctor's list without failing it.
+
+## Unknown fields and the hash
+
+An unknown field from a known schema version survives wherever it sits, and
+an event's hash covers it. Every stored struct and every event or outbox
+payload captures the fields this binary doesn't know — dispatch facts, the
+writable set inside them, actors, claims, evidence, deliverables and their
+heads, finish requests and guards, config retention and lanes — because
+capturing only the envelope left the hash running after the drop, which meant
+a tampered nested field still verified. Editing one now quarantines the event
+as `altered-event-hash`. A config rewrite and an outbox flush carry them too,
+so they don't vanish with the intent file, and forbidden reuse keys don't
+become legal by sitting deeper.
+
+One level can't carry them, and it says so. Serde's `kind`/`payload` wrapper
+has nowhere to put a field beside those two keys, so the readers refuse one
+there by name — `unknown-field`, with the field named — rather than applying a
+record and pretending they kept everything. Canonical hashing sorts object
+keys itself at every depth for a related reason: Cargo can't pin serde_json's
+preserve_order feature off, since unification would let a future dependency
+enable it, and the sorted bytes are the ones that were already hashed, so no
+existing hash moved. String enums like a state name still refuse an unknown
+variant as an unreadable event, and an allocation marker with an extra field
+reads as somebody else's marker, which recycling keeps.
