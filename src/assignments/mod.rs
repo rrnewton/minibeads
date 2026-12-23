@@ -637,6 +637,9 @@ pub struct Config {
     pub lane_exemptions: Vec<LaneExemption>,
     /// Where this prototype creates its own scratch allocations, if anywhere.
     /// Absent means allocations are declarations only and recycling refuses them.
+    /// A relative path stays relative here and resolves against the beads
+    /// directory, so a committed config doesn't carry one machine's home
+    /// directory; an absolute path means itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scratch_root: Option<PathBuf>,
     /// Random identity minted at init, so allocation markers can name the

@@ -3054,51 +3054,157 @@ fn newline_in_a_finish_summary_cant_forge_a_second_projection() {
 }
 
 #[test]
-fn relative_scratch_root_is_stored_absolute_and_a_reinit_can_replace_a_stale_one() {
-    // A relative root means a different directory from every working
-    // directory, so init absolutizes it and a re-init may replace one an
-    // older binary stored.
+fn relative_scratch_root_stays_relative_and_resolves_against_the_beads_dir() {
+    // The repository store can't commit one machine's home directory, so a
+    // relative root stays relative in the config and resolves against the
+    // beads directory. This test process runs from the crate directory,
+    // which is the point: nothing below may land there.
     let f = Fixture::bare();
+    let coord_lane = lane_exemption("test-registry", "coord", ExemptionKind::Coordinator);
+    f.store
+        .init(init_request("p1", 0, None, vec![coord_lane]))
+        .unwrap();
+    f.dispatch("plain");
+
+    // Re-init is how the repository store gains the root it started without.
     let outcome = f
         .store
         .init(init_request(
             "p1",
-            0,
-            Some(PathBuf::from("relative-allocations-mustfix")),
+            500,
+            Some(PathBuf::from("assignments/scratch")),
             Vec::new(),
         ))
         .unwrap();
-    let stored = outcome.config.scratch_root.clone().unwrap();
-    assert!(stored.is_absolute(), "{}", stored.display());
-    assert!(
-        stored.ends_with("relative-allocations-mustfix"),
-        "{}",
-        stored.display()
+    assert_eq!(
+        outcome.added,
+        vec!["scratch root assignments/scratch (relative to the beads directory)".to_owned()]
     );
-    assert_eq!(f.store.config().unwrap().scratch_root, Some(stored));
+    let raw: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(f.store.root().join("config.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        raw["scratch_root"],
+        serde_json::json!("assignments/scratch")
+    );
+    assert_eq!(
+        f.store.config().unwrap().scratch_root,
+        Some(PathBuf::from("assignments/scratch"))
+    );
 
-    // A store written before init absolutized roots, holding a relative
-    // one. The scratch-root conflict doesn't protect it.
-    let config_path = f.store.root().join("config.json");
+    // Merge and conflict semantics don't care about the spelling. The same
+    // root written another way writes nothing, and a different root —
+    // relative or absolute — refuses whole, because markers under the old
+    // root are what recycling recognizes.
+    let before = snapshot(&f.store.root());
+    let same = f
+        .store
+        .init(init_request(
+            "p1",
+            600,
+            Some(PathBuf::from("./assignments/../assignments/scratch/")),
+            Vec::new(),
+        ))
+        .unwrap();
+    assert!(same.added.is_empty(), "{:?}", same.added);
+    for other in [PathBuf::from("assignments/other"), f.scratch.clone()] {
+        let error = error_named(
+            f.store
+                .init(init_request("p1", 700, Some(other.clone()), Vec::new())),
+            "scratch-root-conflict",
+        );
+        assert!(
+            error.contains("assignments/scratch") && error.contains(&other.display().to_string()),
+            "{error}"
+        );
+    }
+    assert_eq!(snapshot(&f.store.root()), before);
+
+    // Allocations land under the beads directory, with the same marker
+    // safety an absolute root gets: unsure data isn't adopted, and a plan
+    // whose contents moved refuses instead of deleting the new data.
+    let root = f.beads.join("assignments/scratch");
+    fs::create_dir_all(root.join("scratch-unknown")).unwrap();
+    fs::write(root.join("scratch-unknown/data.txt"), "unsure").unwrap();
+    let mut facts = f.facts();
+    facts.allocations = vec![AllocationId::parse("scratch-unknown").unwrap()];
+    error_named(
+        f.store.create(&f.m(coord(), 10), Some(id("nope")), facts),
+        "unknown-allocation",
+    );
+    assert!(root.join("scratch-unknown/data.txt").exists());
+
+    f.dispatch_allocated("a", &["scratch-a"]);
+    assert!(root
+        .join("scratch-a/.mb-assignment-allocation.json")
+        .is_file());
+    fs::write(root.join("scratch-a/output.txt"), "work").unwrap();
+    f.store.claim(&f.m(worker(), 20), &id("a"), 3_600).unwrap();
+    f.completed("a", "d1");
+    f.close("a");
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    assert!(plan.safe, "{plan:?}");
+    assert_eq!(plan.entries[0].path, Some(root.join("scratch-a")));
+    fs::write(root.join("scratch-a/output.txt"), "changed after the plan").unwrap();
+    error_named(
+        f.store
+            .recycle(&f.m(coord(), 60), &id("a"), Some(&plan.plan_hash)),
+        "recycle-plan-changed",
+    );
+    assert!(root.join("scratch-a/output.txt").exists());
+    let fresh = f.store.recycle_plan(&id("a")).unwrap();
+    let recycled = f
+        .store
+        .recycle(&f.m(coord(), 61), &id("a"), Some(&fresh.plan_hash))
+        .unwrap();
+    assert_eq!(
+        recycled.removed,
+        vec![AllocationId::parse("scratch-a").unwrap()]
+    );
+    assert!(!root.join("scratch-a").exists());
+    assert!(root.join("scratch-unknown/data.txt").exists());
+
+    // Leading `..` climbs out of the beads directory, which is the one
+    // thing only the resolution point knows. An empty root names nothing
+    // and refuses, while an absolute root keeps its old meaning — the rest
+    // of this file's recycling tests run under one.
+    let g = Fixture::bare();
+    error_named(
+        g.store
+            .init(init_request("p1", 0, Some(PathBuf::new()), Vec::new())),
+        "can't be empty",
+    );
+    g.store
+        .init(init_request(
+            "p1",
+            0,
+            Some(PathBuf::from("../allocations")),
+            Vec::new(),
+        ))
+        .unwrap();
+    assert_eq!(
+        g.store.config().unwrap().scratch_root,
+        Some(PathBuf::from("../allocations"))
+    );
+    g.dispatch_allocated("a", &["scratch-a"]);
+    assert!(g
+        .work_root()
+        .join("allocations/scratch-a/.mb-assignment-allocation.json")
+        .is_file());
+
+    // A relative root an older binary left behind has a defined meaning
+    // now, so the conflict protects it like any other configured root.
+    // Nothing migrates allocations between roots, and a hand edit is the
+    // route for a store that really meant somewhere else.
+    let config_path = g.store.root().join("config.json");
     let mut raw: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
     raw["scratch_root"] = serde_json::json!("stale-relative");
     fs::write(&config_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
-    let outcome = f
-        .store
-        .init(init_request("p1", 500, Some(f.scratch.clone()), Vec::new()))
-        .unwrap();
-    assert!(
-        outcome
-            .added
-            .iter()
-            .any(|a| a.contains("replacing the relative stale-relative")),
-        "{:?}",
-        outcome.added
-    );
-    assert_eq!(
-        f.store.config().unwrap().scratch_root,
-        Some(f.scratch.clone())
+    error_named(
+        g.store
+            .init(init_request("p1", 500, Some(g.scratch.clone()), Vec::new())),
+        "scratch-root-conflict",
     );
 }
 

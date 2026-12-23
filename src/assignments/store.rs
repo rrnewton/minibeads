@@ -302,6 +302,12 @@ impl AssignmentStore {
     /// merged lanes in the same call included. Omitted flags keep what's
     /// configured, because they aren't a removal request, so an identical
     /// or partial re-init returns the existing config without writing.
+    ///
+    /// A relative scratch root stays relative in the config and resolves
+    /// against the beads directory — never against whatever directory a
+    /// caller happened to run from — which is what makes it safe to commit
+    /// in a repository store (`assignments/scratch` travels between
+    /// checkouts). An absolute root keeps working exactly as before.
     pub fn init(&self, request: InitRequest) -> Result<InitOutcome> {
         if !self.beads_dir.is_dir() {
             return Err(invalid(format!(
@@ -309,8 +315,17 @@ impl AssignmentStore {
                 self.beads_dir.display()
             )));
         }
+        if request
+            .scratch_root
+            .as_ref()
+            .is_some_and(|root| root.as_os_str().is_empty())
+        {
+            return Err(invalid(
+                "a scratch root can't be empty; name a directory, for example assignments/scratch (relative to the beads directory) or an absolute path",
+            ));
+        }
         let mut request = request;
-        request.scratch_root = request.scratch_root.map(|root| absolute_path(&root));
+        request.scratch_root = request.scratch_root.map(|root| stored_scratch_root(&root));
         let _lock = Lock::acquire_without_recovery(&self.beads_dir)?;
         if self.is_initialized() {
             return self.reinit(request);
@@ -363,23 +378,16 @@ impl AssignmentStore {
         if let Some(root) = request.scratch_root {
             match &config.scratch_root {
                 None => {
-                    added.push(format!("scratch root {}", root.display()));
+                    added.push(scratch_root_label(&root));
                     config.scratch_root = Some(root);
                 }
-                // Path equality normalizes separators, so a trailing slash
-                // is the same root rather than a contradiction.
-                Some(existing) if *existing == root => {}
-                // A relative root written before init absolutized them means
-                // a different directory from every working directory, so a
-                // re-init may replace it with the absolute one it names.
-                Some(existing) if existing.is_relative() => {
-                    added.push(format!(
-                        "scratch root {} (replacing the relative {})",
-                        root.display(),
-                        existing.display()
-                    ));
-                    config.scratch_root = Some(root);
-                }
+                // Path equality normalizes separators, and stored roots
+                // fold `.` and interior `..` away, so the same root spelled
+                // another way isn't a contradiction. A relative root is a
+                // real configured root now — it resolves against the beads
+                // directory — so it gets the same conflict protection as
+                // an absolute one rather than being replaceable on sight.
+                Some(existing) if stored_scratch_root(existing) == root => {}
                 Some(existing) => {
                     return Err(conflict(
                         "scratch-root-conflict",
@@ -437,28 +445,88 @@ impl AssignmentStore {
         refuse_forbidden_keys(&value)?;
         Ok(serde_json::from_value(value)?)
     }
+
+    /// The scratch root as a path this machine can open. A stored absolute
+    /// root is itself; a stored relative one resolves against the beads
+    /// directory, so it names the same place from every working directory
+    /// and stays portable in a committed config. Allocation markers and
+    /// recycle plans only ever see this resolved path, so their checks
+    /// don't know or care which spelling the config kept.
+    fn scratch_root(&self, config: &Config) -> Option<PathBuf> {
+        config.scratch_root.as_ref().map(|root| {
+            if root.is_absolute() {
+                root.clone()
+            } else {
+                self.beads_dir.join(root)
+            }
+        })
+    }
 }
 
-/// A scratch root as an absolute path, without canonicalizing: the root
-/// usually doesn't exist yet, and a symlink in it is the owner's choice.
-/// `.` and `..` fold away lexically so the same root compares equal however
-/// it's spelled.
-fn absolute_path(path: &Path) -> PathBuf {
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+/// A path folded lexically, without canonicalizing: a root usually
+/// doesn't exist yet, and a symlink in it is the owner's choice. `.` and
+/// interior `..` fold away so the same root compares equal however it's
+/// spelled, while leading `..` survives a relative path, because only the
+/// beads directory it resolves against knows what it climbs out of.
+fn lexical_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
-    for part in absolute.components() {
+    let mut normals = 0usize;
+    for part in path.components() {
         match part {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                out.pop();
+                if normals > 0 {
+                    out.pop();
+                    normals -= 1;
+                } else if !path.is_absolute() {
+                    out.push("..");
+                }
+            }
+            std::path::Component::Normal(name) => {
+                out.push(name);
+                normals += 1;
             }
             other => out.push(other.as_os_str()),
         }
     }
-    if absolute.is_absolute() && !out.is_absolute() {
-        Path::new("/").join(out)
+    if out.as_os_str().is_empty() {
+        if path.is_absolute() {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from(".")
+        }
     } else {
         out
+    }
+}
+
+fn absolute_path(path: &Path) -> PathBuf {
+    lexical_path(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+/// The spelling a config keeps. An absolute root folds lexically, as it
+/// always has, and a relative one stays relative: absolutizing it here is
+/// what used to bake one machine's home directory into a config a team
+/// might commit.
+fn stored_scratch_root(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        absolute_path(path)
+    } else {
+        lexical_path(path)
+    }
+}
+
+/// How a re-init receipt names the root it added. A relative root says
+/// what it's relative to in the receipt itself, because that's the one
+/// fact a reader can't get from the path alone.
+fn scratch_root_label(root: &Path) -> String {
+    if root.is_absolute() {
+        format!("scratch root {}", root.display())
+    } else {
+        format!(
+            "scratch root {} (relative to the beads directory)",
+            root.display()
+        )
     }
 }
 
@@ -1019,7 +1087,7 @@ impl AssignmentStore {
         id: &AssignmentId,
         facts: &DispatchFacts,
     ) -> Result<()> {
-        let Some(root) = &config.scratch_root else {
+        let Some(root) = self.scratch_root(config) else {
             return Ok(());
         };
         // Preflight every allocation before creating any of them, so a
@@ -1071,7 +1139,7 @@ impl AssignmentStore {
                 }
             }
         }
-        fs::create_dir_all(root)?;
+        fs::create_dir_all(&root)?;
         let mut created: Vec<PathBuf> = Vec::new();
         for (dir, allocation) in wanted {
             let outcome = fs::create_dir(&dir)
@@ -3024,11 +3092,12 @@ impl AssignmentStore {
     /// store lock doesn't lock the scratch filesystem, which is why the
     /// digest is compared again at the last moment.
     fn inspect_allocation(
+        &self,
         config: &Config,
         view: &AssignmentView,
         allocation: &AllocationId,
     ) -> (Option<PathBuf>, Vec<String>, Option<String>, MarkerState) {
-        let Some(root) = &config.scratch_root else {
+        let Some(root) = self.scratch_root(config) else {
             return (
                 None,
                 vec!["no scratch root is configured, so the prototype didn't create this allocation and won't remove it".into()],
@@ -3110,7 +3179,7 @@ impl AssignmentStore {
                 problems.push("already recycled".into());
             }
             let (path, filesystem, digest, marker) =
-                Self::inspect_allocation(&loaded.config, view, allocation);
+                self.inspect_allocation(&loaded.config, view, allocation);
             problems.extend(filesystem);
             let (action, reasons) = if problems.is_empty() {
                 let mut reasons = vec![
@@ -3209,7 +3278,7 @@ impl AssignmentStore {
             // process can still swap data after this; closing that window
             // needs a quarantine rename with its own crash states.
             let (_, problems, digest, _) =
-                Self::inspect_allocation(&loaded.config, &view, &entry.allocation_id);
+                self.inspect_allocation(&loaded.config, &view, &entry.allocation_id);
             if !problems.is_empty() || digest != entry.digest {
                 kept.push(format!(
                     "{}: the directory changed since the plan ({}), so unsure data is kept",

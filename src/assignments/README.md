@@ -60,6 +60,20 @@ events in `records/<id>/events/`, the mutable claim in `claims/`, and queued
 intent in `outbox/`. Human issue files are never written by this code, and a
 test proves they stay byte-identical across a full lifecycle.
 
+A scratch root may be relative, and for a store a team commits it should be.
+`--scratch-root assignments/scratch` stays exactly that way in the config and
+resolves against the beads directory whenever an allocation is prepared,
+planned, or recycled, so it names `.minibeads/assignments/scratch` from every
+working directory and in every checkout rather than baking in one machine's
+home directory. An absolute root still means itself, and re-init treats both
+spellings the same way: a root the store lacks merges in, the same root
+spelled another way writes nothing, and a different one refuses as
+`scratch-root-conflict` with the config untouched. Markers and plan digests
+only ever see the resolved path, so recycling is no weaker under a relative
+root. Allocating under the beads directory does put local work inside a
+checkout, though, so a repository store wants a `.gitignore` entry for the
+scratch directory itself while the journal around it stays tracked.
+
 ## Who may take which door
 
 Actors are self-asserted environment variables, so this is protocol rather

@@ -584,3 +584,75 @@ fn a_stranger_cant_close_or_recycle_finished_work_and_keeping_it_all_exits_3() {
     assert!(kept[0].as_str().unwrap().contains("pinned"), "{report}");
     assert!(dir.join("alloc/scratch-kept").is_dir());
 }
+
+#[test]
+fn a_relative_scratch_root_travels_with_the_repository_store() {
+    // The store a team commits starts without the disk layer, gains a
+    // relative root by re-init, and then allocates in the same place even
+    // when the caller runs from somewhere else entirely.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    run(dir, None, &["init", "--prefix", "human"]);
+    run(
+        dir,
+        None,
+        &[
+            "assignment",
+            "init",
+            "--partition",
+            "p1",
+            "--coordinator-lane",
+            "reg/coord",
+        ],
+    );
+    let added = run(
+        dir,
+        None,
+        &[
+            "--json",
+            "assignment",
+            "init",
+            "--partition",
+            "p1",
+            "--scratch-root",
+            "assignments/scratch",
+        ],
+    );
+    let added: serde_json::Value = serde_json::from_str(&added).unwrap();
+    assert_eq!(added["scratch_root"], "assignments/scratch", "{added}");
+    assert_eq!(
+        added["added"],
+        serde_json::json!(["scratch root assignments/scratch (relative to the beads directory)"]),
+        "{added}"
+    );
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    let beads = dir.join(".minibeads");
+    run(
+        elsewhere.path(),
+        Some("coord"),
+        &[
+            "--mb-beads-dir",
+            beads.to_str().unwrap(),
+            "assignment",
+            "create",
+            "a1",
+            "--op",
+            "c1",
+            "--allocation",
+            "scratch-a",
+        ],
+    );
+    assert!(dir
+        .join(".minibeads/assignments/scratch/scratch-a/.mb-assignment-allocation.json")
+        .is_file());
+    assert!(!elsewhere.path().join("assignments").exists());
+
+    // The help says what the path is relative to, since the config alone
+    // can't.
+    let help = run(dir, None, &["assignment", "init", "--help"]);
+    assert!(
+        help.contains("resolves against") && help.contains("beads directory"),
+        "{help}"
+    );
+}

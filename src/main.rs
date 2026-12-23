@@ -1241,6 +1241,9 @@ enum AssignmentCommands {
         partition: String,
         /// Where this prototype creates its own scratch allocations. Without
         /// it, allocations are declarations only and recycling refuses them.
+        /// A relative path stays relative in the config and resolves against
+        /// the beads directory, so `assignments/scratch` is safe to commit in
+        /// a repository store; an absolute path means itself.
         #[arg(long)]
         scratch_root: Option<PathBuf>,
         /// Coordinator lane, as REGISTRY/LANE (repeatable). It may hold
