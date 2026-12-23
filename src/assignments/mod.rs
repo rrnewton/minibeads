@@ -25,9 +25,9 @@ pub use fold::{
     fold_events, ready_ids, AssignmentView, Conflict, ConflictCategory, FoldedStore, WritableCheck,
 };
 pub use store::{
-    AssignmentStore, Counters, DoctorReport, FlushReport, InitRequest, Mutation, OfflineAction,
-    OfflineIntent, PruneReport, ReadyDuration, RecycleEntry, RecyclePlan, RecycleReport,
-    ReportOutcome,
+    AssignmentStore, Counters, DoctorReport, FlushReport, InitOutcome, InitRequest, Mutation,
+    OfflineAction, OfflineIntent, PruneReport, ReadyDuration, RecycleEntry, RecyclePlan,
+    RecycleReport, ReportOutcome,
 };
 
 use chrono::{DateTime, Utc};
@@ -528,6 +528,15 @@ pub enum ExemptionKind {
     Standing,
 }
 
+impl ExemptionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Coordinator => "coordinator",
+            Self::Standing => "standing",
+        }
+    }
+}
+
 /// A lane allowed more than one active assignment, declared in config. The
 /// exemption is never inferred from a name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -535,6 +544,27 @@ pub struct LaneExemption {
     pub registry: RegistryId,
     pub lane: LaneId,
     pub kind: ExemptionKind,
+}
+
+impl LaneExemption {
+    /// The lane itself, whatever kind of exemption it holds.
+    pub fn lane_label(&self) -> String {
+        format!("{}/{}", self.registry, self.lane)
+    }
+    /// How a receipt names this declaration, for example
+    /// `coordinator lane reg/coord`.
+    pub fn label(&self) -> String {
+        format!("{} lane {}", self.kind.label(), self.lane_label())
+    }
+}
+
+/// A path count as a person reads it: `1 path`, never `1 paths`.
+pub(crate) fn path_count_label(count: usize) -> String {
+    if count == 1 {
+        "1 path".to_owned()
+    } else {
+        format!("{count} paths")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

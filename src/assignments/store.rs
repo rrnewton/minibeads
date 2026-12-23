@@ -51,6 +51,31 @@ pub struct InitRequest {
     pub lane_exemptions: Vec<LaneExemption>,
 }
 
+/// What one `init` call did, so its receipt can't claim more than it wrote.
+/// `added` names the config a re-init merged into a store that lacked it,
+/// in the order the receipt should read it, and stays empty when the store
+/// was created here or nothing changed.
+#[derive(Clone, Debug, Serialize)]
+pub struct InitOutcome {
+    pub config: Config,
+    pub created: bool,
+    pub added: Vec<String>,
+}
+
+/// The exemptions one request really declares. An exemption repeated the
+/// same way counts once, while a lane declared as both coordinator and
+/// standing keeps both declarations, because the kinds say why a lane is
+/// exempt and nothing makes those reasons exclusive.
+fn declared_exemptions(requested: Vec<LaneExemption>) -> Vec<LaneExemption> {
+    let mut declared: Vec<LaneExemption> = Vec::new();
+    for exemption in requested {
+        if !declared.contains(&exemption) {
+            declared.push(exemption);
+        }
+    }
+    declared
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ReportOutcome {
     pub kind: String,
@@ -243,10 +268,17 @@ impl AssignmentStore {
         Ok(Lock::acquire(&self.beads_dir)?)
     }
 
-    /// Opt this store in. Init works on a store that already has human issues
-    /// and doesn't touch them, and a second init for the same partition
-    /// returns the existing config without writing.
-    pub fn init(&self, request: InitRequest) -> Result<Config> {
+    /// Opt this store in, or add the config an opted-in store still lacks.
+    ///
+    /// Init works on a store that already has human issues and doesn't touch
+    /// them. Running it again is how a team climbs the layers without
+    /// rebuilding anything: a scratch root or a coordinator lane the store
+    /// didn't have merges in and the receipt names it, while config that
+    /// contradicts what's stored refuses by name and writes nothing at all,
+    /// merged lanes in the same call included. Omitted flags keep what's
+    /// configured, because they aren't a removal request, so an identical
+    /// or partial re-init returns the existing config without writing.
+    pub fn init(&self, request: InitRequest) -> Result<InitOutcome> {
         if !self.beads_dir.is_dir() {
             return Err(invalid(format!(
                 "no minibeads store at {}; run `mb init` first, because assignments ride on a store instead of creating one",
@@ -255,18 +287,9 @@ impl AssignmentStore {
         }
         let _lock = Lock::acquire(&self.beads_dir)?;
         if self.is_initialized() {
-            let config = self.read_config()?;
-            if config.partition == request.partition {
-                return Ok(config);
-            }
-            return Err(conflict(
-                "partition-conflict",
-                format!(
-                    "this store already belongs to partition {}, and one store has one configured partition, so {} can't take it over",
-                    config.partition, request.partition
-                ),
-            ));
+            return self.reinit(request);
         }
+        let lane_exemptions = declared_exemptions(request.lane_exemptions);
         for dir in ["records", "claims", "outbox"] {
             fs::create_dir_all(self.root().join(dir))?;
         }
@@ -277,12 +300,85 @@ impl AssignmentStore {
             created_op: request.op_id,
             retention: RetentionPolicy::default(),
             transition_table_hash: transition_table_hash(),
-            lane_exemptions: request.lane_exemptions,
+            lane_exemptions,
             scratch_root: request.scratch_root,
             extra: Map::new(),
         };
         write_json(&self.config_path(), &config)?;
-        Ok(config)
+        Ok(InitOutcome {
+            config,
+            created: true,
+            added: Vec::new(),
+        })
+    }
+
+    /// The merge half of [`Self::init`], under the same store lock. Every
+    /// conflict is settled in memory first, which is what makes a refusal
+    /// whole: the config on disk isn't touched until the merged one is
+    /// known to be legal, and then one atomic write lands it.
+    fn reinit(&self, request: InitRequest) -> Result<InitOutcome> {
+        let mut config = self.read_config()?;
+        if config.partition != request.partition {
+            return Err(conflict(
+                "partition-conflict",
+                format!(
+                    "this store already belongs to partition {}, and one store has one configured partition, so {} can't take it over",
+                    config.partition, request.partition
+                ),
+            ));
+        }
+        let mut added = Vec::new();
+        if let Some(root) = request.scratch_root {
+            match &config.scratch_root {
+                None => {
+                    added.push(format!("scratch root {}", root.display()));
+                    config.scratch_root = Some(root);
+                }
+                // Path equality normalizes separators, so a trailing slash
+                // is the same root rather than a contradiction.
+                Some(existing) if *existing == root => {}
+                Some(existing) => {
+                    return Err(conflict(
+                        "scratch-root-conflict",
+                        format!(
+                            "this store already keeps its scratch allocations under {}, so it won't move them to {}; the allocations and markers under the old root are what recycling recognizes, and no command migrates them yet, so re-run without --scratch-root to keep the configured root",
+                            existing.display(),
+                            root.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        // Exemptions are a set of declarations, so a lane the store lacks
+        // in this kind merges in even when it already holds the other kind.
+        for exemption in declared_exemptions(request.lane_exemptions) {
+            if config.lane_exemptions.contains(&exemption) {
+                continue;
+            }
+            added.push(exemption.label());
+            config.lane_exemptions.push(exemption);
+        }
+        if added.is_empty() {
+            return Ok(InitOutcome {
+                config,
+                created: false,
+                added,
+            });
+        }
+        // Only a write needs the schema understood. Reading an unchanged
+        // newer config back stays legal, as it was before merging existed.
+        check_schema(
+            &config.schema,
+            "mb-assignment-config",
+            CONFIG_SCHEMA,
+            "assignments/config.json",
+        )?;
+        write_json(&self.config_path(), &config)?;
+        Ok(InitOutcome {
+            config,
+            created: false,
+            added,
+        })
     }
 
     pub fn config(&self) -> Result<Config> {
@@ -1658,7 +1754,10 @@ impl AssignmentStore {
                 "writable_set",
                 GuardStatus::Passed,
                 None,
-                format!("{} paths inside the declared set", check.paths.len()),
+                format!(
+                    "{} inside the declared set",
+                    path_count_label(check.paths.len())
+                ),
             )),
             (Some(_), Some(check)) => {
                 guards.push(guard(

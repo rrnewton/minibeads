@@ -1320,3 +1320,275 @@ fn blocked_waiting_counters_and_prune_report_only() {
         .iter()
         .any(|n| n.contains("not a supported downgrade")));
 }
+
+fn lane_exemption(registry: &str, lane: &str, kind: ExemptionKind) -> LaneExemption {
+    LaneExemption {
+        registry: RegistryId::parse(registry).unwrap(),
+        lane: LaneId::parse(lane).unwrap(),
+        kind,
+    }
+}
+
+fn init_request(
+    partition: &str,
+    seconds: i64,
+    scratch_root: Option<PathBuf>,
+    lane_exemptions: Vec<LaneExemption>,
+) -> InitRequest {
+    InitRequest {
+        partition: PartitionId::parse(partition).unwrap(),
+        at: at(seconds),
+        op_id: None,
+        scratch_root,
+        lane_exemptions,
+    }
+}
+
+#[test]
+fn reinit_adds_a_scratch_root_and_lanes_a_store_lacks() {
+    let f = Fixture::bare();
+    human_issue(&f, "A human plan");
+    let issues = snapshot(&f.beads.join("issues"));
+    let mut first = init_request("p1", 0, None, Vec::new());
+    first.op_id = Some(OpId::parse("op-init-1").unwrap());
+    let created = f.store.init(first).unwrap();
+    assert!(created.created && created.added.is_empty());
+    // The basic layer is complete on its own before disk config arrives.
+    f.dispatch("plain");
+    // An unknown config field from a newer minor writer rides through.
+    let config_path = f.store.root().join("config.json");
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    raw["future_hint"] = serde_json::json!({"n": 1});
+    fs::write(&config_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+    let coord_lane = lane_exemption("test-registry", "coord", ExemptionKind::Coordinator);
+    let watch_lane = lane_exemption("test-registry", "watch", ExemptionKind::Standing);
+    let mut again = init_request(
+        "p1",
+        500,
+        Some(f.scratch.clone()),
+        vec![coord_lane.clone(), watch_lane.clone(), coord_lane.clone()],
+    );
+    again.op_id = Some(OpId::parse("op-init-2").unwrap());
+    let outcome = f.store.init(again).unwrap();
+    assert!(!outcome.created);
+    assert_eq!(
+        outcome.added,
+        vec![
+            format!("scratch root {}", f.scratch.display()),
+            "coordinator lane test-registry/coord".to_owned(),
+            "standing lane test-registry/watch".to_owned(),
+        ],
+        "a duplicated lane in the request is added once"
+    );
+    let config = f.store.config().unwrap();
+    assert_eq!(config, outcome.config);
+    assert_eq!(config.scratch_root.as_ref(), Some(&f.scratch));
+    assert_eq!(config.lane_exemptions, vec![coord_lane, watch_lane]);
+    assert_eq!(config.created_at, at(0), "a merge is not a recreation");
+    assert_eq!(config.created_op, Some(OpId::parse("op-init-1").unwrap()));
+    assert_eq!(config.extra["future_hint"], serde_json::json!({"n": 1}));
+    assert_eq!(snapshot(&f.beads.join("issues")), issues);
+
+    // The added config works, not just parses. The prototype owns a new
+    // allocation under the root it didn't have at first init, and both
+    // declared lanes can hold several active assignments.
+    f.dispatch_with("disk", |facts| {
+        facts.allocations = vec![AllocationId::parse("scratch-disk").unwrap()];
+    });
+    assert!(f
+        .scratch
+        .join("scratch-disk/.mb-assignment-allocation.json")
+        .is_file());
+    for name in ["coord-a", "coord-b", "watch-a", "watch-b"] {
+        f.dispatch(name);
+    }
+    f.store
+        .claim(&f.m(coord(), 20), &id("coord-a"), 60)
+        .unwrap();
+    f.store
+        .claim(&f.m(coord(), 21), &id("coord-b"), 60)
+        .unwrap();
+    let watch = actor("watch", "digest-watch");
+    f.store
+        .claim(&f.m(watch.clone(), 22), &id("watch-a"), 60)
+        .unwrap();
+    f.store.claim(&f.m(watch, 23), &id("watch-b"), 60).unwrap();
+    f.store
+        .claim(&f.m(worker(), 24), &id("disk"), 3_600)
+        .unwrap();
+    f.completed("disk", "d1");
+    f.store
+        .close(&f.m(coord(), 50), &id("disk"), "accepted")
+        .unwrap();
+    let recycled = f
+        .store
+        .recycle(&f.m(coord(), 60), &id("disk"), None)
+        .unwrap();
+    assert_eq!(
+        recycled.removed,
+        vec![AllocationId::parse("scratch-disk").unwrap()]
+    );
+    assert_eq!(f.store.show(&id("plain")).unwrap().state, State::Queued);
+}
+
+#[test]
+fn reinit_that_contradicts_the_config_refuses_by_name_and_writes_nothing() {
+    let f = Fixture::new(); // scratch root plus the coordinator lane
+    f.dispatch("a");
+    let before = snapshot(&f.store.root());
+
+    let error = f
+        .store
+        .init(init_request("elsewhere", 10, None, Vec::new()))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("partition-conflict") && error.contains("p1") && error.contains("elsewhere"),
+        "{error}"
+    );
+
+    // A different root refuses even when the same call also carries a lane
+    // the store lacks. The refusal is whole, so the lane doesn't sneak in.
+    let other_root = f.scratch.with_file_name("other-allocations");
+    let error = f
+        .store
+        .init(init_request(
+            "p1",
+            11,
+            Some(other_root.clone()),
+            vec![lane_exemption(
+                "test-registry",
+                "watch",
+                ExemptionKind::Standing,
+            )],
+        ))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("scratch-root-conflict")
+            && error.contains(&f.scratch.display().to_string())
+            && error.contains(&other_root.display().to_string()),
+        "{error}"
+    );
+
+    assert_eq!(
+        snapshot(&f.store.root()),
+        before,
+        "every refusal wrote nothing"
+    );
+
+    // A lane isn't a contradiction. The kinds say why a lane is exempt, and
+    // nothing makes those reasons exclusive, so the coordinator lane can
+    // gain a standing declaration and the same lane name in another
+    // registry merges too.
+    let outcome = f
+        .store
+        .init(init_request(
+            "p1",
+            12,
+            None,
+            vec![
+                lane_exemption("test-registry", "coord", ExemptionKind::Standing),
+                lane_exemption("other-registry", "coord", ExemptionKind::Standing),
+            ],
+        ))
+        .unwrap();
+    assert_eq!(
+        outcome.added,
+        vec![
+            "standing lane test-registry/coord",
+            "standing lane other-registry/coord"
+        ]
+    );
+    assert_eq!(outcome.config.lane_exemptions.len(), 3);
+
+    // A fresh init accepts both kinds for one lane as well, and an exact
+    // repeat still counts once.
+    let bare = Fixture::bare();
+    let coord_lane = lane_exemption("test-registry", "coord", ExemptionKind::Coordinator);
+    let outcome = bare
+        .store
+        .init(init_request(
+            "p1",
+            0,
+            None,
+            vec![
+                coord_lane.clone(),
+                lane_exemption("test-registry", "coord", ExemptionKind::Standing),
+                coord_lane,
+            ],
+        ))
+        .unwrap();
+    assert!(outcome.created);
+    assert_eq!(outcome.config.lane_exemptions.len(), 2);
+}
+
+#[test]
+fn identical_or_partial_reinit_writes_nothing() {
+    let f = Fixture::new();
+    f.dispatch("a");
+    let before = snapshot(&f.store.root());
+    let coord_lane = lane_exemption("test-registry", "coord", ExemptionKind::Coordinator);
+    // Identical config at a later clock reading, duplicated lane included.
+    let mut same = init_request(
+        "p1",
+        999,
+        Some(f.scratch.join("")),
+        vec![coord_lane.clone(), coord_lane],
+    );
+    same.op_id = Some(OpId::parse("op-init-again").unwrap());
+    let outcome = f.store.init(same).unwrap();
+    assert!(!outcome.created && outcome.added.is_empty());
+    // Omitted flags keep what's configured. They aren't a removal request,
+    // which is what law12 already required of a bare second init.
+    let outcome = f
+        .store
+        .init(init_request("p1", 1_000, None, Vec::new()))
+        .unwrap();
+    assert!(outcome.added.is_empty());
+    assert_eq!(outcome.config.scratch_root.as_ref(), Some(&f.scratch));
+    assert_eq!(snapshot(&f.store.root()), before);
+
+    // A newer config schema can be read back unchanged, but this mb won't
+    // write a merge into it and guess at the new meaning.
+    let newer = Fixture::bare();
+    newer
+        .store
+        .init(init_request("p1", 0, None, Vec::new()))
+        .unwrap();
+    let config_path = newer.store.root().join("config.json");
+    let text = fs::read_to_string(&config_path).unwrap();
+    fs::write(
+        &config_path,
+        text.replace("mb-assignment-config/1", "mb-assignment-config/2"),
+    )
+    .unwrap();
+    let before = snapshot(&newer.store.root());
+    assert!(newer
+        .store
+        .init(init_request("p1", 1, None, Vec::new()))
+        .unwrap()
+        .added
+        .is_empty());
+    let error = newer
+        .store
+        .init(init_request(
+            "p1",
+            2,
+            Some(newer.scratch.clone()),
+            Vec::new(),
+        ))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("mb-assignment-config/2"), "{error}");
+    assert_eq!(snapshot(&newer.store.root()), before);
+}
+
+#[test]
+fn path_counts_read_as_english() {
+    assert_eq!(path_count_label(0), "0 paths");
+    assert_eq!(path_count_label(1), "1 path");
+    assert_eq!(path_count_label(2), "2 paths");
+}

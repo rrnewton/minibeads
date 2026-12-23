@@ -1225,6 +1225,15 @@ enum AssignmentCommands {
     /// Opt this store into assignments. Works on a store that already has
     /// human issues and doesn't touch them.
     ///
+    /// Running it again adds config the store still lacks, so a team can
+    /// declare a scratch root or a coordinator lane later without rebuilding
+    /// the store, and the receipt names what it added. Config that
+    /// contradicts what's stored (another partition or another scratch
+    /// root) refuses by name and writes nothing. Omitted flags keep what's
+    /// configured, so an identical re-init writes nothing. With --json the
+    /// config stays flat and the receipt rides beside it as `created` and
+    /// `added`.
+    ///
     /// Example: mb assignment init --partition team-a --scratch-root ~/agent_scratch/allocations --coordinator-lane reg/coord
     Init {
         /// The one partition that owns dispatch in this store (required)
@@ -1241,7 +1250,8 @@ enum AssignmentCommands {
         /// Standing lane allowed several active assignments, as REGISTRY/LANE
         #[arg(long = "standing-lane")]
         standing_lanes: Vec<String>,
-        /// Operation id recorded in the config (optional; init is idempotent)
+        /// Operation id recorded when the config is first created (optional;
+        /// a later merge keeps the original creation facts)
         #[arg(long)]
         op: Option<String>,
         /// Clock reading (RFC 3339; defaults to now)
@@ -1526,8 +1536,9 @@ enum AssignmentCommands {
         command: AssignmentOutboxCommands,
     },
     /// Check paths against the declared writable set and record the verdict.
-    /// Out-of-set paths exit 65; slice 1 enforces by checking and refusing the
-    /// finish door, not by sandboxing processes.
+    /// Out-of-set paths exit 65, with the human refusal on stderr and the
+    /// --json verdict still on stdout for scripts; slice 1 enforces by
+    /// checking and refusing the finish door, not by sandboxing processes.
     ///
     /// Example: git diff --name-only > paths.txt && mb assignment check-writable fix-parser --op op-5 --paths-file paths.txt
     CheckWritable {
@@ -1682,6 +1693,23 @@ fn print_assignment_json<T: serde::Serialize>(value: &T) -> Result<()> {
     Ok(())
 }
 
+/// The task pointer as a person reads it. A reference to an issue that
+/// wasn't in this store when the work was dispatched says so in every human
+/// line, instead of leaving that fact to JSON alone. Dispatching without a
+/// task_ref stays unremarkable, because the pointer is optional.
+fn assignment_task_ref_label(
+    task: Option<&assignments::TaskRef>,
+    present_at_dispatch: bool,
+) -> Option<String> {
+    task.map(|task| {
+        if present_at_dispatch {
+            format!("task_ref={task}")
+        } else {
+            format!("task_ref={task} (absent at dispatch)")
+        }
+    })
+}
+
 fn assignment_line(view: &assignments::AssignmentView) -> String {
     let mut line = format!(
         "{} [{}] epoch {} role={} generation={}",
@@ -1704,8 +1732,11 @@ fn assignment_line(view: &assignments::AssignmentView) -> String {
                 .join(",")
         ));
     }
-    if let Some(task) = &view.facts.task_ref {
-        line.push_str(&format!(" task_ref={task}"));
+    if let Some(task) = assignment_task_ref_label(
+        view.facts.task_ref.as_ref(),
+        view.task_ref_present_at_dispatch,
+    ) {
+        line.push_str(&format!(" {task}"));
     }
     if !view.facts.summary.is_empty() {
         line.push_str(&format!(" {}", view.facts.summary));
@@ -1768,7 +1799,7 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
             for lane in &standing_lanes {
                 exemptions.push(lane_exemption(lane, ExemptionKind::Standing)?);
             }
-            let config = store.init(InitRequest {
+            let outcome = store.init(InitRequest {
                 partition: PartitionId::parse(&partition)?,
                 at: assignment_timestamp(&at)?,
                 op_id: op.map(|op| OpId::parse(&op)).transpose()?,
@@ -1776,12 +1807,34 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                 lane_exemptions: exemptions,
             })?;
             if json {
-                print_assignment_json(&config)
-            } else {
+                // The config stays flat, as scripts already read it, and the
+                // receipt rides beside it. Neither field is stored.
+                let mut value = serde_json::to_value(&outcome.config)?;
+                if let serde_json::Value::Object(map) = &mut value {
+                    map.insert("created".into(), serde_json::json!(outcome.created));
+                    map.insert("added".into(), serde_json::json!(outcome.added));
+                }
+                print_assignment_json(&value)
+            } else if outcome.created {
                 println!(
                     "Assignments are on for partition {} in {}. Human issues weren't touched.",
-                    config.partition,
+                    outcome.config.partition,
                     store.root().display()
+                );
+                Ok(())
+            } else if outcome.added.is_empty() {
+                println!(
+                    "Assignments were already on for partition {} in {}; nothing changed. Human issues weren't touched.",
+                    outcome.config.partition,
+                    store.root().display()
+                );
+                Ok(())
+            } else {
+                println!(
+                    "Assignments were already on for partition {} in {}; added {}. Human issues weren't touched.",
+                    outcome.config.partition,
+                    store.root().display(),
+                    outcome.added.join(", ")
                 );
                 Ok(())
             }
@@ -2233,16 +2286,20 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
             });
             let check =
                 store.check_writable(&assignment_mutation(&mutation)?, &id, paths, total)?;
+            // A refusal is an error, so the human line belongs on stderr
+            // beside exit 65. The JSON verdict stays on stdout, because a
+            // script reading --json shouldn't have to merge two streams to
+            // learn that the check failed.
             if json {
                 print_assignment_json(&check)?;
             } else if check.passed {
                 println!(
-                    "{id}: {} paths inside the declared writable set.",
-                    check.paths.len()
+                    "{id}: {} inside the declared writable set.",
+                    assignments::path_count_label(check.paths.len())
                 );
             } else {
                 for violation in &check.violations {
-                    println!("{id}: {violation}");
+                    eprintln!("{id}: {violation}");
                 }
             }
             if check.passed {
@@ -5353,5 +5410,20 @@ mod body_input_tests {
         )
         .expect_err("linking and editing in one command must not bypass the guard");
         assert!(err.to_string().contains("minibeads-2"));
+    }
+
+    #[test]
+    fn assignment_human_line_notes_a_task_absent_at_dispatch() {
+        let task = assignments::TaskRef::parse("agent-utils-3402").unwrap();
+        assert_eq!(
+            assignment_task_ref_label(Some(&task), false).as_deref(),
+            Some("task_ref=agent-utils-3402 (absent at dispatch)")
+        );
+        assert_eq!(
+            assignment_task_ref_label(Some(&task), true).as_deref(),
+            Some("task_ref=agent-utils-3402")
+        );
+        // No pointer at all isn't a dangling pointer, so it earns no note.
+        assert_eq!(assignment_task_ref_label(None, false), None);
     }
 }

@@ -12,7 +12,12 @@ an assignment may point at a human issue through `task_ref` and never the
 reverse, and disk declarations ride along as optional per-assignment facts.
 That ordering matters for adoption: init works on a store that already has
 human issues, and a team adds assignments on one dispatch and a writable set
-on a later one, without rebuilding its store or migrating anything.
+on a later one, without rebuilding its store or migrating anything. Running
+`mb assignment init` again is part of that path, because a store that opted
+in without a scratch root has to be able to gain one before its allocations
+become recyclable. A re-init merges the config the store lacks and names what
+it added, refuses config that contradicts what's stored, and writes nothing
+when it repeats what's already there.
 
 ## Where the code lives
 
