@@ -5,6 +5,15 @@
 //! skewed clocks therefore produce the same views. An event the fold can't
 //! apply becomes a named conflict and the last legal state stays readable;
 //! timestamps never settle a conflict.
+//!
+//! A sequence can name several events when two machines wrote from one base
+//! and git merged their event files. Those events are concurrent, and the
+//! fold treats them by what they actually contend over: independent
+//! assignments and growing records fold in a deterministic order, while
+//! competing claims on one assignment take hold for neither side. The
+//! assignment stays at its pre-merge state, its later events stay
+//! quarantined, and a coordinator's `merge-conflict-resolved` event is what
+//! lets the fold replay the chosen lineage under a fresh generation.
 
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -81,6 +90,30 @@ pub struct WritableCheck {
     pub claim_generation: ClaimGeneration,
 }
 
+/// One claim in a merge conflict, named well enough for a coordinator to
+/// choose between the contenders without opening event files.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MergeContender {
+    pub event_id: EventId,
+    pub op_id: OpId,
+    pub kind: String,
+    pub holder: Actor,
+    pub generation: ClaimGeneration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Timestamp>,
+}
+
+/// Competing claims at one sequence, and how much history is waiting on a
+/// coordinator's choice. The view stays at its pre-merge state while this
+/// is present, because showing either claimant as holder would be a coin
+/// flip presented as a resolution.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MergeClaimConflict {
+    pub sequence: Sequence,
+    pub contenders: Vec<MergeContender>,
+    pub quarantined_events: usize,
+}
+
 /// One assignment as the fold sees it. Readiness isn't stored here, because
 /// it's derived from the blockers' states at query time.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -105,6 +138,8 @@ pub struct AssignmentView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writable_check: Option<WritableCheck>,
     pub recycled_allocations: Vec<AllocationId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_conflict: Option<MergeClaimConflict>,
     pub history: Vec<EventId>,
     pub created_at: Timestamp,
     pub created_by: Actor,
@@ -151,9 +186,11 @@ impl FoldedStore {
     }
     /// Readiness is derived, never stored: queued, no active claim, and every
     /// blocker closed. A finished blocker isn't enough, because nobody has
-    /// accepted its work yet.
+    /// accepted its work yet, and work frozen on competing claims isn't
+    /// ready for a third lane to claim.
     pub fn is_ready(&self, view: &AssignmentView) -> bool {
         view.state == State::Queued
+            && view.merge_conflict.is_none()
             && view.active_claim().is_none()
             && view.dependencies.iter().all(|blocker| {
                 self.assignments
@@ -377,6 +414,249 @@ pub(crate) fn event_rejection(event: &Event) -> Option<Conflict> {
     None
 }
 
+fn claim_establishing(event: &Event) -> Option<&Claim> {
+    match &event.event {
+        EventKind::Claimed { claim, .. } | EventKind::ClaimTakenOver { claim, .. }
+            if claim.holder.is_some() =>
+        {
+            Some(claim)
+        }
+        _ => None,
+    }
+}
+
+fn contender(event: &Event) -> MergeContender {
+    let claim = claim_establishing(event).expect("contenders establish claims");
+    MergeContender {
+        event_id: event.event_id.clone(),
+        op_id: event.op_id.clone(),
+        kind: event.event.name().to_owned(),
+        holder: claim.holder.clone().expect("checked above"),
+        generation: claim.generation,
+        until: claim.until,
+    }
+}
+
+/// Claims written at one sequence for one assignment by different agents,
+/// plus the resolution a coordinator recorded for them, if a valid one
+/// exists. The same agent claiming twice isn't contention over authority,
+/// and a claim with no holder establishes nothing.
+struct ContestedGroup {
+    contenders: Vec<Event>,
+    resolution: Option<Event>,
+}
+
+enum ResolutionVerdict {
+    Chosen,
+    Duplicate,
+    Invalid(String),
+}
+
+/// Which merge groups need a person, and what each resolution event is
+/// worth. A valid resolution has to name a real group, pick one of its
+/// contenders, list exactly the losers, fence past every contested
+/// generation, and sit after the sequence it settles. The first valid one
+/// in journal order counts; later ones are named rather than applied over
+/// the top of it.
+fn contested_groups(
+    admitted: &[Event],
+) -> (
+    BTreeMap<(AssignmentId, u64), ContestedGroup>,
+    BTreeMap<EventId, ResolutionVerdict>,
+) {
+    let mut groups: BTreeMap<(AssignmentId, u64), ContestedGroup> = BTreeMap::new();
+    for event in admitted {
+        if claim_establishing(event).is_some() {
+            groups
+                .entry((
+                    event.assignment_id.clone(),
+                    event.sequence.expect("checked above").get(),
+                ))
+                .or_insert_with(|| ContestedGroup {
+                    contenders: Vec::new(),
+                    resolution: None,
+                })
+                .contenders
+                .push(event.clone());
+        }
+    }
+    groups.retain(|_, group| {
+        let mut agents: Vec<&Actor> = Vec::new();
+        for event in &group.contenders {
+            let holder = claim_establishing(event)
+                .and_then(|claim| claim.holder.as_ref())
+                .expect("checked above");
+            if !agents.iter().any(|seen| seen.same_agent(holder)) {
+                agents.push(holder);
+            }
+        }
+        agents.len() > 1
+    });
+
+    let mut verdicts = BTreeMap::new();
+    for event in admitted {
+        let EventKind::MergeConflictResolved {
+            sequence,
+            winner_event_id,
+            winner_op_id,
+            loser_event_ids,
+            generation,
+            ..
+        } = &event.event
+        else {
+            continue;
+        };
+        let key = (event.assignment_id.clone(), sequence.get());
+        let verdict = match groups.get_mut(&key) {
+            None => ResolutionVerdict::Invalid(format!(
+                "it names sequence {sequence}, where {} has no competing claims",
+                event.assignment_id
+            )),
+            Some(group) if group.resolution.is_some() => ResolutionVerdict::Duplicate,
+            Some(group) => {
+                let winner = group
+                    .contenders
+                    .iter()
+                    .find(|c| &c.event_id == winner_event_id);
+                let losers: BTreeSet<&EventId> = group
+                    .contenders
+                    .iter()
+                    .map(|c| &c.event_id)
+                    .filter(|id| *id != winner_event_id)
+                    .collect();
+                let named: BTreeSet<&EventId> = loser_event_ids.iter().collect();
+                let contested_generation = group
+                    .contenders
+                    .iter()
+                    .filter_map(|c| claim_establishing(c))
+                    .map(|claim| claim.generation)
+                    .max()
+                    .unwrap_or_default();
+                if event.sequence.expect("checked above") <= *sequence {
+                    ResolutionVerdict::Invalid(
+                        "it sits at or before the sequence it claims to settle".into(),
+                    )
+                } else if winner.is_none_or(|winner| &winner.op_id != winner_op_id) {
+                    ResolutionVerdict::Invalid(format!(
+                        "its winner {winner_op_id} isn't one of the contenders at sequence {sequence}"
+                    ))
+                } else if named != losers {
+                    ResolutionVerdict::Invalid(
+                        "its losers aren't exactly the other contenders".into(),
+                    )
+                } else if *generation <= contested_generation {
+                    ResolutionVerdict::Invalid(format!(
+                        "generation {generation} doesn't fence past the contested generation {contested_generation}"
+                    ))
+                } else {
+                    group.resolution = Some(event.clone());
+                    ResolutionVerdict::Chosen
+                }
+            }
+        };
+        verdicts.insert(event.event_id.clone(), verdict);
+    }
+    (groups, verdicts)
+}
+
+/// Record what a resolution event settles. The winner's lineage already
+/// replayed by the time the fold reaches this event — that's what the
+/// pre-scan buys — so what's left is the fence: every claim token from
+/// before the merge stops working, whoever holds the assignment now. A
+/// finished or released assignment stays that way, because choosing a
+/// lineage isn't resurrecting a claim its holder already gave up.
+fn apply_resolution(
+    assignments: &mut BTreeMap<AssignmentId, AssignmentView>,
+    conflicts: &mut Vec<Conflict>,
+    verdicts: &BTreeMap<EventId, ResolutionVerdict>,
+    event: &Event,
+) {
+    let EventKind::MergeConflictResolved {
+        sequence,
+        generation,
+        until,
+        ..
+    } = &event.event
+    else {
+        return;
+    };
+    match verdicts.get(&event.event_id) {
+        Some(ResolutionVerdict::Duplicate) => {
+            conflicts.push(
+                Conflict::new(
+                    "duplicate-merge-resolution",
+                    ConflictCategory::Duplicate,
+                    format!("sequence {sequence} on {} already has a resolution in the journal, so this later one doesn't move the assignment again", event.assignment_id),
+                )
+                .on(event)
+                .held_by(event.actor.label()),
+            );
+            return;
+        }
+        Some(ResolutionVerdict::Invalid(problem)) => {
+            conflicts.push(
+                Conflict::new(
+                    "invalid-merge-resolution",
+                    ConflictCategory::Illegal,
+                    format!(
+                        "this resolution of {} doesn't count, because {problem}",
+                        event.assignment_id
+                    ),
+                )
+                .on(event)
+                .held_by(event.actor.label()),
+            );
+            return;
+        }
+        _ => {}
+    }
+    let Some(view) = assignments.get_mut(&event.assignment_id) else {
+        conflicts.push(
+            Conflict::new(
+                "missing-created",
+                ConflictCategory::Missing,
+                format!(
+                    "event {} names {}, which has no created event in the journal",
+                    event.event_id, event.assignment_id
+                ),
+            )
+            .on(event)
+            .held_by(event.actor.label()),
+        );
+        return;
+    };
+    // A hand-written fence can name a generation a later takeover already
+    // passed. Never lower the fence to meet it.
+    let fenced = if *generation > view.claim_generation() {
+        *generation
+    } else {
+        view.claim_generation().next()
+    };
+    match &mut view.claim {
+        Some(claim) => {
+            claim.generation = fenced;
+            claim.op_id = event.op_id.clone();
+            if claim.is_active() {
+                claim.until = Some(*until);
+            }
+        }
+        None => {
+            view.claim = Some(Claim {
+                schema: CLAIM_SCHEMA.into(),
+                assignment_id: view.assignment_id.clone(),
+                holder: None,
+                generation: fenced,
+                claimed_at: None,
+                until: None,
+                op_id: event.op_id.clone(),
+                extra: Map::new(),
+            });
+        }
+    }
+    view.merge_conflict = None;
+    view.history.push(event.event_id.clone());
+}
+
 pub fn fold_events(input: Vec<Event>) -> FoldedStore {
     let mut conflicts = Vec::new();
     let mut by_id: BTreeMap<EventId, Vec<Event>> = BTreeMap::new();
@@ -421,9 +701,22 @@ pub fn fold_events(input: Vec<Event>) -> FoldedStore {
         }
         admitted.extend(chosen);
     }
+    // Sequence first, as always. Inside one sequence the events are
+    // concurrent — two machines wrote them from one base — so epoch and
+    // claim generation order them next: work written under an earlier
+    // generation was predicated on that authority and shouldn't go stale
+    // just because a claim it never saw shares its sequence. A creation
+    // leads its batch, and event id breaks what's left, which keeps the
+    // fold deterministic without pretending clocks settled anything.
     admitted.sort_by(|a, b| {
         a.sequence
             .cmp(&b.sequence)
+            .then(a.epoch.cmp(&b.epoch))
+            .then(a.claim_generation.cmp(&b.claim_generation))
+            .then(
+                (!matches!(a.event, EventKind::Created { .. }))
+                    .cmp(&!matches!(b.event, EventKind::Created { .. })),
+            )
             .then(a.event_id.cmp(&b.event_id))
     });
 
@@ -435,7 +728,7 @@ pub fn fold_events(input: Vec<Event>) -> FoldedStore {
                 Conflict::new(
                     "duplicate-sequence",
                     ConflictCategory::Duplicate,
-                    format!("sequence {sequence} names more than one event; the fold applies them in event-id order so the result stays deterministic"),
+                    format!("sequence {sequence} names more than one event written from one base; concurrent events fold in epoch, claim-generation, and event-id order, and competing claims on one assignment become a merge-claim-conflict instead of a coin flip"),
                 )
                 .on(event)
                 .held_by(event.actor.label()),
@@ -461,9 +754,92 @@ pub fn fold_events(input: Vec<Event>) -> FoldedStore {
         previous = Some(sequence);
     }
 
+    let (groups, verdicts) = contested_groups(&admitted);
     let mut assignments: BTreeMap<AssignmentId, AssignmentView> = BTreeMap::new();
     let mut graph: BTreeMap<AssignmentId, BTreeSet<AssignmentId>> = BTreeMap::new();
-    for event in &admitted {
+    let mut frozen: BTreeSet<AssignmentId> = BTreeSet::new();
+    for (index, event) in admitted.iter().enumerate() {
+        if frozen.contains(&event.assignment_id) {
+            continue;
+        }
+        if matches!(event.event, EventKind::MergeConflictResolved { .. }) {
+            apply_resolution(&mut assignments, &mut conflicts, &verdicts, event);
+            continue;
+        }
+        let sequence = event.sequence.expect("checked above");
+        if let Some(group) = groups.get(&(event.assignment_id.clone(), sequence.get())) {
+            if group
+                .contenders
+                .iter()
+                .any(|c| c.event_id == event.event_id)
+            {
+                match &group.resolution {
+                    // The chosen lineage replays and the other claims don't.
+                    // Growing records from either side still land below,
+                    // because evidence isn't authority and deleting work a
+                    // lane actually did wouldn't make the record truer.
+                    Some(resolution) => {
+                        let EventKind::MergeConflictResolved {
+                            winner_event_id, ..
+                        } = &resolution.event
+                        else {
+                            unreachable!("a resolution is a resolution event")
+                        };
+                        if winner_event_id != &event.event_id {
+                            continue;
+                        }
+                    }
+                    None if assignments.contains_key(&event.assignment_id) => {
+                        let quarantined = admitted[index..]
+                            .iter()
+                            .filter(|e| e.assignment_id == event.assignment_id)
+                            .count();
+                        let contenders: Vec<MergeContender> =
+                            group.contenders.iter().map(contender).collect();
+                        let named = contenders
+                            .iter()
+                            .map(|c| {
+                                format!(
+                                    "{} by {} (--winner-op {})",
+                                    c.kind,
+                                    c.holder.label(),
+                                    c.op_id
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        conflicts.push(
+                            Conflict::new(
+                                "merge-claim-conflict",
+                                ConflictCategory::Claim,
+                                format!("{} was claimed more than once at sequence {sequence} from one base ({named}), so neither claim takes hold and {quarantined} events from the competing claims onward are quarantined; a coordinator settles it with `mb assignment resolve-merge {} --winner-op OP --op OP`, and the journal keeps both lineages until then", event.assignment_id, event.assignment_id),
+                            )
+                            .on(event)
+                            .held_by(
+                                contenders
+                                    .iter()
+                                    .map(|c| c.holder.label())
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                            ),
+                        );
+                        let view = assignments
+                            .get_mut(&event.assignment_id)
+                            .expect("checked above");
+                        view.merge_conflict = Some(MergeClaimConflict {
+                            sequence,
+                            contenders,
+                            quarantined_events: quarantined,
+                        });
+                        frozen.insert(event.assignment_id.clone());
+                        continue;
+                    }
+                    // No created event yet: there's no assignment to freeze,
+                    // and the ordinary missing-created conflicts say so.
+                    None => {}
+                }
+            }
+        }
         apply(&mut assignments, &mut graph, &mut conflicts, event);
     }
     for view in assignments.values_mut() {
@@ -538,6 +914,7 @@ fn apply(
             waiting: None,
             writable_check: None,
             recycled_allocations: Vec::new(),
+            merge_conflict: None,
             history: vec![event.event_id.clone()],
             created_at: event.recorded_at,
             created_by: event.actor.clone(),
@@ -660,7 +1037,9 @@ fn apply_event(
     event: &Event,
 ) -> bool {
     match &event.event {
-        EventKind::Created { .. } | EventKind::ConflictRecorded { .. } => false,
+        EventKind::Created { .. }
+        | EventKind::ConflictRecorded { .. }
+        | EventKind::MergeConflictResolved { .. } => false,
         EventKind::Claimed {
             claim, to_state, ..
         } => {

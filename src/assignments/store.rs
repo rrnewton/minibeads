@@ -105,12 +105,19 @@ pub struct DoctorReport {
 impl DoctorReport {
     /// Live trouble, as opposed to history. A duplicate claim the door
     /// refused last week stays in the conflict list, because that's the
-    /// record, but it shouldn't make the store unhealthy forever.
+    /// record, but it shouldn't make the store unhealthy forever. A merged
+    /// sequence is history in the same way: the fold names the merge, and
+    /// whatever in it actually needs a person — competing claims, a cycle,
+    /// an event that couldn't apply — carries its own live conflict.
     pub fn needs_attention(&self) -> bool {
         self.conflicts.iter().any(|c| {
             !matches!(
                 c.name.as_str(),
-                "duplicate-claim" | "stale-claim" | "claim-refused" | "offline-conflict"
+                "duplicate-claim"
+                    | "stale-claim"
+                    | "claim-refused"
+                    | "offline-conflict"
+                    | "duplicate-sequence"
             )
         })
     }
@@ -135,6 +142,10 @@ pub struct Counters {
     pub other_claim_refusals: u64,
     pub finish_refusals: u64,
     pub offline_conflicts: u64,
+    /// Assignments frozen on competing claims from a merge, right now.
+    pub merge_claim_conflicts: usize,
+    /// Resolutions coordinators have recorded in the journal.
+    pub merge_resolutions: u64,
     pub outbox_queued: usize,
     /// What history can't tell us yet, named instead of estimated.
     pub unavailable: Vec<String>,
@@ -855,6 +866,13 @@ impl AssignmentStore {
         if let EventKind::ConflictRecorded { name, detail, .. } = &event.event {
             return Err(conflict(name, detail.clone()));
         }
+        // A retry usually gets the original result, but a merge can take
+        // that result away: the claim this operation admitted may be one of
+        // the contenders now, and saying it held would be the coin flip the
+        // fold refuses to make.
+        if let Some(view) = loaded.folded.get(&event.assignment_id) {
+            Self::expect_uncontested(view)?;
+        }
         Ok(Some(event.clone()))
     }
 
@@ -967,6 +985,36 @@ impl AssignmentStore {
             )),
             _ => Ok(()),
         }
+    }
+
+    /// No competing claims waiting on a coordinator. This runs before
+    /// authority, because the honest answer to "who holds this" during a
+    /// merge conflict is nobody yet, and a holder check would name the
+    /// pre-merge state as if it were the whole story. Coordinator verbs
+    /// stop too, apart from the resolution itself: closing or abandoning
+    /// work whose later history is still quarantined would judge a record
+    /// the fold hasn't admitted. Independent assignments keep moving, and
+    /// dispatching new work isn't a mutation of this one.
+    fn expect_uncontested(view: &AssignmentView) -> Result<()> {
+        let Some(merge) = &view.merge_conflict else {
+            return Ok(());
+        };
+        let named = merge
+            .contenders
+            .iter()
+            .map(|c| format!("{} (--winner-op {})", c.holder.label(), c.op_id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(conflict(
+            "merge-claim-conflict",
+            format!(
+                "{} was claimed more than once at sequence {} from one base ({named}), so no holder or coordinator mutation moves it until a coordinator runs `mb assignment resolve-merge {} --winner-op OP --op OP`; {} events from the competing claims onward are quarantined in the journal rather than discarded",
+                view.assignment_id,
+                merge.sequence,
+                view.assignment_id,
+                merge.quarantined_events
+            ),
+        ))
     }
 
     /// The current holder, saying which generation it holds. Both halves
@@ -1468,6 +1516,7 @@ impl AssignmentStore {
             return Self::view_of(&loaded, &prior.assignment_id);
         }
         let view = Self::view_of(&loaded, id)?;
+        Self::expect_uncontested(&view)?;
         let refuse = |store: &Self, name: &str, detail: String, holder: Option<String>| {
             store.record_refusal(&loaded, m, fingerprint.clone(), &view, name, detail, holder)
         };
@@ -1562,6 +1611,7 @@ impl AssignmentStore {
             return Self::view_of(&loaded, &prior.assignment_id);
         }
         let view = Self::view_of(&loaded, id)?;
+        Self::expect_uncontested(&view)?;
         let refuse = |store: &Self, name: &str, detail: String, holder: Option<String>| {
             store.record_refusal(&loaded, m, fingerprint.clone(), &view, name, detail, holder)
         };
@@ -1624,6 +1674,7 @@ impl AssignmentStore {
             return Self::view_of(&loaded, id);
         }
         let view = Self::view_of(&loaded, id)?;
+        Self::expect_uncontested(&view)?;
         Self::expect_holder(&view, m)?;
         self.admit(
             &loaded,
@@ -1653,6 +1704,7 @@ impl AssignmentStore {
             return Self::view_of(&loaded, id);
         }
         let view = Self::view_of(&loaded, id)?;
+        Self::expect_uncontested(&view)?;
         Self::expect_holder(&view, m)?;
         let to_state = matches!(
             view.state,
@@ -1674,6 +1726,107 @@ impl AssignmentStore {
         )?;
         self.after(id)
     }
+    /// Settle competing claims a merge brought in, as the coordinator.
+    ///
+    /// The resolution is an ordinary journal event, which is what makes the
+    /// choice part of the history rather than a hand edit of it. The fold
+    /// replays the chosen claim and the work that followed it, keeps growing
+    /// records from either side, and then fences every token from before the
+    /// merge at a fresh generation, so the loser's generation is stale and
+    /// the winner has to learn the new one from the claim. An assignment the
+    /// winner already finished or released stays finished or released.
+    pub fn resolve_merge(
+        &self,
+        m: &Mutation,
+        id: &AssignmentId,
+        winner_op: &OpId,
+        lease_seconds: u64,
+        reason: &str,
+    ) -> Result<AssignmentView> {
+        let until = lease_until(m, lease_seconds)?;
+        let _lock = self.lock()?;
+        let loaded = self.load_mutable()?;
+        let fingerprint = fp(
+            "resolve-merge",
+            m,
+            id,
+            json!({
+                "winner_op": winner_op.as_str(),
+                "lease_seconds": lease_seconds,
+                "reason": reason,
+            }),
+        );
+        if Self::prior(&loaded, m, &fingerprint)?.is_some() {
+            return Self::view_of(&loaded, id);
+        }
+        let view = Self::view_of(&loaded, id)?;
+        Self::expect_coordinator(&loaded, &view, m)?;
+        let Some(merge) = &view.merge_conflict else {
+            return Err(conflict(
+                "no-merge-conflict",
+                format!("{id} has no competing claims waiting on a coordinator, so there's no merge to resolve"),
+            ));
+        };
+        let Some(winner) = merge.contenders.iter().find(|c| &c.op_id == winner_op) else {
+            return Err(conflict(
+                "merge-winner-not-a-contender",
+                format!(
+                    "{winner_op} isn't one of the claims competing for {id} at sequence {}; choose {}",
+                    merge.sequence,
+                    merge
+                        .contenders
+                        .iter()
+                        .map(|c| format!("{} ({})", c.op_id, c.holder.label()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ));
+        };
+        // Past every generation this assignment has ever carried, including
+        // the quarantined history: a takeover in the winning lineage mustn't
+        // leave the fence below a token somebody still holds.
+        let highest = loaded
+            .folded
+            .events
+            .iter()
+            .filter(|e| &e.assignment_id == id)
+            .flat_map(|e| {
+                let claimed = match &e.event {
+                    EventKind::Claimed { claim, .. } | EventKind::ClaimTakenOver { claim, .. } => {
+                        Some(claim.generation.get())
+                    }
+                    _ => None,
+                };
+                [Some(e.claim_generation.get()), claimed]
+            })
+            .flatten()
+            .chain([view.claim_generation().get()])
+            .max()
+            .unwrap_or(0);
+        let generation = ClaimGeneration(highest.checked_add(1).ok_or_else(|| {
+            conflict(
+                "generation-exhausted",
+                format!("{id} is at claim generation {highest} and there's no next generation to fence the merge with"),
+            )
+        })?);
+        let kind = EventKind::MergeConflictResolved {
+            sequence: merge.sequence,
+            winner_event_id: winner.event_id.clone(),
+            winner_op_id: winner.op_id.clone(),
+            loser_event_ids: merge
+                .contenders
+                .iter()
+                .filter(|c| c.event_id != winner.event_id)
+                .map(|c| c.event_id.clone())
+                .collect(),
+            generation,
+            until,
+            reason: reason.to_owned(),
+            extra: Map::new(),
+        };
+        self.admit(&loaded, m, fingerprint, id, view.epoch, generation, kind)?;
+        self.after(id)
+    }
 }
 
 impl AssignmentStore {
@@ -1693,6 +1846,7 @@ impl AssignmentStore {
             return Self::view_of(&loaded, id);
         }
         let view = Self::view_of(&loaded, id)?;
+        Self::expect_uncontested(&view)?;
         Self::authorize(&loaded, &view, m, authority)?;
         match plan(&loaded, &view)? {
             None => Ok(view),
@@ -2122,6 +2276,7 @@ impl AssignmentStore {
             }
         }
         let view = Self::view_of(&loaded, id)?;
+        Self::expect_uncontested(&view)?;
         Self::expect_holder(&view, m)?;
         let Some(set) = &view.facts.writable_set else {
             return Err(invalid(format!(
@@ -2571,6 +2726,7 @@ impl AssignmentStore {
             }
         }
         let view = Self::view_of(&loaded, id)?;
+        Self::expect_uncontested(&view)?;
         let (refusals, guards) = Self::evaluate_finish(&loaded, m, id, &view, &request);
         let accepted = refusals.is_empty();
         let event = self.admit(
@@ -2706,6 +2862,7 @@ impl AssignmentStore {
             });
         }
         let view = Self::view_of(&loaded, id)?;
+        Self::expect_uncontested(&view)?;
         Self::expect_holder(&view, m)?;
         if view.state != to && !transition_allowed(view.state, to) {
             return Err(conflict(
@@ -2928,6 +3085,18 @@ impl AssignmentStore {
             event_extra: intent.extra.clone(),
         };
         let id = &intent.assignment_id;
+        {
+            // A queued finish would otherwise defer on its guards and then
+            // fail the whole flush at the end. Contested work keeps every
+            // intent queued until a coordinator resolves the merge.
+            let loaded = self.load()?;
+            let fingerprint = action_fingerprint(&m, id, &intent.action);
+            if Self::prior(&loaded, &m, &fingerprint)?.is_none() {
+                if let Some(view) = loaded.folded.get(id) {
+                    Self::expect_uncontested(view)?;
+                }
+            }
+        }
         if let OfflineAction::ReportFinished(request) = &intent.action {
             if defer_finish {
                 let loaded = self.load()?;
@@ -3091,10 +3260,12 @@ impl AssignmentStore {
             if matches!(
                 &error,
                 AssignmentError::Conflict { name, .. }
-                    if name == "missing-deliverable" || name == "missing-dependency"
+                    if name == "missing-deliverable"
+                        || name == "missing-dependency"
+                        || name == "merge-claim-conflict"
             ) {
                 report.kept.push(format!(
-                    "{} didn't revalidate yet ({error}), so it stays queued for the missing record",
+                    "{} didn't revalidate yet ({error}), so it stays queued until that settles",
                     intent.op_id
                 ));
                 continue;
@@ -3405,6 +3576,7 @@ impl AssignmentStore {
             }
         }
         let view = Self::view_of(&loaded, id)?;
+        Self::expect_uncontested(&view)?;
         Self::expect_coordinator(&loaded, &view, m)?;
         let plan = self.plan(&loaded, &view);
         if let Some(expected) = expected_plan_hash {
@@ -3589,6 +3761,7 @@ impl AssignmentStore {
         );
         let mut notes = vec![
             "claims are final inside this partition once the atomic write lands; another machine sees them after a git push".into(),
+            "two machines writing from one base merge into duplicate sequences: independent work folds on its own, and competing claims on one assignment freeze it until a coordinator runs resolve-merge".into(),
             "writable sets are enforced by checking paths and refusing the finish door, not by sandboxing processes".into(),
             "deleting assignments/ is prototype rollback for us, not a supported downgrade path".into(),
         ];
@@ -3672,6 +3845,18 @@ impl AssignmentStore {
             finish_refusals: loaded.folded.events.iter()
                 .filter(|e| matches!(&e.event, EventKind::FinishClaimed { accepted: false, .. })).count() as u64,
             offline_conflicts: count(&["offline-conflict"]),
+            merge_claim_conflicts: loaded
+                .folded
+                .assignments
+                .values()
+                .filter(|v| v.merge_conflict.is_some())
+                .count(),
+            merge_resolutions: loaded
+                .folded
+                .events
+                .iter()
+                .filter(|e| matches!(e.event, EventKind::MergeConflictResolved { .. }))
+                .count() as u64,
             outbox_queued: json_files(&self.root().join("outbox")).len(),
             unavailable: vec![
                 "ready-beside-idle-capacity: needs capacity observations slice 1 doesn't have".into(),

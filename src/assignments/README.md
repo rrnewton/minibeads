@@ -138,3 +138,52 @@ enable it, and the sorted bytes are the ones that were already hashed, so no
 existing hash moved. String enums like a state name still refuse an unknown
 variant as an unreadable event, and an allocation marker with an extra field
 reads as somebody else's marker, which recycling keeps.
+
+## When two machines wrote from one base
+
+The store lock serializes one machine. It can't serialize a git merge, and two
+machines that both wrote from one base arrive with duplicate sequences in
+their journal. Event files merge cleanly because each operation names its own
+file, while a claim file both machines wrote conflicts in git; keeping either
+side of that file is safe, because the journal is the authority and the next
+mutation rebuilds the projection.
+
+The fold treats concurrent events by what they actually contend over.
+Independent assignments touch disjoint views, and growing records only add by
+id, so those fold without a person in epoch, claim-generation, and event-id
+order — work written under an earlier generation wasn't predicated on a claim
+it never saw, and it shouldn't go stale for sharing a sequence with one. What
+doesn't fold cleanly still isn't silent: concurrent dependency edges that
+close a cycle quarantine one edge as `cyclic-dependency`, divergent evidence
+under one id names `duplicate-evidence`, and an event that can't apply names
+its stale or illegal conflict. A `duplicate-sequence` line on its own is
+history rather than live trouble, so doctor doesn't fail a store forever for
+having merged.
+
+Competing claims are the case a person has to settle, and the fold won't pick
+a winner by event id. Two different agents claiming or taking over one
+assignment at one sequence leave it at its pre-merge state with a
+`merge-claim-conflict` naming the contenders and their operations, and every
+event from the competing claims onward stays quarantined in the journal rather
+than half-applied. No holder or coordinator mutation moves that assignment
+while the conflict stands, queued intent stays queued, and independent work
+and new dispatch keep going. A coordinator then runs `mb assignment
+resolve-merge ID --winner-op OP --op OP`, which records the choice as an
+ordinary journal event. The fold replays the chosen claim and the work that
+followed it, keeps growing records from either side because evidence isn't
+authority, and fences every token from before the merge at a fresh generation,
+so the loser's generation is stale and the winner learns the new one from the
+claim. An assignment the winner already finished or released stays that way,
+since choosing a lineage isn't resurrecting a claim. A later resolution from
+another machine is named as a duplicate instead of moving the assignment
+again.
+
+Two limits are worth stating plainly. The fold can't check that a resolution's
+actor is a declared coordinator, because the fold doesn't see the config; the
+door checks it, as it does for the other coordinator verbs, and a hand-written
+resolution still has to name a real group, pick a contender, list exactly the
+losers, and fence past the contested generation. And concurrent transitions
+that don't establish a claim — one machine abandoning work another machine
+progressed, say — fold in the deterministic order above with the loser named
+as a stale or illegal conflict for a coordinator to read, rather than freezing
+the assignment. Claims are the authority question, so claims are what freeze.

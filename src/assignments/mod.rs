@@ -31,7 +31,8 @@ mod store;
 mod tests;
 
 pub use fold::{
-    fold_events, ready_ids, AssignmentView, Conflict, ConflictCategory, FoldedStore, WritableCheck,
+    fold_events, ready_ids, AssignmentView, Conflict, ConflictCategory, FoldedStore,
+    MergeClaimConflict, MergeContender, WritableCheck,
 };
 pub use store::{
     AssignmentStore, Counters, DoctorReport, FlushReport, InitOutcome, InitRequest, Mutation,
@@ -1251,6 +1252,20 @@ pub enum EventKind {
         #[serde(flatten)]
         extra: Map<String, Value>,
     },
+    /// A coordinator's choice between claims written at one sequence from
+    /// one base. The fold replays the winner's lineage and then fences
+    /// every token from before the merge at `generation`.
+    MergeConflictResolved {
+        sequence: Sequence,
+        winner_event_id: EventId,
+        winner_op_id: OpId,
+        loser_event_ids: Vec<EventId>,
+        generation: ClaimGeneration,
+        until: Timestamp,
+        reason: String,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    },
     MessageLinked {
         message: LinkedMessage,
         #[serde(flatten)]
@@ -1303,6 +1318,7 @@ impl EventKind {
             Self::BlockedClaimed { .. } => "blocked-claimed",
             Self::WaitingClaimed { .. } => "waiting-claimed",
             Self::ConflictRecorded { .. } => "conflict-recorded",
+            Self::MergeConflictResolved { .. } => "merge-conflict-resolved",
             Self::MessageLinked { .. } => "message-linked",
             Self::Reopened { .. } => "reopened",
             Self::Closed { .. } => "closed",

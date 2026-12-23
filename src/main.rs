@@ -1381,6 +1381,30 @@ enum AssignmentCommands {
         #[command(flatten)]
         mutation: AssignmentMutationArgs,
     },
+    /// Settle competing claims a merge brought in, as the coordinator.
+    ///
+    /// Two machines claiming from one base merge into two claims at one
+    /// sequence, and neither takes hold: the assignment stays at its
+    /// pre-merge state, its later events stay quarantined, and no holder or
+    /// coordinator mutation moves it until this verb records a choice. The
+    /// chosen lineage then replays, growing records from either side stay,
+    /// and every token from before the merge is fenced at a fresh generation.
+    /// `mb assignment conflicts` names the contenders and their operations.
+    ///
+    /// Example: mb assignment resolve-merge fix-parser --winner-op op-2 --op op-9 --reason 'w2 kept the work'
+    ResolveMerge {
+        id: assignments::AssignmentId,
+        /// Operation id of the claim that keeps the assignment (required)
+        #[arg(long, required = true)]
+        winner_op: String,
+        /// Fresh lease for whoever holds the assignment after the replay
+        #[arg(long, default_value_t = 14_400)]
+        lease_seconds: u64,
+        #[arg(long, default_value = "")]
+        reason: String,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
     /// Dependency edges between assignments, admitted under the store lock.
     Dep {
         #[command(subcommand)]
@@ -1730,6 +1754,18 @@ fn assignment_line(view: &assignments::AssignmentView) -> String {
     if let Some(holder) = view.active_claim().and_then(|c| c.holder.as_ref()) {
         line.push_str(&format!(" holder={}", holder.label()));
     }
+    if let Some(merge) = &view.merge_conflict {
+        line.push_str(&format!(
+            " merge-claim-conflict=sequence-{}[{}]",
+            merge.sequence,
+            merge
+                .contenders
+                .iter()
+                .map(|c| c.holder.label())
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+    }
     if !view.dependencies.is_empty() {
         line.push_str(&format!(
             " deps=[{}]",
@@ -1992,6 +2028,22 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                 &id,
                 ClaimGeneration(expected_generation),
                 lease_seconds,
+            )?,
+            json,
+        ),
+        AssignmentCommands::ResolveMerge {
+            id,
+            winner_op,
+            lease_seconds,
+            reason,
+            mutation,
+        } => print_assignment(
+            &store.resolve_merge(
+                &assignment_mutation(&mutation)?,
+                &id,
+                &OpId::parse(&winner_op)?,
+                lease_seconds,
+                &reason,
             )?,
             json,
         ),
@@ -2391,10 +2443,11 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                     println!("  {state}: {count}");
                 }
                 println!(
-                    "claim refusals duplicate={} stale={} other={}; finish refusals={}; offline conflicts={}; outbox={}",
+                    "claim refusals duplicate={} stale={} other={}; finish refusals={}; offline conflicts={}; merge conflicts={} resolutions={}; outbox={}",
                     counters.duplicate_claim_refusals, counters.stale_claim_refusals,
                     counters.other_claim_refusals, counters.finish_refusals,
-                    counters.offline_conflicts, counters.outbox_queued
+                    counters.offline_conflicts, counters.merge_claim_conflicts,
+                    counters.merge_resolutions, counters.outbox_queued
                 );
                 for duration in &counters.ready_to_claim {
                     println!(

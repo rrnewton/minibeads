@@ -3846,3 +3846,591 @@ fn the_kind_payload_wrapper_refuses_what_it_cant_carry_by_name() {
     assert!(conflict_names(&g).contains(&"forbidden-key".to_owned()));
     assert!(g.store.show(&id("a")).unwrap().evidence.is_empty());
 }
+
+// Merging two machines that wrote from one base. Event files are what git
+// merges cleanly — one file per operation, named by the operation — so the
+// tests copy record trees the same way. A claim file only one machine
+// wrote merges cleanly too, while two machines claiming one assignment
+// conflict in git over that file; keeping either side is safe, because the
+// journal is the authority and the next mutation rebuilds the projection.
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A second machine that starts from exactly this store.
+fn clone_store(f: &Fixture) -> Fixture {
+    let g = Fixture::bare();
+    fs::remove_dir_all(&g.beads).unwrap();
+    copy_tree(&f.beads, &g.beads);
+    g.ops.set(f.ops.get());
+    g
+}
+
+/// What a git merge of the journal does: event files the other machine has
+/// arrive, and files both machines have are the same event.
+fn merge_records(from: &Fixture, to: &Fixture) {
+    fn walk(from: &Path, to: &Path) {
+        for entry in fs::read_dir(from).unwrap().flatten() {
+            let target = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                fs::create_dir_all(&target).unwrap();
+                walk(&entry.path(), &target);
+            } else if target.exists() {
+                assert_eq!(fs::read(entry.path()).unwrap(), fs::read(&target).unwrap());
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+    walk(
+        &from.store.root().join("records"),
+        &to.store.root().join("records"),
+    );
+    for entry in fs::read_dir(from.store.root().join("claims"))
+        .unwrap()
+        .flatten()
+    {
+        let target = to.store.root().join("claims").join(entry.file_name());
+        if !target.exists() {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn manual(op: &str, who: Actor, seconds: i64) -> Mutation {
+    Mutation::new(OpId::parse(op).unwrap(), who, at(seconds))
+}
+fn manualg(op: &str, who: Actor, seconds: i64, generation: u64) -> Mutation {
+    manual(op, who, seconds).expecting(ClaimGeneration(generation))
+}
+fn holder_lane(view: &AssignmentView) -> Option<String> {
+    view.active_claim()
+        .and_then(|c| c.holder.as_ref())
+        .map(|h| h.lane.to_string())
+}
+
+#[test]
+fn competing_claims_from_one_base_freeze_the_assignment_until_a_coordinator_chooses() {
+    let f = Fixture::new();
+    f.dispatch("a");
+    f.dispatch("other");
+    let g = clone_store(&f);
+    let w3 = actor("w3", "digest-w3");
+
+    // Both machines claim `a` at sequence 3 and keep working, and one of
+    // them also claims work the other never touched.
+    f.store
+        .claim(&manual("claim-f", worker(), 20), &id("a"), 3_600)
+        .unwrap();
+    f.store
+        .add_evidence(
+            &manualg("ev-f", worker(), 30, 1),
+            &id("a"),
+            note("e-f", "note", "f"),
+        )
+        .unwrap();
+    g.store
+        .claim(&manual("claim-g", worker2(), 20), &id("a"), 3_600)
+        .unwrap();
+    g.store
+        .add_evidence(
+            &manualg("ev-g", worker2(), 30, 1),
+            &id("a"),
+            note("e-g", "note", "g"),
+        )
+        .unwrap();
+    g.store
+        .claim(&manual("claim-other", w3.clone(), 30), &id("other"), 3_600)
+        .unwrap();
+    merge_records(&g, &f);
+
+    // Neither claim takes hold. Showing either lane as holder would be a
+    // coin flip presented as a resolution, so the view stays where the
+    // merge found it and the later history waits in the journal.
+    let view = f.store.show(&id("a")).unwrap();
+    assert_eq!(view.state, State::Queued);
+    assert!(view.active_claim().is_none(), "{view:?}");
+    assert!(
+        view.evidence.is_empty(),
+        "later events are quarantined, not half-applied"
+    );
+    let merge = view.merge_conflict.as_ref().unwrap();
+    assert_eq!(merge.sequence, Sequence(3));
+    assert_eq!(merge.quarantined_events, 4);
+    let mut ops: Vec<&str> = merge.contenders.iter().map(|c| c.op_id.as_str()).collect();
+    ops.sort();
+    assert_eq!(ops, ["claim-f", "claim-g"]);
+    assert_eq!(
+        holder_lane(&f.store.show(&id("other")).unwrap()).as_deref(),
+        Some("w3")
+    );
+    let names = conflict_names(&f);
+    assert!(
+        names.contains(&"duplicate-sequence".to_owned()),
+        "{names:?}"
+    );
+    assert!(
+        names.contains(&"merge-claim-conflict".to_owned()),
+        "{names:?}"
+    );
+    assert!(f.store.doctor(at(60)).unwrap().needs_attention());
+    assert_eq!(f.store.counters().unwrap().merge_claim_conflicts, 1);
+
+    // No holder or coordinator mutation moves it, and the refusals write
+    // nothing. Closing work whose later history is still quarantined would
+    // judge a record the fold hasn't admitted.
+    let before = f.store.events(None).unwrap().len();
+    error_named(
+        f.store.add_evidence(
+            &manualg("ev-late", worker(), 40, 1),
+            &id("a"),
+            note("e-late", "note", "x"),
+        ),
+        "merge-claim-conflict",
+    );
+    error_named(
+        f.store.add_evidence(
+            &manual("ev-coord", coord(), 40),
+            &id("a"),
+            note("e-coord", "note", "x"),
+        ),
+        "merge-claim-conflict",
+    );
+    error_named(
+        f.store
+            .claim(&manual("claim-late", w3.clone(), 40), &id("a"), 60),
+        "merge-claim-conflict",
+    );
+    error_named(
+        f.store.report_finished(
+            &manualg("finish-late", worker(), 40, 1),
+            &id("a"),
+            finish_request("d1"),
+        ),
+        "merge-claim-conflict",
+    );
+    error_named(
+        f.store
+            .close(&manual("close-late", coord(), 40), &id("a"), "done"),
+        "merge-claim-conflict",
+    );
+    assert_eq!(f.store.events(None).unwrap().len(), before);
+    // A retry of a claim the merge contested doesn't get told it held,
+    // and the assignment isn't ready for a third lane either.
+    error_named(
+        f.store
+            .claim(&manual("claim-f", worker(), 9_999), &id("a"), 3_600),
+        "merge-claim-conflict",
+    );
+    assert!(f
+        .store
+        .ready()
+        .unwrap()
+        .iter()
+        .all(|v| v.assignment_id != id("a")));
+
+    // Queued intent stays queued with its payload, while independent
+    // dispatch carries on at the next sequence.
+    f.store
+        .outbox_queue(intent(
+            "op-queued",
+            "a",
+            worker(),
+            41,
+            Some(1),
+            OfflineAction::Evidence(note("e-q", "note", "queued")),
+        ))
+        .unwrap();
+    let report = f.store.outbox_flush().unwrap();
+    assert!(
+        report.admitted.is_empty() && report.conflicts.is_empty(),
+        "{report:?}"
+    );
+    assert!(
+        report
+            .kept
+            .iter()
+            .any(|k| k.contains("merge-claim-conflict")),
+        "{report:?}"
+    );
+    f.store
+        .create(&manual("dispatch-c", coord(), 42), Some(id("c")), f.facts())
+        .unwrap();
+
+    // Only a coordinator chooses, and only between the contenders.
+    error_named(
+        f.store.resolve_merge(
+            &manual("resolve-x", worker(), 50),
+            &id("a"),
+            &OpId::parse("claim-f").unwrap(),
+            3_600,
+            "",
+        ),
+        "not-the-coordinator",
+    );
+    error_named(
+        f.store.resolve_merge(
+            &manual("resolve-y", coord(), 50),
+            &id("a"),
+            &OpId::parse("claim-other").unwrap(),
+            3_600,
+            "",
+        ),
+        "merge-winner-not-a-contender",
+    );
+    let view = f
+        .store
+        .resolve_merge(
+            &manual("resolve-a", coord(), 50),
+            &id("a"),
+            &OpId::parse("claim-g").unwrap(),
+            3_600,
+            "w2 kept the work",
+        )
+        .unwrap();
+    assert_eq!(view.state, State::Working);
+    assert_eq!(holder_lane(&view).as_deref(), Some("w2"));
+    assert_eq!(view.claim_generation(), ClaimGeneration(2));
+    assert!(view.merge_conflict.is_none());
+    let mut evidence: Vec<&str> = view
+        .evidence
+        .iter()
+        .map(|e| e.evidence_id.as_str())
+        .collect();
+    evidence.sort();
+    assert_eq!(
+        evidence,
+        ["e-f", "e-g"],
+        "growing records from either side stay"
+    );
+    let resolution = f
+        .store
+        .events(Some(&id("a")))
+        .unwrap()
+        .into_iter()
+        .find(|e| e.event.name() == "merge-conflict-resolved")
+        .unwrap();
+    assert_eq!(resolution.sequence, Some(Sequence(7)));
+    assert!(view.history.contains(&resolution.event_id));
+    assert!(view
+        .history
+        .contains(&EventId::from_op(&OpId::parse("claim-g").unwrap())));
+    assert!(!view
+        .history
+        .contains(&EventId::from_op(&OpId::parse("claim-f").unwrap())));
+
+    // The loser is fenced by generation, and so is every token from before
+    // the merge: the winner works at the generation the resolution handed
+    // out, not the one its claim did.
+    error_named(
+        f.store.add_evidence(
+            &manualg("ev-loser", worker(), 60, 1),
+            &id("a"),
+            note("e-loser", "note", "x"),
+        ),
+        "stale-generation",
+    );
+    error_named(
+        f.store.add_evidence(
+            &manualg("ev-old-token", worker2(), 60, 1),
+            &id("a"),
+            note("e-old", "note", "x"),
+        ),
+        "stale-generation",
+    );
+    f.store
+        .add_evidence(
+            &manualg("ev-winner", worker2(), 61, 2),
+            &id("a"),
+            note("e-winner", "note", "x"),
+        )
+        .unwrap();
+    let retry = f
+        .store
+        .resolve_merge(
+            &manual("resolve-a", coord(), 9_999),
+            &id("a"),
+            &OpId::parse("claim-g").unwrap(),
+            3_600,
+            "w2 kept the work",
+        )
+        .unwrap();
+    assert_eq!(retry.claim_generation(), ClaimGeneration(2));
+    error_named(
+        f.store.resolve_merge(
+            &manual("resolve-a", coord(), 62),
+            &id("a"),
+            &OpId::parse("claim-f").unwrap(),
+            3_600,
+            "w2 kept the work",
+        ),
+        "spent-op",
+    );
+    error_named(
+        f.store.resolve_merge(
+            &manual("resolve-again", coord(), 62),
+            &id("a"),
+            &OpId::parse("claim-g").unwrap(),
+            3_600,
+            "",
+        ),
+        "no-merge-conflict",
+    );
+
+    // Normal dispatch continues, and the sequence counts the merge rather
+    // than pretending it didn't happen. The duplicate sequences stay in the
+    // record without making a healthy store look broken.
+    f.store
+        .create(&manual("dispatch-d", coord(), 63), Some(id("d")), f.facts())
+        .unwrap();
+    let created = f
+        .store
+        .events(Some(&id("d")))
+        .unwrap()
+        .into_iter()
+        .find(|e| e.event.name() == "created")
+        .unwrap();
+    assert_eq!(created.sequence, Some(Sequence(9)));
+    assert!(!f.store.doctor(at(70)).unwrap().needs_attention());
+    let counters = f.store.counters().unwrap();
+    assert_eq!(
+        (counters.merge_claim_conflicts, counters.merge_resolutions),
+        (0, 1)
+    );
+
+    // A second resolution arriving from another machine is named, and it
+    // doesn't move the assignment again.
+    let mut again = f.craft(&resolution, "resolve-from-elsewhere");
+    again.seal().unwrap();
+    f.hand_write(&again);
+    assert!(conflict_names(&f).contains(&"duplicate-merge-resolution".to_owned()));
+    assert_eq!(
+        f.store.show(&id("a")).unwrap().claim_generation(),
+        ClaimGeneration(2)
+    );
+}
+
+#[test]
+fn independent_work_at_one_sequence_folds_without_a_person() {
+    let f = Fixture::new();
+    f.dispatch("a");
+    f.dispatch("b");
+    f.dispatch("c");
+    f.store
+        .claim(&manual("claim-a", worker(), 20), &id("a"), 3_600)
+        .unwrap();
+    let g = clone_store(&f);
+    let w3 = actor("w3", "digest-w3");
+
+    // Evidence on the same assignment from both machines, and claims on
+    // assignments the other machine never touched. Growing records only
+    // add by id and disjoint assignments touch disjoint views, so there's
+    // nothing here for a person to settle.
+    f.store
+        .add_evidence(
+            &manual("ev-f", coord(), 30),
+            &id("a"),
+            note("e-f", "note", "f"),
+        )
+        .unwrap();
+    f.store
+        .claim(&manual("claim-b", worker2(), 31), &id("b"), 3_600)
+        .unwrap();
+    g.store
+        .add_evidence(
+            &manual("ev-g", coord(), 30),
+            &id("a"),
+            note("e-g", "note", "g"),
+        )
+        .unwrap();
+    g.store
+        .claim(&manual("claim-c", w3, 31), &id("c"), 3_600)
+        .unwrap();
+    merge_records(&g, &f);
+
+    let view = f.store.show(&id("a")).unwrap();
+    let mut evidence: Vec<&str> = view
+        .evidence
+        .iter()
+        .map(|e| e.evidence_id.as_str())
+        .collect();
+    evidence.sort();
+    assert_eq!(evidence, ["e-f", "e-g"]);
+    assert_eq!(
+        holder_lane(&f.store.show(&id("b")).unwrap()).as_deref(),
+        Some("w2")
+    );
+    assert_eq!(
+        holder_lane(&f.store.show(&id("c")).unwrap()).as_deref(),
+        Some("w3")
+    );
+    assert!(f
+        .store
+        .list()
+        .unwrap()
+        .iter()
+        .all(|v| v.merge_conflict.is_none()));
+    assert!(conflict_names(&f).contains(&"duplicate-sequence".to_owned()));
+    let doctor = f.store.doctor(at(60)).unwrap();
+    assert!(
+        !doctor.needs_attention(),
+        "a merged sequence alone isn't live trouble: {:?}",
+        doctor.conflicts
+    );
+    f.store
+        .create(&manual("dispatch-d", coord(), 40), Some(id("d")), f.facts())
+        .unwrap();
+    assert_eq!(
+        f.store.events(Some(&id("d"))).unwrap()[0].sequence,
+        Some(Sequence(7))
+    );
+}
+
+#[test]
+fn competing_takeovers_freeze_and_concurrent_cycles_quarantine_one_edge() {
+    let f = Fixture::new();
+    f.dispatch("a");
+    f.store
+        .claim(&manual("claim-a", worker(), 20), &id("a"), 60)
+        .unwrap();
+    let g = clone_store(&f);
+    let w3 = actor("w3", "digest-w3");
+    f.store
+        .takeover(
+            &manual("take-f", worker2(), 1_000),
+            &id("a"),
+            ClaimGeneration(1),
+            3_600,
+        )
+        .unwrap();
+    g.store
+        .takeover(
+            &manual("take-g", w3, 1_000),
+            &id("a"),
+            ClaimGeneration(1),
+            3_600,
+        )
+        .unwrap();
+    merge_records(&g, &f);
+
+    // The pre-merge holder is still the holder on paper, expired lease and
+    // all, until a coordinator picks a takeover.
+    let view = f.store.show(&id("a")).unwrap();
+    assert_eq!(holder_lane(&view).as_deref(), Some("w1"));
+    assert_eq!(view.claim_generation(), ClaimGeneration(1));
+    assert_eq!(
+        view.merge_conflict.as_ref().unwrap().contenders[0].kind,
+        "claim-taken-over"
+    );
+    let view = f
+        .store
+        .resolve_merge(
+            &manual("resolve-a", coord(), 1_100),
+            &id("a"),
+            &OpId::parse("take-g").unwrap(),
+            3_600,
+            "",
+        )
+        .unwrap();
+    assert_eq!(holder_lane(&view).as_deref(), Some("w3"));
+    assert_eq!(view.claim_generation(), ClaimGeneration(3));
+
+    // Dependency edges are where disjoint assignments can still contend.
+    // The cycle is named and one edge quarantines, so readiness keeps
+    // working over the last acyclic set instead of deadlocking quietly.
+    let f = Fixture::new();
+    f.dispatch("x");
+    f.dispatch("y");
+    let g = clone_store(&f);
+    f.store
+        .dep_add(&manual("dep-f", coord(), 30), &id("x"), &id("y"))
+        .unwrap();
+    g.store
+        .dep_add(&manual("dep-g", coord(), 30), &id("y"), &id("x"))
+        .unwrap();
+    merge_records(&g, &f);
+    let edges = f.store.show(&id("x")).unwrap().dependencies.len()
+        + f.store.show(&id("y")).unwrap().dependencies.len();
+    assert_eq!(edges, 1);
+    assert!(conflict_names(&f).contains(&"cyclic-dependency".to_owned()));
+    assert!(f.store.doctor(at(60)).unwrap().needs_attention());
+    assert!(f
+        .store
+        .list()
+        .unwrap()
+        .iter()
+        .all(|v| v.merge_conflict.is_none()));
+}
+
+#[test]
+fn a_winner_who_already_finished_stays_finished_after_the_resolution() {
+    let f = Fixture::new();
+    f.dispatch("a");
+    let g = clone_store(&f);
+    f.store
+        .claim(&manual("claim-f", worker(), 20), &id("a"), 3_600)
+        .unwrap();
+    f.store
+        .add_deliverable(
+            &manualg("deliv-f", worker(), 30, 1),
+            &id("a"),
+            deliverable_record("d1"),
+        )
+        .unwrap();
+    let outcome = f
+        .store
+        .report_finished(
+            &manualg("finish-f", worker(), 40, 1),
+            &id("a"),
+            finish_request("d1"),
+        )
+        .unwrap();
+    assert!(outcome.accepted, "{}", outcome.projection);
+    g.store
+        .claim(&manual("claim-g", worker2(), 20), &id("a"), 3_600)
+        .unwrap();
+    g.store
+        .add_evidence(
+            &manualg("ev-g", worker2(), 30, 1),
+            &id("a"),
+            note("e-g", "note", "g"),
+        )
+        .unwrap();
+    merge_records(&g, &f);
+    assert_eq!(f.store.show(&id("a")).unwrap().state, State::Queued);
+
+    // Choosing a lineage isn't resurrecting a claim its holder gave up by
+    // finishing. The generation still rises, so the loser's token is stale
+    // either way.
+    let view = f
+        .store
+        .resolve_merge(
+            &manual("resolve-a", coord(), 50),
+            &id("a"),
+            &OpId::parse("claim-f").unwrap(),
+            3_600,
+            "the work landed",
+        )
+        .unwrap();
+    assert_eq!(view.state, State::Finished);
+    assert!(view.active_claim().is_none());
+    assert_eq!(view.claim_generation(), ClaimGeneration(2));
+    assert_eq!(
+        view.evidence.len(),
+        1,
+        "the other lane's evidence is still evidence"
+    );
+    f.store
+        .close(&manual("close-a", coord(), 60), &id("a"), "accepted")
+        .unwrap();
+    assert_eq!(f.store.show(&id("a")).unwrap().state, State::Closed);
+}

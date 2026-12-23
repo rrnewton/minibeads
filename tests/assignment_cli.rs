@@ -719,3 +719,146 @@ fn action_json_keeps_nested_unknown_fields_and_refuses_the_wrapper() {
         text(&refused)
     );
 }
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else if !target.exists() {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn resolve_merge_settles_two_machines_claiming_from_one_base() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    setup(dir);
+    create(dir, "a1", "c1", &[]);
+    create(dir, "b1", "c2", &[]);
+
+    // A second checkout of the same base, where another lane claims the
+    // same work at the same sequence and also does something independent.
+    let other = tempfile::tempdir().unwrap();
+    copy_tree(&dir.join(".minibeads"), &other.path().join(".minibeads"));
+    run(
+        dir,
+        Some("w1"),
+        &["assignment", "claim", "a1", "--op", "claim-f"],
+    );
+    run(
+        other.path(),
+        Some("w2"),
+        &["assignment", "claim", "a1", "--op", "claim-g"],
+    );
+    run(
+        other.path(),
+        Some("w3"),
+        &["assignment", "claim", "b1", "--op", "claim-b"],
+    );
+    copy_tree(
+        &other.path().join(".minibeads/assignments/records"),
+        &dir.join(".minibeads/assignments/records"),
+    );
+    copy_tree(
+        &other.path().join(".minibeads/assignments/claims"),
+        &dir.join(".minibeads/assignments/claims"),
+    );
+
+    // Neither claim took hold, doctor says a person is needed, and the
+    // human line doesn't name a holder the fold merely preferred.
+    let doctor = mb(dir, None, &["assignment", "doctor"]);
+    assert_eq!(doctor.status.code(), Some(3), "{}", text(&doctor));
+    assert!(
+        text(&doctor).contains("merge-claim-conflict"),
+        "{}",
+        text(&doctor)
+    );
+    let shown = run(dir, None, &["assignment", "show", "a1"]);
+    assert!(shown.contains("merge-claim-conflict=sequence-3"), "{shown}");
+    assert!(!shown.contains("holder="), "{shown}");
+    let blocked = mb(
+        dir,
+        Some("w1"),
+        &[
+            "assignment",
+            "evidence",
+            "a1",
+            "--op",
+            "e1",
+            "--claim-generation",
+            "1",
+            "--text",
+            "still working",
+        ],
+    );
+    assert!(!blocked.status.success(), "{}", text(&blocked));
+    assert!(
+        text(&blocked).contains("resolve-merge"),
+        "{}",
+        text(&blocked)
+    );
+    // Independent work isn't held hostage by the conflict.
+    assert!(run(dir, None, &["assignment", "show", "b1"]).contains("holder=reg/w3"));
+
+    let resolved = run(
+        dir,
+        Some("coord"),
+        &[
+            "--json",
+            "assignment",
+            "resolve-merge",
+            "a1",
+            "--winner-op",
+            "claim-g",
+            "--op",
+            "resolve-a",
+            "--reason",
+            "w2 kept the work",
+        ],
+    );
+    let resolved: serde_json::Value = serde_json::from_str(&resolved).unwrap();
+    assert_eq!(resolved["state"], "working", "{resolved}");
+    assert_eq!(resolved["claim"]["holder"]["lane"], "w2", "{resolved}");
+    assert_eq!(resolved["claim"]["generation"], 2, "{resolved}");
+    assert!(resolved.get("merge_conflict").is_none(), "{resolved}");
+    let doctor = mb(dir, None, &["assignment", "doctor"]);
+    assert_eq!(doctor.status.code(), Some(0), "{}", text(&doctor));
+    let counters = run(dir, None, &["--json", "assignment", "counters"]);
+    let counters: serde_json::Value = serde_json::from_str(&counters).unwrap();
+    assert_eq!(counters["merge_claim_conflicts"], 0, "{counters}");
+    assert_eq!(counters["merge_resolutions"], 1, "{counters}");
+
+    // The loser's token is stale, and dispatch continues past the merge.
+    let stale = mb(
+        dir,
+        Some("w1"),
+        &[
+            "assignment",
+            "evidence",
+            "a1",
+            "--op",
+            "e2",
+            "--claim-generation",
+            "1",
+            "--text",
+            "old token",
+        ],
+    );
+    assert!(
+        text(&stale).contains("stale-generation"),
+        "{}",
+        text(&stale)
+    );
+    create(dir, "d1", "c3", &[]);
+    let journal = run(
+        dir,
+        None,
+        &["--json", "assignment", "show", "d1", "--events"],
+    );
+    let journal: serde_json::Value = serde_json::from_str(&journal).unwrap();
+    assert_eq!(journal["events"][0]["sequence"], 6, "{journal}");
+}
