@@ -393,7 +393,7 @@ impl AssignmentStore {
     fn config_path(&self) -> PathBuf {
         self.root().join("config.json")
     }
-    fn event_path(&self, id: &AssignmentId, event: &EventId) -> PathBuf {
+    pub(super) fn event_path(&self, id: &AssignmentId, event: &EventId) -> PathBuf {
         self.root()
             .join("records")
             .join(id.as_str())
@@ -699,7 +699,7 @@ impl AssignmentStore {
 /// interior `..` fold away so the same root compares equal however it's
 /// spelled, while leading `..` survives a relative path, because only the
 /// beads directory it resolves against knows what it climbs out of.
-fn lexical_path(path: &Path) -> PathBuf {
+pub(super) fn lexical_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     let mut normals = 0usize;
     for part in path.components() {
@@ -731,7 +731,7 @@ fn lexical_path(path: &Path) -> PathBuf {
     }
 }
 
-fn absolute_path(path: &Path) -> PathBuf {
+pub(super) fn absolute_path(path: &Path) -> PathBuf {
     lexical_path(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
@@ -739,7 +739,7 @@ fn absolute_path(path: &Path) -> PathBuf {
 /// nearest existing ancestor canonicalizes, and the rest rides lexically
 /// behind it, since a scratch root usually doesn't exist yet and a link
 /// in its parent still decides where it lands.
-fn resolved_path(path: &Path) -> PathBuf {
+pub(super) fn resolved_path(path: &Path) -> PathBuf {
     let absolute = absolute_path(path);
     let mut ancestor = absolute.as_path();
     let mut suffix: Vec<std::ffi::OsString> = Vec::new();
@@ -1003,6 +1003,16 @@ impl AssignmentStore {
     /// for the same reason.
     pub(super) fn load_mutable(&self) -> Result<Loaded> {
         let loaded = self.load_repaired()?;
+        Self::expect_readable_journal(&loaded)?;
+        Ok(loaded)
+    }
+
+    /// The newer-schema and unreadable-journal refusals on their own.
+    /// Mutations repair the claim projection first and then ask this, while
+    /// redaction asks it without repairing anything, because rewriting
+    /// references admits no event and a dry run or a refusal shouldn't
+    /// write a claim file on its way through.
+    pub(super) fn expect_readable_journal(loaded: &Loaded) -> Result<()> {
         if let Some((schema, location, understood)) = &loaded.newer {
             return Err(AssignmentError::NewerSchema {
                 schema: schema.clone(),
@@ -1020,7 +1030,7 @@ impl AssignmentStore {
                 ),
             ));
         }
-        Ok(loaded)
+        Ok(())
     }
 }
 
@@ -1072,7 +1082,11 @@ fn value<T: Serialize>(item: &T) -> Value {
 /// doors and the outbox so flush can't drift from the doors it's replaying.
 /// That sharing is what lets flush tell its own acknowledged intent from a
 /// different mutation that already spent the operation.
-fn action_fingerprint(m: &Mutation, id: &AssignmentId, action: &OfflineAction) -> String {
+pub(super) fn action_fingerprint(
+    m: &Mutation,
+    id: &AssignmentId,
+    action: &OfflineAction,
+) -> String {
     match action {
         OfflineAction::Evidence(e) => fp("evidence", m, id, value(e)),
         OfflineAction::Deliverable(d) => fp("deliverable", m, id, value(d)),

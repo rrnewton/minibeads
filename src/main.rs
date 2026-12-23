@@ -1660,6 +1660,52 @@ enum AssignmentCommands {
         #[arg(long, required = true)]
         closed_before: String,
     },
+    /// Rewrite absolute local references in named events nobody has
+    /// published yet, as the coordinator. Dry run by default.
+    ///
+    /// Naming no events lists every admitted event whose typed references
+    /// carry an absolute path, without claiming any of them is unpublished.
+    /// Applying needs each event named with --event plus
+    /// --assert-unpublished, because one store routinely holds published
+    /// records beside unpublished ones, and mb can't check publication
+    /// itself: it doesn't run git, a tracked file can still be unpublished,
+    /// and an untracked one can already be in another clone or an archive.
+    /// A path inside the store's own tree becomes relative to the beads
+    /// directory, one elsewhere in the checkout takes the single `..` that
+    /// structure has, and anything further out becomes
+    /// `redacted-local-path/<name>`. Finish guards that copied a pointer
+    /// change with it, while prose doesn't, so a hygiene checker stays the
+    /// backstop. Event ids, operation ids, sequences, and unknown fields
+    /// don't move; the fingerprint and hash are recomputed, and the envelope
+    /// records who redacted which fields without naming a path. Writes are
+    /// atomic one file at a time, refusals write nothing, and a rerun
+    /// finishes whatever an interrupted run left.
+    ///
+    /// Example: mb assignment redact --op redact-1
+    /// Example: mb assignment redact --op redact-1 --event evt-abc --event evt-def --assert-unpublished --apply
+    Redact {
+        /// Event to redact (repeatable; required with --apply)
+        #[arg(long = "event")]
+        events: Vec<assignments::EventId>,
+        /// Write the rewrite. Without it nothing is written, whatever else
+        /// the command names.
+        #[arg(long)]
+        apply: bool,
+        /// Assert, as the coordinator, that the named events haven't been
+        /// published in a push, a copy, or an archive (required with
+        /// --apply)
+        #[arg(long)]
+        assert_unpublished: bool,
+        /// Operation id for this redaction, recorded in each envelope it
+        /// changes. A rerun after an interruption reuses it.
+        #[arg(long, required = true)]
+        op: String,
+        /// Clock reading as RFC 3339 (defaults to now)
+        #[arg(long)]
+        at: Option<String>,
+        #[command(flatten)]
+        actor: AssignmentActorArgs,
+    },
     /// Record typed observations history can't derive: capacity samples,
     /// coordinator attention, partition handoffs, and the coverage that
     /// vouches for an absence. They append to their own collection, move
@@ -1700,6 +1746,7 @@ impl AssignmentCommands {
             | Self::Counters { .. }
             | Self::Doctor { .. }
             | Self::Conflicts { .. } => true,
+            Self::Redact { apply, .. } => !apply,
             Self::Outbox { command } => matches!(command, AssignmentOutboxCommands::List),
             Self::Observe { command } => matches!(command, AssignmentObserveCommands::List),
             _ => false,
@@ -2755,6 +2802,68 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                 );
                 for candidate in &report.candidates {
                     println!("  {candidate}");
+                }
+                println!("{}", report.note);
+                Ok(())
+            }
+        }
+        AssignmentCommands::Redact {
+            events,
+            apply,
+            assert_unpublished,
+            op,
+            at,
+            actor,
+        } => {
+            let mutation = assignments::Mutation::new(
+                assignments::OpId::parse(&op)?,
+                assignment_actor(&actor)?,
+                assignment_timestamp(&at)?,
+            );
+            let report = store.redact(&mutation, &events, apply, assert_unpublished)?;
+            if json {
+                print_assignment_json(&report)
+            } else {
+                println!(
+                    "{}: {} event(s) {}, {} named event(s) needed nothing.",
+                    if report.dry_run {
+                        "Dry run"
+                    } else {
+                        "Redacted"
+                    },
+                    report.events.len(),
+                    if report.dry_run {
+                        "would change, and nothing was written"
+                    } else {
+                        "changed"
+                    },
+                    report.unchanged.len()
+                );
+                for event in &report.events {
+                    println!(
+                        "  seq {} {} [{}] {} op={}",
+                        event.sequence,
+                        event.assignment_id,
+                        event.kind,
+                        event.event_id,
+                        event.op_id
+                    );
+                    for change in &event.changes {
+                        println!(
+                            "    {}: {} -> {}",
+                            change.field,
+                            assignments::one_line(&change.from),
+                            assignments::one_line(&change.to)
+                        );
+                    }
+                }
+                for problem in &report.problems {
+                    println!("  won't rewrite: {problem}");
+                }
+                if report.dry_run && events.is_empty() {
+                    println!(
+                        "This list says nothing about which of these are unpublished. Name the ones that are with --event, then add --assert-unpublished --apply."
+                    );
                 }
                 println!("{}", report.note);
                 Ok(())

@@ -34,6 +34,8 @@ when it repeats what's already there.
 - `store.rs` is the door. Claims, dependency edges, sequence assignment, and
   outbox admission all run under the store's existing coarse `Lock`, which is
   what makes them safe within one partition on one machine.
+- `redact.rs` is the one verb that rewrites history, and only events a
+  coordinator names and asserts haven't been published yet.
 - `observations.rs` holds the sampled evidence the journal can't derive —
   capacity samples, coordinator attention, partition handoffs, and coverage
   attestations — plus the D50 counters that compare it against the plan's
@@ -139,6 +141,63 @@ journal refuses reads and mutations alike by name, which is what keeps
 `--readonly` honest and human issues untouched; a core command recovers it.
 Flush, recycle, and doctor exit 3 when live trouble needs a person, while
 historical refused claims stay in doctor's list without failing it.
+
+## Redacting references nobody has published yet
+
+The doors refuse an absolute local path in a typed reference, but records
+written before that rule still carry one machine's directory layout, in
+evidence, deliverable heads, finish pointers, and the finish guards that
+copied those pointers three lines further down. A store a team commits can't
+take them, hand-editing quarantines a broken hash, and superseding evidence
+doesn't remove the original bytes. `mb assignment redact` is the route out,
+and it's narrow on purpose, because rewriting history is exactly the thing
+the rest of this subsystem won't do.
+
+Nothing about it is blanket. Naming no events gives a dry-run inventory of
+every admitted event whose typed references carry an absolute path, and that
+list says nothing about which of them are unpublished, since one store
+routinely holds committed records beside untracked ones. Applying needs a
+declared coordinator lane, each event named with `--event`, and
+`--assert-unpublished`. The assertion is the proof, and that's a decision
+rather than a gap: `mb` doesn't run git in this layer — the finish door
+records `pushed_head` as an unverified pointer held by git — and a local
+index couldn't answer the question anyway. A tracked, committed file can
+still be unpublished, while an untracked one can already sit in another
+clone or an archive, so a tracked check would be wrong in both directions
+while looking like a proof.
+
+A path inside the store's own tree becomes relative to the beads directory,
+and one elsewhere in the directory holding the store takes the single `..`
+that structure really has. Anything further out becomes
+`redacted-local-path/<name>`, because `../../..` would only encode where one
+machine keeps its directories, while the last segment still says whether the
+evidence was a handoff or a log. Commands keep everything around the token.
+Prose doesn't change at all, and neither do writable-set checks, the scratch
+root in config, observations, or queued outbox intents, so a repository
+hygiene checker remains the backstop for what those carry.
+
+Identity doesn't move. Event ids come from operation ids, so both stay, along
+with the sequence, epoch, generation, actor, clock, causal predecessors, and
+unknown fields at every depth. The fingerprint and the hash are recomputed.
+Recovering the fingerprint takes some care, because the envelope records the
+generation the assignment stood at rather than the one the caller expected,
+so the verb reproduces the stored fingerprint over the untouched payload
+before it'll fingerprint a rewritten one. An event it can't reproduce — a
+refused finish from a superseded session, say — refuses by name instead of
+getting an intent invented for it. Provenance rides in the envelope as
+`mb_redactions`, naming who changed which kinds of field under which
+operation and never a path, so an older binary captures it as an unknown
+field with its hash covering it rather than quarantining a kind it doesn't
+know.
+
+Every event in one call gets planned before the first file lands. Its hash
+has to hold, it has to be the only copy and sit where its identity says, and
+the batch has to fold the way it folded before apart from the references,
+which is what catches a redacted head collapsing into a head the deliverable
+already has. A refusal therefore writes nothing. The writes themselves are
+atomic one file at a time rather than atomic as a batch, so an interrupted
+run leaves some events cleaned, and running the same command again finishes
+the rest.
 
 ## Build output inside the bound
 

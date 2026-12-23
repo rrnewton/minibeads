@@ -1316,3 +1316,170 @@ fn the_cli_refuses_absolute_references_and_says_what_to_name_instead() {
     let help = run(dir, None, &["assignment", "evidence", "--help"]);
     assert!(help.contains("absolute local path is refused"), "{help}");
 }
+
+#[test]
+fn redaction_runs_through_the_real_binary_as_the_coordinator_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    setup(dir);
+    create(dir, "a", "c0", &[]);
+    run(dir, Some("w1"), &["assignment", "claim", "a", "--op", "k0"]);
+    run(
+        dir,
+        Some("w1"),
+        &[
+            "assignment",
+            "evidence",
+            "a",
+            "--op",
+            "e0",
+            "--claim-generation",
+            "1",
+            "--kind",
+            "log",
+            "--ref",
+            "clean",
+        ],
+    );
+    // The record as a binary from before the reference rule admitted it.
+    // Today's door would refuse this spelling, so the test seals it the way
+    // that door did: its own fingerprint over the payload, then the hash.
+    let events = dir.join(".minibeads/assignments/records/a/events");
+    let path = std::fs::read_dir(&events)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            std::fs::read_to_string(path).is_ok_and(|text| text.contains("\"op_id\": \"e0\""))
+        })
+        .unwrap();
+    let mut event: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let absolute = dir
+        .join(".minibeads/assignments/scratch/lane/eval.log")
+        .display()
+        .to_string();
+    event["event"]["payload"]["evidence"]["reference"] = serde_json::json!(absolute);
+    let fingerprint = serde_json::json!({
+        "action": "evidence",
+        "assignment_id": "a",
+        "actor": ["reg", "w1", "digest-w1"],
+        "expected_claim_generation": 1,
+        "payload": event["event"]["payload"]["evidence"],
+    });
+    event["op_fingerprint"] =
+        serde_json::json!(minibeads::assignments::canonical_hash(&fingerprint));
+    event["hash"] = serde_json::json!(minibeads::assignments::canonical_hash(&event));
+    std::fs::write(&path, serde_json::to_string_pretty(&event).unwrap()).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let event_id = event["event_id"].as_str().unwrap().to_owned();
+
+    let refused = mb(
+        dir,
+        Some("w1"),
+        &["assignment", "redact", "--op", "redact-1"],
+    );
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(
+        text(&refused).contains("not-the-coordinator"),
+        "{}",
+        text(&refused)
+    );
+
+    // A dry run is a read, so --readonly lets it through and it does write
+    // nothing, down to the bytes.
+    let dry = json(&mb(
+        dir,
+        Some("coord"),
+        &[
+            "--json",
+            "--readonly",
+            "assignment",
+            "redact",
+            "--op",
+            "redact-1",
+        ],
+    ));
+    assert_eq!(dry["dry_run"], serde_json::json!(true));
+    assert_eq!(dry["events"].as_array().unwrap().len(), 1, "{dry}");
+    assert_eq!(
+        dry["events"][0]["changes"][0]["to"],
+        serde_json::json!("assignments/scratch/lane/eval.log")
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    let unasserted = mb(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "redact",
+            "--op",
+            "redact-1",
+            "--event",
+            &event_id,
+            "--apply",
+        ],
+    );
+    assert!(!unasserted.status.success(), "{}", text(&unasserted));
+    assert!(
+        text(&unasserted).contains("--assert-unpublished"),
+        "{}",
+        text(&unasserted)
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    let applied = run(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "redact",
+            "--op",
+            "redact-1",
+            "--event",
+            &event_id,
+            "--assert-unpublished",
+            "--apply",
+        ],
+    );
+    assert!(
+        applied.contains("Redacted: 1 event(s) changed"),
+        "{applied}"
+    );
+    let shown = run(dir, None, &["--json", "assignment", "show", "a"]);
+    assert!(
+        shown.contains("assignments/scratch/lane/eval.log"),
+        "{shown}"
+    );
+    assert!(!shown.contains(&absolute), "{shown}");
+    let stored = std::fs::read_to_string(&path).unwrap();
+    assert!(stored.contains("mb_redactions"), "{stored}");
+    assert!(!stored.contains(&absolute), "{stored}");
+    run(dir, None, &["assignment", "doctor"]);
+
+    // The same command again is the interrupted-run route, and it finds
+    // nothing left to do.
+    let settled = std::fs::read(&path).unwrap();
+    let again = json(&mb(
+        dir,
+        Some("coord"),
+        &[
+            "--json",
+            "assignment",
+            "redact",
+            "--op",
+            "redact-1",
+            "--event",
+            &event_id,
+            "--assert-unpublished",
+            "--apply",
+        ],
+    ));
+    assert!(again["events"].as_array().unwrap().is_empty(), "{again}");
+    assert_eq!(again["unchanged"].as_array().unwrap().len(), 1);
+    assert_eq!(std::fs::read(&path).unwrap(), settled);
+    let help = run(dir, None, &["assignment", "redact", "--help"]);
+    assert!(help.contains("Dry run by default"), "{help}");
+    assert!(help.contains("it doesn't run git"), "{help}");
+}

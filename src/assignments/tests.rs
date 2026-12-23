@@ -7378,3 +7378,814 @@ fn an_observation_source_is_a_reference_too() {
     );
     assert_eq!(f.store.counters(at(100)).unwrap().d50.observations, 0);
 }
+
+// Redaction of unpublished events that predate the reference rule.
+
+/// One stored event as a binary from before the reference rule would have
+/// admitted it: the same door fingerprint over the absolute payload, then
+/// a fresh seal. Crafting it any other way would test redaction against a
+/// record no door ever wrote.
+fn before_the_rule(
+    f: &Fixture,
+    op: &str,
+    expected: Option<u64>,
+    change: impl FnOnce(&mut Event),
+) -> Event {
+    let mut event = f
+        .store
+        .events(None)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.op_id.as_str() == op)
+        .unwrap_or_else(|| panic!("no event for {op}"));
+    change(&mut event);
+    let action = match &event.event {
+        EventKind::EvidenceAdded { evidence, .. } => OfflineAction::Evidence(evidence.clone()),
+        EventKind::DeliverableAdded { deliverable, .. } => {
+            OfflineAction::Deliverable(deliverable.clone())
+        }
+        EventKind::DeliverableHeadAdded {
+            deliverable_id,
+            head,
+            extra,
+        } => OfflineAction::DeliverableHead {
+            deliverable_id: deliverable_id.clone(),
+            head: head.clone(),
+            extra: extra.clone(),
+        },
+        EventKind::FinishClaimed { request, .. } => OfflineAction::ReportFinished(request.clone()),
+        other => panic!("{} has no typed reference", other.name()),
+    };
+    let mut mutation = Mutation::new(event.op_id.clone(), event.actor.clone(), event.recorded_at);
+    mutation.expected_claim_generation = expected.map(ClaimGeneration);
+    mutation.event_extra = event.extra.clone();
+    event.op_fingerprint =
+        super::store::action_fingerprint(&mutation, &event.assignment_id, &action);
+    event.seal().unwrap();
+    f.hand_write(&event);
+    event
+}
+
+fn evidence_reference(event: &mut Event) -> &mut String {
+    match &mut event.event {
+        EventKind::EvidenceAdded { evidence, .. } => &mut evidence.reference,
+        other => panic!("{} isn't evidence", other.name()),
+    }
+}
+
+/// Views as JSON with everything redaction may touch blanked, written out
+/// here rather than borrowed from the code under test.
+fn fold_without_references(f: &Fixture) -> serde_json::Value {
+    fn blank(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map.iter_mut() {
+                    if matches!(
+                        key.as_str(),
+                        "reference" | "head" | "handoff_ref" | "non_code_output" | "detail"
+                    ) {
+                        *child = serde_json::json!("");
+                    } else if key == "validation_refs" {
+                        *child = serde_json::json!(child
+                            .as_array()
+                            .map(|refs| vec![""; refs.len()])
+                            .unwrap_or_default());
+                    } else {
+                        blank(child);
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(blank),
+            _ => {}
+        }
+    }
+    let mut views = serde_json::to_value(f.store.list().unwrap()).unwrap();
+    blank(&mut views);
+    views
+}
+
+#[test]
+fn redaction_rewrites_named_unpublished_events_and_nothing_else() {
+    let f = Fixture::new();
+    f.working("a");
+    let mut evidence = evidence_ref("e1", "assignments/scratch/lane/eval.log");
+    evidence.text = "the eval walked /proc as well".into();
+    f.store
+        .add_evidence(&manualg("ev-in", worker(), 30, 1), &id("a"), evidence)
+        .unwrap();
+    f.store
+        .add_evidence(
+            &manualg("ev-cmd", worker(), 31, 1),
+            &id("a"),
+            evidence_ref("e2", "cargo test"),
+        )
+        .unwrap();
+    let mut deliverable = deliverable_record("d1");
+    deliverable.heads = vec![DeliverableHead {
+        head: "abc123".into(),
+        note: String::new(),
+        extra: Default::default(),
+    }];
+    f.store
+        .add_deliverable(&manualg("deliv", worker(), 32, 1), &id("a"), deliverable)
+        .unwrap();
+    f.store
+        .add_deliverable_head(
+            &manualg("head1", worker(), 33, 1),
+            &id("a"),
+            &DeliverableId::parse("d1").unwrap(),
+            DeliverableHead {
+                head: "def456".into(),
+                note: String::new(),
+                extra: Default::default(),
+            },
+        )
+        .unwrap();
+    let mut request = finish_request("d1");
+    request.validation_refs = vec!["log".into(), "cargo test assignment".into()];
+    let outcome = f
+        .store
+        .report_finished(&manualg("fin", worker(), 40, 1), &id("a"), request)
+        .unwrap();
+    assert!(outcome.accepted, "{}", outcome.projection);
+    // An older record beside them, the kind that's usually already
+    // committed. Nobody names it below, so nobody rewrites it.
+    f.dispatch("b");
+    f.store
+        .add_evidence(
+            &manual("ev-b", coord(), 35),
+            &id("b"),
+            evidence_ref("old", "handoff.md"),
+        )
+        .unwrap();
+
+    let in_store = f
+        .beads
+        .join("assignments/scratch/lane/eval.log")
+        .display()
+        .to_string();
+    let handoff = f
+        .beads
+        .join("assignments/scratch/lane/handoff.md")
+        .display()
+        .to_string();
+    let mut named = Vec::new();
+    named.push(
+        before_the_rule(&f, "ev-in", Some(1), |event| {
+            *evidence_reference(event) = in_store.clone();
+            event
+                .extra
+                .insert("future_hint".into(), serde_json::json!({"n": 1}));
+            if let EventKind::EvidenceAdded { evidence, .. } = &mut event.event {
+                evidence
+                    .extra
+                    .insert("future_note".into(), serde_json::json!(true));
+            }
+        })
+        .event_id,
+    );
+    named.push(
+        before_the_rule(&f, "ev-cmd", Some(1), |event| {
+            *evidence_reference(event) =
+                "cargo test --log=/home/someone/secret/eval.log (green)".into();
+        })
+        .event_id,
+    );
+    named.push(
+        before_the_rule(&f, "deliv", Some(1), |event| {
+            if let EventKind::DeliverableAdded { deliverable, .. } = &mut event.event {
+                deliverable.heads[0].head = "/home/someone/secret/handoff.md".into();
+            }
+        })
+        .event_id,
+    );
+    named.push(
+        before_the_rule(&f, "head1", Some(1), |event| {
+            if let EventKind::DeliverableHeadAdded { head, .. } = &mut event.event {
+                head.head = "~/secret/notes.md".into();
+            }
+        })
+        .event_id,
+    );
+    named.push(
+        before_the_rule(&f, "fin", Some(1), |event| {
+            if let EventKind::FinishClaimed {
+                request, guards, ..
+            } = &mut event.event
+            {
+                request.handoff_ref = handoff.clone();
+                request.validation_refs[0] = "/home/someone/secret/eval.log".into();
+                // What the old door did: the unverified guards copied the
+                // pointers into their own details.
+                for guard in guards {
+                    if let Some((prefix, _)) = guard.detail.split_once("; validation pointers: ") {
+                        guard.detail = format!(
+                            "{prefix}; validation pointers: {}",
+                            request.validation_refs.join(", ")
+                        );
+                    }
+                }
+            }
+        })
+        .event_id,
+    );
+    before_the_rule(&f, "ev-b", None, |event| {
+        *evidence_reference(event) = "~/old/handoff.md".into();
+    });
+
+    let untouched = snapshot(&f.beads.join("assignments"));
+    let fold_before = fold_without_references(&f);
+    let identity_before: Vec<_> = f
+        .store
+        .events(None)
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e.event_id.clone(),
+                e.op_id.clone(),
+                e.assignment_id.clone(),
+                e.epoch,
+                e.claim_generation,
+                e.sequence,
+                e.causal_predecessors.clone(),
+                e.actor.clone(),
+                e.recorded_at,
+                e.transition_table_hash.clone(),
+            )
+        })
+        .collect();
+
+    // The inventory names the older record too, because it can't know
+    // which of these left the machine. That's the coordinator's fact.
+    let dry = f
+        .store
+        .redact(&manual("redact-1", coord(), 100), &[], false, false)
+        .unwrap();
+    assert!(dry.dry_run && !dry.asserted_unpublished);
+    assert_eq!(dry.events.len(), 6, "{dry:?}");
+    assert_eq!(snapshot(&f.beads.join("assignments")), untouched);
+    let dry = f
+        .store
+        .redact(&manual("redact-1", coord(), 100), &named, false, false)
+        .unwrap();
+    assert_eq!(dry.events.len(), 5);
+    assert!(dry
+        .events
+        .iter()
+        .flat_map(|e| &e.changes)
+        .any(|c| c.field.starts_with("guards[")));
+    assert_eq!(
+        snapshot(&f.beads.join("assignments")),
+        untouched,
+        "a dry run wrote"
+    );
+
+    error_named(
+        f.store
+            .redact(&manual("redact-1", worker(), 100), &named, false, false),
+        "not-the-coordinator",
+    );
+    error_named(
+        f.store
+            .redact(&manual("redact-1", coord(), 100), &[], true, true),
+        "needs the events named",
+    );
+    error_named(
+        f.store
+            .redact(&manual("redact-1", coord(), 100), &named, true, false),
+        "--assert-unpublished",
+    );
+    assert_eq!(snapshot(&f.beads.join("assignments")), untouched);
+
+    let report = f
+        .store
+        .redact(&manual("redact-1", coord(), 100), &named, true, true)
+        .unwrap();
+    assert!(!report.dry_run && report.asserted_unpublished);
+    assert_eq!(report.events.len(), 5);
+    assert!(report.unchanged.is_empty());
+
+    let view = f.store.show(&id("a")).unwrap();
+    assert_eq!(
+        view.evidence[0].reference,
+        "assignments/scratch/lane/eval.log"
+    );
+    assert_eq!(view.evidence[0].text, "the eval walked /proc as well");
+    assert_eq!(
+        view.evidence[1].reference,
+        "cargo test --log=redacted-local-path/eval.log (green)"
+    );
+    let heads: Vec<&str> = view.deliverables[0]
+        .heads
+        .iter()
+        .map(|h| h.head.as_str())
+        .collect();
+    assert_eq!(
+        heads,
+        [
+            "redacted-local-path/handoff.md",
+            "redacted-local-path/notes.md"
+        ]
+    );
+    let finish = view.finish.as_ref().unwrap();
+    assert_eq!(
+        finish.request.handoff_ref,
+        "assignments/scratch/lane/handoff.md"
+    );
+    assert_eq!(
+        finish.request.validation_refs,
+        ["redacted-local-path/eval.log", "cargo test assignment"]
+    );
+    assert!(finish
+        .guards
+        .iter()
+        .all(|g| !g.detail.contains("/home/someone")));
+    assert!(finish
+        .guards
+        .iter()
+        .any(|g| g.detail.contains("redacted-local-path/eval.log")));
+
+    // The record nobody named kept its bytes, and the named ones kept
+    // everything that identifies them.
+    let after = snapshot(&f.beads.join("assignments"));
+    for (path, bytes) in &untouched {
+        if path.to_string_lossy().contains("records/b/") {
+            assert_eq!(&after[path], bytes, "{path:?} moved without being named");
+        }
+    }
+    let identity_after: Vec<_> = f
+        .store
+        .events(None)
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e.event_id.clone(),
+                e.op_id.clone(),
+                e.assignment_id.clone(),
+                e.epoch,
+                e.claim_generation,
+                e.sequence,
+                e.causal_predecessors.clone(),
+                e.actor.clone(),
+                e.recorded_at,
+                e.transition_table_hash.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(identity_after, identity_before);
+    assert_eq!(fold_without_references(&f), fold_before);
+    let doctor = f.store.doctor(at(1_000)).unwrap();
+    assert!(!doctor.needs_attention(), "{:?}", doctor.conflicts);
+    assert!(doctor.conflicts.is_empty(), "{:?}", doctor.conflicts);
+
+    // Unknown fields survived at both depths, the provenance names fields
+    // rather than paths, and every rewritten event verifies.
+    let events = f.store.events(None).unwrap();
+    let first = events.iter().find(|e| e.op_id.as_str() == "ev-in").unwrap();
+    assert_eq!(first.extra["future_hint"], serde_json::json!({"n": 1}));
+    if let EventKind::EvidenceAdded { evidence, .. } = &first.event {
+        assert_eq!(evidence.extra["future_note"], serde_json::json!(true));
+    } else {
+        panic!("ev-in isn't evidence");
+    }
+    let provenance = first.extra["mb_redactions"].to_string();
+    assert!(provenance.contains("redact-1"), "{provenance}");
+    assert!(provenance.contains("evidence.reference"), "{provenance}");
+    assert!(
+        provenance.contains("asserted-by-coordinator"),
+        "{provenance}"
+    );
+    assert!(!provenance.contains("/home"), "{provenance}");
+    assert!(
+        !provenance.contains(&f.beads.display().to_string()),
+        "{provenance}"
+    );
+    for event in events.iter().filter(|e| named.contains(&e.event_id)) {
+        assert_eq!(event.compute_hash().unwrap(), event.hash);
+        assert!(event.extra.contains_key("mb_redactions"));
+        let text = serde_json::to_string(event).unwrap();
+        assert!(!text.contains("/home/someone"), "{text}");
+        assert!(!text.contains("~/secret"), "{text}");
+        assert!(!text.contains(&f.beads.display().to_string()), "{text}");
+    }
+
+    // The fingerprint identifies the rewritten intent now. A retry of the
+    // redacted operation gets the original result, while the absolute
+    // spelling under the same operation is a different payload.
+    let retry = f
+        .store
+        .add_evidence(
+            &manualg("ev-cmd", worker(), 999, 1),
+            &id("a"),
+            evidence_ref(
+                "e2",
+                "cargo test --log=redacted-local-path/eval.log (green)",
+            ),
+        )
+        .unwrap();
+    assert_eq!(retry.evidence.len(), 2);
+    error_named(
+        f.store.add_evidence(
+            &manualg("ev-cmd", worker(), 999, 1),
+            &id("a"),
+            evidence_ref(
+                "e2",
+                "cargo test --log=/home/someone/secret/eval.log (green)",
+            ),
+        ),
+        "spent-op",
+    );
+
+    // A rerun finishes an interrupted run and otherwise does nothing, down
+    // to the bytes and the clock it was given.
+    let again = f
+        .store
+        .redact(&manual("redact-1", coord(), 500), &named, true, true)
+        .unwrap();
+    assert!(again.events.is_empty(), "{again:?}");
+    assert_eq!(again.unchanged.len(), 5);
+    assert_eq!(snapshot(&f.beads.join("assignments")), after);
+}
+
+#[test]
+fn redaction_spells_every_absolute_form_portably() {
+    let f = Fixture::new();
+    f.dispatch("a");
+    let cases = [
+        (
+            f.work_root().join("src/x.rs").display().to_string(),
+            "../src/x.rs".to_owned(),
+        ),
+        (f.beads.display().to_string(), ".".into()),
+        (
+            format!(
+                "file://{}",
+                f.beads.join("assignments/scratch/x.log").display()
+            ),
+            "assignments/scratch/x.log".into(),
+        ),
+        (r"C:\secret\h.md".into(), "redacted-local-path/h.md".into()),
+        (
+            r"\\server\share\h.md".into(),
+            "redacted-local-path/h.md".into(),
+        ),
+        ("~/secret/h.md".into(), "redacted-local-path/h.md".into()),
+        (
+            "~someone/secret/h.md".into(),
+            "redacted-local-path/h.md".into(),
+        ),
+        (
+            "log \"/home/x/my log.txt\" done".into(),
+            "log \"redacted-local-path/my log.txt\" done".into(),
+        ),
+        (
+            "/home/x/a.log:/home/y/b.log".into(),
+            "redacted-local-path/a.log:redacted-local-path/b.log".into(),
+        ),
+        (
+            "see /home/x/eval.log.".into(),
+            "see redacted-local-path/eval.log.".into(),
+        ),
+        (
+            "https://example.com/a?log=/tmp/x and /home/x/real.log".into(),
+            "https://example.com/a?log=/tmp/x and redacted-local-path/real.log".into(),
+        ),
+    ];
+    let mut named = Vec::new();
+    for (index, (absolute, _)) in cases.iter().enumerate() {
+        let op = format!("ev-{index}");
+        // Coordinator evidence around queued work, so these also cover the
+        // fingerprint a caller who named no claim generation left behind.
+        f.store
+            .add_evidence(
+                &manual(&op, coord(), 30 + index as i64),
+                &id("a"),
+                evidence_ref(&format!("e{index}"), "clean"),
+            )
+            .unwrap();
+        let absolute = absolute.clone();
+        named.push(
+            before_the_rule(&f, &op, None, |event| {
+                *evidence_reference(event) = absolute;
+            })
+            .event_id,
+        );
+    }
+    f.store
+        .redact(&manual("redact-1", coord(), 100), &named, true, true)
+        .unwrap();
+    let references: Vec<String> = f
+        .store
+        .show(&id("a"))
+        .unwrap()
+        .evidence
+        .iter()
+        .map(|e| e.reference.clone())
+        .collect();
+    let expected: Vec<String> = cases.into_iter().map(|(_, portable)| portable).collect();
+    assert_eq!(references, expected);
+    assert!(references.iter().all(|r| !carries_absolute_path(r)));
+}
+
+/// One queued assignment whose only evidence predates the rule.
+fn redaction_fixture() -> (Fixture, Event) {
+    let f = Fixture::new();
+    f.dispatch("a");
+    f.store
+        .add_evidence(
+            &manual("ev-1", coord(), 30),
+            &id("a"),
+            evidence_ref("e1", "clean"),
+        )
+        .unwrap();
+    let event = before_the_rule(&f, "ev-1", None, |event| {
+        *evidence_reference(event) = "/home/someone/secret/eval.log".into();
+    });
+    (f, event)
+}
+
+#[test]
+fn redaction_refuses_what_it_cant_prove_and_writes_nothing() {
+    // A batch with one good event and one it can't trust writes neither.
+    let (f, good) = redaction_fixture();
+    f.store
+        .add_evidence(
+            &manual("ev-2", coord(), 31),
+            &id("a"),
+            evidence_ref("e2", "clean"),
+        )
+        .unwrap();
+    let mut altered = before_the_rule(&f, "ev-2", None, |event| {
+        *evidence_reference(event) = "/home/someone/secret/other.log".into();
+    });
+    *evidence_reference(&mut altered) = "/home/someone/secret/tampered.log".into();
+    f.hand_write(&altered);
+    let untouched = snapshot(&f.beads.join("assignments"));
+    error_named(
+        f.store.redact(
+            &manual("redact-1", coord(), 100),
+            &[good.event_id.clone(), altered.event_id.clone()],
+            true,
+            true,
+        ),
+        "altered-event-hash",
+    );
+    error_named(
+        f.store.redact(
+            &manual("redact-1", coord(), 100),
+            &[EventId::parse("evt-nope").unwrap()],
+            true,
+            true,
+        ),
+        "no event evt-nope",
+    );
+    error_named(
+        f.store.redact(
+            &manual("ev-1", coord(), 100),
+            std::slice::from_ref(&good.event_id),
+            true,
+            true,
+        ),
+        "spent-op",
+    );
+    error_named(
+        f.store.redact(
+            &manualg("redact-1", coord(), 100, 1),
+            &[good.event_id],
+            true,
+            true,
+        ),
+        "holds no claim",
+    );
+    assert_eq!(snapshot(&f.beads.join("assignments")), untouched);
+
+    // A fingerprint nothing here reproduces: a refused finish from a
+    // superseded session looks like this, and guessing isn't on offer.
+    let (f, event) = redaction_fixture();
+    let mut strange = event.clone();
+    strange.op_fingerprint = "0".repeat(64);
+    strange.seal().unwrap();
+    f.hand_write(&strange);
+    let untouched = snapshot(&f.beads.join("assignments"));
+    error_named(
+        f.store.redact(
+            &manual("redact-1", coord(), 100),
+            &[event.event_id],
+            true,
+            true,
+        ),
+        "redaction-unreproducible",
+    );
+    assert_eq!(snapshot(&f.beads.join("assignments")), untouched);
+
+    // Two copies, and one copy in the wrong record directory. Writing the
+    // canonical path in either case would leave absolute bytes behind.
+    for duplicate in [true, false] {
+        let (f, event) = redaction_fixture();
+        let canonical = f
+            .store
+            .root()
+            .join("records/a/events")
+            .join(format!("{}.json", event.event_id));
+        let elsewhere = f.store.root().join("records/other/events");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let elsewhere = elsewhere.join(format!("{}.json", event.event_id));
+        fs::copy(&canonical, &elsewhere).unwrap();
+        if !duplicate {
+            fs::remove_file(&canonical).unwrap();
+        }
+        let untouched = snapshot(&f.beads.join("assignments"));
+        error_named(
+            f.store.redact(
+                &manual("redact-1", coord(), 100),
+                &[event.event_id],
+                true,
+                true,
+            ),
+            if duplicate {
+                "duplicate-event"
+            } else {
+                "redaction-event-misplaced"
+            },
+        );
+        assert_eq!(snapshot(&f.beads.join("assignments")), untouched);
+    }
+
+    // No coordinator declared is its own refusal, with the way out in it.
+    let f = Fixture::bare();
+    f.store
+        .init(InitRequest {
+            partition: PartitionId::parse("p1").unwrap(),
+            at: at(0),
+            op_id: None,
+            scratch_root: None,
+            lane_exemptions: Vec::new(),
+        })
+        .unwrap();
+    f.dispatch("a");
+    error_named(
+        f.store
+            .redact(&manual("redact-1", coord(), 100), &[], false, false),
+        "declares none yet",
+    );
+}
+
+#[test]
+fn redaction_refuses_a_batch_that_would_move_the_fold() {
+    let f = Fixture::new();
+    f.working("a");
+    let mut deliverable = deliverable_record("d1");
+    deliverable.heads = vec![DeliverableHead {
+        head: "redacted-local-path/eval.log".into(),
+        note: String::new(),
+        extra: Default::default(),
+    }];
+    f.store
+        .add_deliverable(&manualg("deliv", worker(), 30, 1), &id("a"), deliverable)
+        .unwrap();
+    f.store
+        .add_deliverable_head(
+            &manualg("head1", worker(), 31, 1),
+            &id("a"),
+            &DeliverableId::parse("d1").unwrap(),
+            DeliverableHead {
+                head: "other".into(),
+                note: String::new(),
+                extra: Default::default(),
+            },
+        )
+        .unwrap();
+    let event = before_the_rule(&f, "head1", Some(1), |event| {
+        if let EventKind::DeliverableHeadAdded { head, .. } = &mut event.event {
+            head.head = "/home/someone/secret/eval.log".into();
+        }
+    });
+    let untouched = snapshot(&f.beads.join("assignments"));
+    // Two heads would become one, which changes what history says the
+    // deliverable went through rather than how a path is spelled.
+    error_named(
+        f.store.redact(
+            &manual("redact-1", coord(), 100),
+            &[event.event_id],
+            true,
+            true,
+        ),
+        "redaction-would-move-the-fold",
+    );
+    assert_eq!(snapshot(&f.beads.join("assignments")), untouched);
+    assert_eq!(
+        f.store.show(&id("a")).unwrap().deliverables[0].heads.len(),
+        2
+    );
+}
+
+#[test]
+fn an_inventory_names_what_it_wont_rewrite_instead_of_refusing_the_list() {
+    let (f, good) = redaction_fixture();
+    f.store
+        .add_evidence(
+            &manual("ev-2", coord(), 31),
+            &id("a"),
+            evidence_ref("e2", "clean"),
+        )
+        .unwrap();
+    let mut strange = before_the_rule(&f, "ev-2", None, |event| {
+        *evidence_reference(event) = "/home/someone/secret/other.log".into();
+    });
+    strange.op_fingerprint = "0".repeat(64);
+    strange.seal().unwrap();
+    f.hand_write(&strange);
+    let inventory = f
+        .store
+        .redact(&manual("redact-1", coord(), 100), &[], false, false)
+        .unwrap();
+    assert_eq!(inventory.events.len(), 1, "{inventory:?}");
+    assert_eq!(inventory.events[0].event_id, good.event_id);
+    assert_eq!(inventory.problems.len(), 1, "{inventory:?}");
+    assert!(
+        inventory.problems[0].contains("redaction-unreproducible"),
+        "{inventory:?}"
+    );
+}
+
+#[test]
+fn redaction_cleans_a_refused_finish_and_its_non_code_output() {
+    let f = Fixture::new();
+    f.working("a");
+    let mut request = finish_request("d1");
+    request.deliverables = Vec::new();
+    request.non_code_output = Some("a report".into());
+    request.declared_outputs_collected = false;
+    let outcome = f
+        .store
+        .report_finished(&manualg("fin", worker(), 40, 1), &id("a"), request)
+        .unwrap();
+    assert!(!outcome.accepted);
+    let event = before_the_rule(&f, "fin", Some(1), |event| {
+        if let EventKind::FinishClaimed {
+            request,
+            guards,
+            refusals,
+            ..
+        } = &mut event.event
+        {
+            request.non_code_output = Some("/home/someone/secret/report.md".into());
+            request.handoff_ref = "/home/someone/secret/handoff.md".into();
+            request.validation_refs = vec!["/home/someone/secret/eval.log".into()];
+            for guard in guards {
+                if let Some((prefix, _)) = guard.detail.split_once("; validation pointers: ") {
+                    guard.detail = format!(
+                        "{prefix}; validation pointers: {}",
+                        request.validation_refs.join(", ")
+                    );
+                }
+            }
+            // A writable-set problem in a refusal is the other place the
+            // old door copied a local path into a finish.
+            refusals.push(
+                "writable-set: path \"/home/someone/secret/out.rs\" isn't a plain relative path"
+                    .into(),
+            );
+        }
+    });
+    let report = f
+        .store
+        .redact(
+            &manual("redact-1", coord(), 100),
+            std::slice::from_ref(&event.event_id),
+            true,
+            true,
+        )
+        .unwrap();
+    let fields: Vec<&str> = report.events[0]
+        .changes
+        .iter()
+        .map(|c| c.field.as_str())
+        .collect();
+    assert!(fields.contains(&"request.non_code_output"), "{fields:?}");
+    assert!(
+        fields.iter().any(|f| f.starts_with("guards[")),
+        "{fields:?}"
+    );
+    assert!(
+        fields.iter().any(|f| f.starts_with("refusals[")),
+        "{fields:?}"
+    );
+    let stored = f
+        .store
+        .events(None)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.event_id == event.event_id)
+        .unwrap();
+    assert!(!serde_json::to_string(&stored)
+        .unwrap()
+        .contains("/home/someone"));
+    // Refused stays refused, and it stays in history.
+    let view = f.store.show(&id("a")).unwrap();
+    assert_eq!(view.finish_refusals, 1);
+    assert!(view.finish.is_none());
+    assert_eq!(view.state, State::Working);
+}

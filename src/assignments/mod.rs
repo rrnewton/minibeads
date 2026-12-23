@@ -28,6 +28,7 @@
 mod build;
 mod fold;
 mod observations;
+mod redact;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -43,6 +44,7 @@ pub use observations::{
     Observation, ObservationCoverage, ObservationRecord, ObserverKind, PartitionHandoff,
     ReadyToClaimCounter, ReadyWorkSample, ThresholdReport, ThresholdStatus,
 };
+pub use redact::{RedactReport, RedactedEvent, RedactionChange};
 pub use store::{
     AssignmentStore, BuildDirectorySummary, BuildOutputSummary, Counters, DoctorReport,
     FlushReport, InitOutcome, InitRequest, Mutation, OfflineAction, OfflineIntent, PruneReport,
@@ -810,6 +812,58 @@ pub(crate) fn lexical_path_problem(
 /// working, `file://` excepted, because that scheme is an absolute local
 /// path wearing a URL's clothes.
 pub(crate) fn carries_absolute_path(value: &str) -> bool {
+    !absolute_path_spans(value).is_empty()
+}
+
+/// Where one absolute-path token ends. A quoted path runs to its quote,
+/// spaces and all, because the quote is what the writer used to say so. An
+/// unquoted one can't hold a space or a list separator, so whitespace,
+/// quotes, and the punctuation that joins commands end it, and a colon
+/// ends it where another path starts (`/a:/b` is two paths, not one with a
+/// colon in it) — the scheme colon of `file:` and the drive colon excepted.
+/// Sentence punctuation right behind the token stays with the sentence.
+fn absolute_path_end(value: &str, start: usize) -> usize {
+    let bytes = value.as_bytes();
+    if start > 0 && matches!(bytes[start - 1], b'"' | b'\'' | b'`') {
+        let quote = bytes[start - 1];
+        return (start..bytes.len())
+            .find(|&index| bytes[index] == quote || bytes[index] == b'\n')
+            .unwrap_or(bytes.len());
+    }
+    let mut end = start;
+    while end < bytes.len() {
+        let byte = bytes[end];
+        if byte.is_ascii_whitespace()
+            || matches!(
+                byte,
+                b'"' | b'\'' | b'`' | b'<' | b'>' | b'|' | b';' | b',' | b')' | b']' | b'}'
+            )
+        {
+            break;
+        }
+        if byte == b':'
+            && end != start + 1
+            && !(end == start + 4 && bytes[start..end].eq_ignore_ascii_case(b"file"))
+            && bytes
+                .get(end + 1)
+                .is_some_and(|next| matches!(next, b'/' | b'~'))
+        {
+            break;
+        }
+        end += 1;
+    }
+    while end > start + 1 && matches!(bytes[end - 1], b'.' | b'!' | b'?') {
+        end -= 1;
+    }
+    end
+}
+
+/// Every absolute local path in one typed reference, as byte spans. The door
+/// only needs to know whether there's one, while redaction needs to replace
+/// each token and keep the command around it, and the two have to agree on
+/// what a path is or redaction would leave behind exactly what the door
+/// refuses. That's why this is one scanner rather than two.
+pub(crate) fn absolute_path_spans(value: &str) -> Vec<(usize, usize)> {
     let bytes = value.as_bytes();
     let boundary = |index: usize| {
         index == 0
@@ -833,6 +887,7 @@ pub(crate) fn carries_absolute_path(value: &str) -> bool {
                     | b'|'
             )
     };
+    let mut spans = Vec::new();
     let mut index = 0;
     while index < bytes.len() {
         if !boundary(index) {
@@ -851,10 +906,8 @@ pub(crate) fn carries_absolute_path(value: &str) -> bool {
                 && scheme
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+                && !scheme.eq_ignore_ascii_case("file")
             {
-                if scheme.eq_ignore_ascii_case("file") {
-                    return true;
-                }
                 let end = rest
                     .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>'))
                     .unwrap_or(rest.len());
@@ -862,38 +915,36 @@ pub(crate) fn carries_absolute_path(value: &str) -> bool {
                 continue;
             }
         }
-        if rest.starts_with("file:") || rest.starts_with("FILE:") {
-            return true;
-        }
-        if rest.starts_with('/') || rest.starts_with("\\\\") {
-            return true;
-        }
-        if let Some(after) = rest.strip_prefix('~') {
+        let home = rest.strip_prefix('~').is_some_and(|after| {
             // `~`, `~/x` and `~user/x` name a home directory; `~5` is
             // an approximation in a command and stays legal.
             let user: String = after
                 .chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
                 .collect();
-            if after.is_empty()
+            after.is_empty()
                 || after.starts_with('/')
                 || (after.starts_with([' ', '\t', ',', ';', ')', ']', '}']) && user.is_empty())
                 || (!user.is_empty() && after[user.len()..].starts_with('/'))
-            {
-                return true;
-            }
-        }
+        });
         let raw = rest.as_bytes();
-        if raw.len() >= 3
-            && raw[0].is_ascii_alphabetic()
-            && raw[1] == b':'
-            && matches!(raw[2], b'/' | b'\\')
-        {
-            return true;
+        let absolute = (raw.len() >= 5 && raw[..5].eq_ignore_ascii_case(b"file:"))
+            || rest.starts_with('/')
+            || rest.starts_with("\\\\")
+            || home
+            || (raw.len() >= 3
+                && raw[0].is_ascii_alphabetic()
+                && raw[1] == b':'
+                && matches!(raw[2], b'/' | b'\\'));
+        if absolute {
+            let end = absolute_path_end(value, index);
+            spans.push((index, end));
+            index = end.max(index + 1);
+            continue;
         }
         index += 1;
     }
-    false
+    spans
 }
 
 /// One typed reference, judged at the door that would store it.
