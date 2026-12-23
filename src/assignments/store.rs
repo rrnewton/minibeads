@@ -7,6 +7,10 @@
 //! mutation repairs the projection from the journal before it admits
 //! anything, so a lagging claim file can't hand out a second claim.
 
+use super::build::{
+    build_marker_value, has_own_build_marker, measure_build_output, walk_build_directory,
+    BUILD_MARKER,
+};
 use super::fold::would_cycle;
 use super::*;
 use crate::lock::Lock;
@@ -99,7 +103,38 @@ pub struct DoctorReport {
     pub events: usize,
     pub outbox: usize,
     pub conflicts: Vec<Conflict>,
+    /// Recorded build bytes per assignment, read from the journal rather
+    /// than rescanned: doctor runs under the store lock, and a health
+    /// check shouldn't hold every claim while it walks a target tree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_output: Vec<BuildOutputSummary>,
     pub notes: Vec<String>,
+}
+
+/// One declared build tree as counters and doctor can honestly show it.
+/// `allocated_bytes` stays absent while nobody has measured the tree,
+/// because unmeasured isn't zero, and a kept tree keeps charging its
+/// recorded cost until eviction.
+#[derive(Clone, Debug, Serialize)]
+pub struct BuildDirectorySummary {
+    pub path: String,
+    /// unmeasured, present, missing, kept, or recycled.
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allocated_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BuildOutputSummary {
+    pub assignment_id: AssignmentId,
+    pub state: State,
+    pub byte_bound: u64,
+    /// The sum, once every directory has a recorded number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allocated_bytes: Option<u64>,
+    pub directories: Vec<BuildDirectorySummary>,
 }
 
 impl DoctorReport {
@@ -147,6 +182,10 @@ pub struct Counters {
     /// Resolutions coordinators have recorded in the journal.
     pub merge_resolutions: u64,
     pub outbox_queued: usize,
+    /// Recorded build bytes per assignment, kept bytes included until
+    /// eviction. History supports this one; no tree gets rescanned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_output: Vec<BuildOutputSummary>,
     /// What history can't tell us yet, named instead of estimated.
     pub unavailable: Vec<String>,
 }
@@ -180,6 +219,32 @@ pub struct RecycleEntry {
     pub digest: Option<String>,
 }
 
+/// What a plan would do with one declared build tree. It rides beside
+/// the allocation entries rather than inside them, so a plan for an
+/// assignment with no build output keeps the shape it always had.
+#[derive(Clone, Debug, Serialize)]
+pub struct RecycleBuildEntry {
+    /// The declared directory, relative to the worktree root.
+    pub directory: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    /// remove, absent, or keep.
+    pub action: String,
+    /// The coordinator asked to keep this tree, as opposed to a keep
+    /// the plan forced. Only the asked-for kind records a cost.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_keep: bool,
+    pub reasons: Vec<String>,
+    /// Metadata digest of the tree and its marker's bytes, so execution
+    /// can tell whether it's still the tree the plan covered without
+    /// reading gigabytes under the lock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    /// The tree as planned, which is the cost an explicit keep records
+    /// and the bytes an eviction reports.
+    pub measurement: BuildDirectoryMeasurement,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct RecyclePlan {
     pub assignment_id: AssignmentId,
@@ -187,13 +252,22 @@ pub struct RecyclePlan {
     pub safe: bool,
     pub plan_hash: String,
     pub entries: Vec<RecycleEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_output: Vec<RecycleBuildEntry>,
     pub note: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct RecycleReport {
     pub removed: Vec<AllocationId>,
+    /// Forced keeps, allocations and build trees alike, each named with
+    /// its reasons. An explicit build-output keep isn't in here; the
+    /// coordinator asked for it, so it doesn't read as trouble.
     pub kept: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_output_removed: Vec<BuildDirectoryMeasurement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_output_kept: Vec<BuildDirectoryMeasurement>,
     pub assignment: AssignmentView,
 }
 
@@ -485,6 +559,18 @@ impl AssignmentStore {
                 self.beads_dir.join(root)
             }
         })
+    }
+
+    /// The worktree build directories are relative to: the beads
+    /// directory's parent. A repository store sits at the top of its
+    /// checkout, so this needs no configuration and travels with the
+    /// checkout, which an absolute root in the config wouldn't. The
+    /// price is plain: a store that doesn't live in its worktree bounds
+    /// build trees under its own parent and no further, and the check
+    /// names the mismatch instead of measuring somewhere else.
+    fn work_root(&self) -> PathBuf {
+        let beads = absolute_path(&self.beads_dir);
+        beads.parent().map(Path::to_path_buf).unwrap_or(beads)
     }
 }
 
@@ -1188,6 +1274,155 @@ impl AssignmentStore {
         }
     }
 
+    /// Prepare the build trees this store can honestly call its own.
+    ///
+    /// A missing or empty directory gets this store's marker, and that's
+    /// the only kind recycling will ever remove. A tree that already
+    /// holds bytes — this worktree's two-gigabyte debug target is the
+    /// motivating case — is declared for the bound and nothing more:
+    /// planting a marker in it would fabricate an ownership the store
+    /// never had, and a shared cache mustn't become deletable because a
+    /// dispatch named it. Links on the way to a declared tree refuse the
+    /// dispatch by name, since the coordinator can declare the real
+    /// place instead.
+    fn prepare_build_output(
+        &self,
+        config: &Config,
+        id: &AssignmentId,
+        facts: &DispatchFacts,
+    ) -> Result<()> {
+        let Some(build) = &facts.build_output else {
+            return Ok(());
+        };
+        let root = self.work_root().canonicalize().map_err(|error| {
+            invalid(format!(
+                "the worktree root {} couldn't be resolved, so no build directory can sit under it ({error})",
+                self.work_root().display()
+            ))
+        })?;
+        let beads = self
+            .beads_dir
+            .canonicalize()
+            .unwrap_or_else(|_| absolute_path(&self.beads_dir));
+        let scratch = self
+            .scratch_root(config)
+            .map(|root| root.canonicalize().unwrap_or_else(|_| absolute_path(&root)));
+        enum Prep {
+            Create,
+            Mark,
+            Leave,
+        }
+        // Preflight every tree before touching any of them, the same way
+        // allocations do, so a refusal on the second leaves no marker
+        // from the first behind.
+        let mut planned = Vec::new();
+        for directory in &build.directories {
+            let declared = &directory.path;
+            let dir = root.join(declared);
+            let overlaps = |other: &Path| dir.starts_with(other) || other.starts_with(&dir);
+            if overlaps(&beads) {
+                return Err(conflict(
+                    "build-output-store",
+                    format!(
+                        "build directory {declared} overlaps the assignment store itself, and the journal isn't build output"
+                    ),
+                ));
+            }
+            if scratch.as_deref().is_some_and(overlaps) {
+                return Err(conflict(
+                    "build-output-scratch",
+                    format!(
+                        "build directory {declared} overlaps the scratch root, whose allocations already own that tree; a build tree and an allocation can't be the same bytes"
+                    ),
+                ));
+            }
+            let mut ancestor = root.clone();
+            if let Some(parent) = Path::new(declared).parent() {
+                for part in parent.components() {
+                    ancestor.push(part.as_os_str());
+                    match fs::symlink_metadata(&ancestor) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                        Err(error) => return Err(error.into()),
+                        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                            return Err(conflict(
+                                "build-output-symlink",
+                                format!(
+                                    "build directory {declared} sits behind {}, which isn't a plain directory, so the tree wouldn't be where the dispatch declared it",
+                                    ancestor.display()
+                                ),
+                            ));
+                        }
+                        Ok(_) => {}
+                    }
+                }
+            }
+            let prep = match fs::symlink_metadata(&dir) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Prep::Create,
+                Err(error) => return Err(error.into()),
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                    return Err(conflict(
+                        "build-output-symlink",
+                        format!(
+                            "build directory {declared} already exists and isn't a plain directory, so the dispatch won't bound or claim whatever it points at"
+                        ),
+                    ));
+                }
+                Ok(_) => {
+                    if dir.canonicalize().ok().as_deref() != Some(dir.as_path()) {
+                        return Err(conflict(
+                            "build-output-symlink",
+                            format!(
+                                "build directory {declared} doesn't resolve to exactly its own place under {}",
+                                root.display()
+                            ),
+                        ));
+                    }
+                    if fs::read_dir(&dir)?.next().is_none() {
+                        Prep::Mark
+                    } else {
+                        Prep::Leave
+                    }
+                }
+            };
+            planned.push((dir, declared.clone(), prep));
+        }
+        let mut created: Vec<PathBuf> = Vec::new();
+        let mut markers: Vec<PathBuf> = Vec::new();
+        for (dir, declared, prep) in planned {
+            let outcome = (|| -> Result<()> {
+                match prep {
+                    Prep::Leave => Ok(()),
+                    Prep::Create => {
+                        if let Some(parent) = dir.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::create_dir(&dir)?;
+                        created.push(dir.clone());
+                        write_json(
+                            &dir.join(BUILD_MARKER),
+                            &build_marker_value(config, id, &declared),
+                        )
+                    }
+                    Prep::Mark => {
+                        let marker = dir.join(BUILD_MARKER);
+                        markers.push(marker.clone());
+                        write_json(&marker, &build_marker_value(config, id, &declared))
+                    }
+                }
+            })();
+            if let Err(error) = outcome {
+                for marker in markers {
+                    let _ = fs::remove_file(marker);
+                }
+                for dir in created {
+                    let _ = fs::remove_dir_all(dir);
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     fn prepare_allocations(
         &self,
         config: &Config,
@@ -1377,6 +1612,7 @@ impl AssignmentStore {
             .task_ref
             .as_ref()
             .is_some_and(|task| self.observe_task(task) != TaskObservation::Missing);
+        self.prepare_build_output(&loaded.config, &id, &facts)?;
         self.prepare_allocations(&loaded.config, &id, &facts)?;
         self.admit(
             &loaded,
@@ -2199,7 +2435,7 @@ impl AssignmentStore {
 
     /// Reopen over the same evidence and deliverables, in a new epoch.
     pub fn reopen(&self, m: &Mutation, id: &AssignmentId, reason: &str) -> Result<AssignmentView> {
-        self.terminal_verb(m, id, "reopen", reason, |_, view| {
+        self.terminal_verb(m, id, "reopen", reason, |loaded, view| {
             if view.state.is_live() {
                 return Err(conflict(
                     "illegal-transition",
@@ -2209,6 +2445,10 @@ impl AssignmentStore {
                     ),
                 ));
             }
+            // The new epoch rechecks its build trees, so a tree recycling
+            // evicted comes back prepared and marked rather than as an
+            // unowned directory the next build happens to fill.
+            self.prepare_build_output(&loaded.config, id, &view.facts)?;
             Ok(Some(EventKind::Reopened {
                 reason: reason.to_owned(),
                 extra: Default::default(),
@@ -2240,6 +2480,13 @@ impl AssignmentStore {
     /// symlinks are named violations, the byte total is what the files
     /// actually weigh, and there's no way to hand the door a number instead.
     /// The list names declared outputs, so a deletion doesn't belong in it.
+    ///
+    /// Declared build trees get measured in the same check, by walking
+    /// them rather than by listing them, and a missing tree records zero
+    /// bytes with a note instead of passing silently. Walking happens
+    /// under the store lock, which is the price of a verdict that can't
+    /// race a claim; the walk reads metadata only, so even a large
+    /// target costs a listing rather than a read of its contents.
     pub fn check_writable(
         &self,
         m: &Mutation,
@@ -2262,6 +2509,7 @@ impl AssignmentStore {
                 violations,
                 byte_total,
                 passed,
+                build_output,
                 ..
             } = &prior.event
             {
@@ -2272,27 +2520,76 @@ impl AssignmentStore {
                     passed: *passed,
                     recorded_at: prior.recorded_at,
                     claim_generation: prior.claim_generation,
+                    build_output: build_output.clone(),
                 });
             }
         }
         let view = Self::view_of(&loaded, id)?;
         Self::expect_uncontested(&view)?;
         Self::expect_holder(&view, m)?;
-        let Some(set) = &view.facts.writable_set else {
+        if view.facts.writable_set.is_none() && view.facts.build_output.is_none() {
             return Err(invalid(format!(
-                "{id} has no writable-set declaration, which is a complete assignment without the disk layer; declare one at dispatch to check paths against it"
+                "{id} has no writable-set declaration and no build output, which is a complete assignment without the disk layer; declare one at dispatch to check paths against it"
             )));
+        }
+        let (mut violations, byte_total) = match &view.facts.writable_set {
+            Some(set) => {
+                let (filesystem, byte_total) = measure_writable(set, root, &paths);
+                let mut violations = set.violations(&paths, Some(byte_total));
+                violations.extend(filesystem);
+                (violations, Some(byte_total))
+            }
+            // Build output alone is a complete disk declaration. The
+            // check takes no listed paths then, because there's no
+            // source set for them to sit inside.
+            None => {
+                let violations = paths
+                    .iter()
+                    .map(|path| {
+                        format!(
+                            "{path} was listed, and this assignment declares build output without a source writable set for outputs to sit inside"
+                        )
+                    })
+                    .collect();
+                (violations, None)
+            }
         };
-        let (filesystem, byte_total) = measure_writable(set, root, &paths);
-        let mut violations = set.violations(&paths, Some(byte_total));
-        violations.extend(filesystem);
+        // A listed output inside a build tree would count those bytes as
+        // deliverable and as build output at once. The tree walk already
+        // covers the file, so the list loses it by name.
+        if let Some(build) = &view.facts.build_output {
+            for path in &paths {
+                for directory in build.paths() {
+                    if path_within(path, directory) {
+                        violations.push(format!(
+                            "{path} sits inside build directory {directory}, whose bytes the build walk already counts"
+                        ));
+                    }
+                }
+            }
+        }
+        let build_output = view.facts.build_output.as_ref().map(|build| {
+            let work_root = self.work_root();
+            let canonical = work_root.canonicalize().unwrap_or_else(|_| work_root.clone());
+            if root.canonicalize().ok().as_deref() != Some(canonical.as_path()) {
+                violations.push(format!(
+                    "build-output: the check root {} isn't the worktree root {}, and one check can't judge source in one tree and build bytes in another",
+                    root.display(),
+                    canonical.display()
+                ));
+            }
+            let (measured, problems) = measure_build_output(&canonical, build);
+            violations.extend(problems);
+            measured
+        });
         let check = WritableCheck {
             paths: paths.clone(),
             violations: violations.clone(),
-            byte_total: Some(byte_total),
+            byte_total,
             passed: violations.is_empty(),
             recorded_at: m.at,
             claim_generation: view.claim_generation(),
+            build_output: build_output.clone(),
         };
         self.admit(
             &loaded,
@@ -2304,8 +2601,9 @@ impl AssignmentStore {
             EventKind::WritableSetChecked {
                 paths,
                 violations,
-                byte_total: Some(byte_total),
+                byte_total,
                 passed: check.passed,
+                build_output,
                 extra: Default::default(),
             },
         )?;
@@ -2567,14 +2865,31 @@ impl AssignmentStore {
             ));
         }
 
-        match (&view.facts.writable_set, &view.writable_check) {
-            (None, _) => guards.push(guard(
+        // One recorded check carries both disk guards, and each guard
+        // judges its own half of it. Source problems don't fail the build
+        // guard and an over-bound target doesn't fail the source one,
+        // because a coordinator reading the finish needs to know which
+        // bytes went wrong.
+        let current_check = view
+            .writable_check
+            .as_ref()
+            .filter(|check| check.claim_generation == view.claim_generation());
+        let stale_check = view
+            .writable_check
+            .as_ref()
+            .filter(|check| check.claim_generation != view.claim_generation());
+        match (&view.facts.writable_set, current_check, stale_check) {
+            (None, _, _) => guards.push(guard(
                 "writable_set",
                 GuardStatus::NotApplicable,
                 None,
-                "no disk declaration on this assignment",
+                if view.facts.build_output.is_some() {
+                    "no source writable set on this assignment"
+                } else {
+                    "no disk declaration on this assignment"
+                },
             )),
-            (Some(_), None) => {
+            (Some(_), None, None) => {
                 guards.push(guard(
                     "writable_set",
                     GuardStatus::Failed,
@@ -2583,8 +2898,7 @@ impl AssignmentStore {
                 ));
                 refusals.push("writable-set: no `check-writable` verdict is recorded, so the door can't tell whether the outputs stayed inside the declared set".into());
             }
-            (Some(set), Some(check)) if check.claim_generation != view.claim_generation() => {
-                let _ = set;
+            (Some(_), None, Some(check)) => {
                 guards.push(guard(
                     "writable_set",
                     GuardStatus::Failed,
@@ -2603,34 +2917,162 @@ impl AssignmentStore {
             }
             // The door reruns the lexical half rather than trusting the
             // recorded bit, so a pre-fix empty check or a resealed success
-            // can't carry a finish.
-            (Some(set), Some(check))
-                if check.passed && set.violations(&check.paths, check.byte_total).is_empty() =>
-            {
-                guards.push(guard(
-                    "writable_set",
-                    GuardStatus::Passed,
-                    None,
-                    format!(
-                        "{} inside the declared set",
-                        path_count_label(check.paths.len())
-                    ),
-                ));
-            }
-            (Some(set), Some(check)) => {
-                let mut problems = check.violations.clone();
-                for problem in set.violations(&check.paths, check.byte_total) {
+            // can't carry a finish. Recorded filesystem violations count
+            // too, whatever the bit beside them says.
+            (Some(set), Some(check), _) => {
+                let mut problems: Vec<String> = check
+                    .violations
+                    .iter()
+                    .filter(|v| !v.starts_with("build-output"))
+                    .cloned()
+                    .collect();
+                let mut lexical = set.violations(&check.paths, check.byte_total);
+                if let Some(build) = &view.facts.build_output {
+                    for path in &check.paths {
+                        for directory in build.paths() {
+                            if path_within(path, directory) {
+                                lexical.push(format!(
+                                    "{path} sits inside build directory {directory}, whose bytes the build walk already counts"
+                                ));
+                            }
+                        }
+                    }
+                }
+                if !check.passed && check.violations.is_empty() {
+                    lexical.push(
+                        "the recorded check failed without naming a violation, so it proves nothing"
+                            .into(),
+                    );
+                }
+                for problem in lexical {
                     if !problems.contains(&problem) {
                         problems.push(problem);
                     }
                 }
-                guards.push(guard(
-                    "writable_set",
-                    GuardStatus::Failed,
-                    Some(&m.actor.label()),
-                    problems.join("; "),
-                ));
-                refusals.push(format!("writable-set: {}", problems.join("; ")));
+                if problems.is_empty() {
+                    guards.push(guard(
+                        "writable_set",
+                        GuardStatus::Passed,
+                        None,
+                        format!(
+                            "{} inside the declared set",
+                            path_count_label(check.paths.len())
+                        ),
+                    ));
+                } else {
+                    guards.push(guard(
+                        "writable_set",
+                        GuardStatus::Failed,
+                        Some(&m.actor.label()),
+                        problems.join("; "),
+                    ));
+                    refusals.push(format!("writable-set: {}", problems.join("; ")));
+                }
+            }
+        }
+
+        // The build guard exists only where a dispatch declared build
+        // trees, so an assignment from before they existed finishes with
+        // exactly the guard list it always had. The check is a snapshot
+        // the current holder recorded, not a remeasurement: the door
+        // rejudges the record's numbers against the dispatch, the same
+        // way it reruns the lexical source half, and it doesn't walk a
+        // target tree under the lock on every finish.
+        if let Some(build) = &view.facts.build_output {
+            match (current_check, stale_check) {
+                (None, None) => {
+                    guards.push(guard(
+                        "build_output",
+                        GuardStatus::Failed,
+                        Some(&m.actor.label()),
+                        "no check recorded",
+                    ));
+                    refusals.push(format!(
+                        "build-output: no `check-writable` verdict is recorded, so the declared build trees [{}] weren't measured against their {} byte bound",
+                        build.paths().join(", "),
+                        build.byte_bound
+                    ));
+                }
+                (None, Some(check)) => {
+                    guards.push(guard(
+                        "build_output",
+                        GuardStatus::Failed,
+                        Some(&m.actor.label()),
+                        format!(
+                            "check recorded at generation {}, current generation {}",
+                            check.claim_generation,
+                            view.claim_generation()
+                        ),
+                    ));
+                    refusals.push(format!(
+                        "build-output: the recorded check belongs to claim generation {} and this finish is generation {}, so remeasure the build trees this holder filled",
+                        check.claim_generation,
+                        view.claim_generation()
+                    ));
+                }
+                (Some(check), _) => {
+                    // With no source set there's no other guard to own a
+                    // listed path, so a check that failed for one can't
+                    // slip past both guards.
+                    let mut problems: Vec<String> = check
+                        .violations
+                        .iter()
+                        .filter(|v| {
+                            v.starts_with("build-output") || view.facts.writable_set.is_none()
+                        })
+                        .cloned()
+                        .collect();
+                    for problem in build.check_problems(check.build_output.as_ref()) {
+                        let named = if problem.starts_with("build-output") {
+                            problem
+                        } else {
+                            format!("build-output: {problem}")
+                        };
+                        if !problems.contains(&named) {
+                            problems.push(named);
+                        }
+                    }
+                    if problems.is_empty() {
+                        let measured = check
+                            .build_output
+                            .as_ref()
+                            .expect("no problems means measured");
+                        let notes: Vec<&str> = measured
+                            .directories
+                            .iter()
+                            .flat_map(|d| d.notes.iter().map(String::as_str))
+                            .collect();
+                        guards.push(guard(
+                            "build_output",
+                            GuardStatus::Passed,
+                            None,
+                            format!(
+                                "{} allocated bytes across {} build {}, bound {}{}",
+                                measured.allocated_bytes,
+                                measured.directories.len(),
+                                if measured.directories.len() == 1 {
+                                    "directory"
+                                } else {
+                                    "directories"
+                                },
+                                measured.byte_bound,
+                                if notes.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("; {}", notes.join("; "))
+                                }
+                            ),
+                        ));
+                    } else {
+                        guards.push(guard(
+                            "build_output",
+                            GuardStatus::Failed,
+                            Some(&m.actor.label()),
+                            problems.join("; "),
+                        ));
+                        refusals.extend(problems);
+                    }
+                }
             }
         }
 
@@ -3480,9 +3922,190 @@ impl AssignmentStore {
         (Some(path), problems, digest, marker)
     }
 
-    fn plan(&self, loaded: &Loaded, view: &AssignmentView) -> RecyclePlan {
+    /// What a plan would do with one build tree, shared by planning and
+    /// by execution's recheck just before removal so the two can't drift.
+    ///
+    /// Removal clears the same bar an allocation does — finished and
+    /// harvested, ephemeral, this store's own marker, exactly its own
+    /// place under the worktree root, a digest the plan covers — plus one
+    /// bar allocations never needed, because two dispatches can declare
+    /// one target: nobody else may still hold a claim on the tree. An
+    /// explicit keep clears a lower bar on purpose, since recording the
+    /// cost of a pre-existing shared tree is the whole point of keeping
+    /// it, but the measurement itself still has to be honest.
+    fn plan_build_entry(
+        &self,
+        loaded: &Loaded,
+        view: &AssignmentView,
+        declared: &str,
+        keep: bool,
+        seen: &mut std::collections::BTreeSet<(u64, u64)>,
+    ) -> RecycleBuildEntry {
+        let work_root = self.work_root();
+        let root = work_root.canonicalize().unwrap_or(work_root);
+        let dir = root.join(declared);
+        let walk = walk_build_directory(&root, declared, seen);
+        let mut problems = Vec::new();
+        if !matches!(view.state, State::Finished | State::Closed) {
+            problems.push(format!(
+                "{} is {}, not terminal in a recyclable way; only finished or closed work whose outputs were collected recycles or keeps its build output",
+                view.assignment_id, view.state
+            ));
+        }
+        if !view.harvested() {
+            problems.push(
+                "no accepted finish collected the declared outputs, and harvest evidence alone doesn't prove collection".into(),
+            );
+        }
+        let already = view.build_output_removed.iter().any(|d| d.path == declared);
+        if already && walk.measurement.present {
+            problems.push(
+                "already recycled, so a directory there now is new data this assignment doesn't own"
+                    .into(),
+            );
+        }
+        problems.extend(walk.problems.iter().cloned());
+        if !walk.measurement.present {
+            let (action, reasons) = if problems.is_empty() {
+                (
+                    "absent".to_owned(),
+                    vec![format!(
+                        "{declared} doesn't exist, so there's nothing to remove and the eviction accounting records zero bytes"
+                    )],
+                )
+            } else {
+                ("keep".to_owned(), problems)
+            };
+            return RecycleBuildEntry {
+                directory: declared.to_owned(),
+                path: Some(dir),
+                action,
+                explicit_keep: false,
+                reasons,
+                digest: None,
+                measurement: walk.measurement,
+            };
+        }
+        if keep {
+            let (action, explicit_keep, reasons) = if problems.is_empty() {
+                (
+                    "keep".to_owned(),
+                    true,
+                    vec![
+                        format!(
+                            "kept at the coordinator's request, at {} allocated bytes",
+                            walk.measurement.allocated_bytes
+                        ),
+                        "kept bytes stay in counters and doctor until eviction, and they aren't offered to another assignment".into(),
+                    ],
+                )
+            } else {
+                ("keep".to_owned(), false, problems)
+            };
+            return RecycleBuildEntry {
+                directory: declared.to_owned(),
+                path: Some(dir),
+                action,
+                explicit_keep,
+                reasons,
+                digest: walk.digest,
+                measurement: walk.measurement,
+            };
+        }
+        if view.facts.retention == Retention::Pinned {
+            problems.push(
+                "pinned: quarantined with its holder alarmed, never salvaged or deleted".into(),
+            );
+        }
+        if !has_own_build_marker(&dir, &loaded.config, &view.assignment_id, declared) {
+            problems.push(format!(
+                "{} has no marker for this store's {}/{declared}; a tree that already held bytes at dispatch was bound and never claimed, and shared or unsure data is kept",
+                dir.display(),
+                view.assignment_id
+            ));
+        }
+        for other in loaded.folded.assignments.values() {
+            if other.assignment_id == view.assignment_id {
+                continue;
+            }
+            let Some(build) = &other.facts.build_output else {
+                continue;
+            };
+            for path in build.paths() {
+                if !path_within(path, declared) && !path_within(declared, path) {
+                    continue;
+                }
+                let releasable = matches!(other.state, State::Finished | State::Closed)
+                    && other.harvested()
+                    && other.facts.retention != Retention::Pinned
+                    && !other.build_output_kept.iter().any(|d| d.path == path);
+                if !releasable {
+                    problems.push(format!(
+                        "{} also declares {path} and is {}, so this tree isn't {}'s to delete",
+                        other.assignment_id, other.state, view.assignment_id
+                    ));
+                }
+            }
+        }
+        problems.extend(walk.uncoverable.iter().cloned());
+        if walk.digest.is_none() && walk.problems.is_empty() {
+            problems.push(format!(
+                "{} couldn't be covered by a plan digest",
+                dir.display()
+            ));
+        }
+        let bytes = walk.measurement.allocated_bytes;
+        let (action, reasons) = if problems.is_empty() {
+            (
+                "remove".to_owned(),
+                vec![
+                    format!(
+                        "own build directory {declared} prepared by this store under the worktree root, at {bytes} allocated bytes"
+                    ),
+                    format!("{} is {}", view.assignment_id, view.state),
+                    "the accepted finish collected the declared outputs".into(),
+                    "the plan digest covers every entry's identity, size, and timestamp, plus the marker's bytes; build output is regenerable, so the plan doesn't read its contents under the lock".into(),
+                    "delete and recreate later; there's no warm pool".into(),
+                ],
+            )
+        } else {
+            ("keep".to_owned(), problems)
+        };
+        RecycleBuildEntry {
+            directory: declared.to_owned(),
+            path: Some(dir),
+            action,
+            explicit_keep: false,
+            reasons,
+            digest: walk.digest,
+            measurement: walk.measurement,
+        }
+    }
+
+    fn plan(&self, loaded: &Loaded, view: &AssignmentView, keep_build: bool) -> RecyclePlan {
         let mut entries = Vec::new();
         for allocation in &view.facts.allocations {
+            // Keeping build output recycles the allocations beside it, so
+            // evicting the tree later has to read a gone allocation as
+            // absent rather than as trouble that fails every later plan.
+            let gone = self
+                .scratch_root(&loaded.config)
+                .map(|root| root.join(allocation.as_str()))
+                .filter(|path| {
+                    view.recycled_allocations.contains(allocation)
+                        && fs::symlink_metadata(path)
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                });
+            if let Some(path) = gone {
+                entries.push(RecycleEntry {
+                    allocation_id: allocation.clone(),
+                    path: Some(path),
+                    action: "absent".into(),
+                    reasons: vec!["already recycled, and the directory is gone".into()],
+                    digest: None,
+                });
+                continue;
+            }
             let mut problems = Vec::new();
             if view.facts.retention == Retention::Pinned {
                 problems.push(
@@ -3501,7 +4124,10 @@ impl AssignmentStore {
                 );
             }
             if view.recycled_allocations.contains(allocation) {
-                problems.push("already recycled".into());
+                problems.push(
+                    "already recycled, so a directory there now is new data this assignment doesn't own"
+                        .into(),
+                );
             }
             let (path, filesystem, digest, marker) =
                 self.inspect_allocation(&loaded.config, view, allocation);
@@ -3531,8 +4157,31 @@ impl AssignmentStore {
                 digest,
             });
         }
-        let safe = !entries.is_empty() && entries.iter().all(|e| e.action == "remove");
-        let plan_hash = fingerprint(&json!({
+        let mut seen = std::collections::BTreeSet::new();
+        let build_output: Vec<RecycleBuildEntry> = view
+            .facts
+            .build_output
+            .as_ref()
+            .map(|build| {
+                build
+                    .paths()
+                    .into_iter()
+                    .map(|declared| {
+                        self.plan_build_entry(loaded, view, declared, keep_build, &mut seen)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let safe = !(entries.is_empty() && build_output.is_empty())
+            && entries
+                .iter()
+                .all(|e| matches!(e.action.as_str(), "remove" | "absent"))
+            && build_output
+                .iter()
+                .all(|e| matches!(e.action.as_str(), "remove" | "absent") || e.explicit_keep);
+        // A plan with no build trees hashes exactly what it always did,
+        // so a hash read before build output existed still matches.
+        let mut hashed = json!({
             "assignment_id": view.assignment_id.as_str(),
             "partition": loaded.config.partition.as_str(),
             "store": loaded.config.store_identity(),
@@ -3540,21 +4189,37 @@ impl AssignmentStore {
             "epoch": view.epoch.get(),
             "claim_generation": view.claim_generation().get(),
             "entries": value(&entries),
-        }));
+        });
+        if !build_output.is_empty() {
+            hashed["build_output"] = value(&build_output);
+        }
+        let plan_hash = fingerprint(&hashed);
         RecyclePlan {
             assignment_id: view.assignment_id.clone(),
             state: view.state,
             safe,
             plan_hash,
             entries,
-            note: "slice 1 recycles only allocations this prototype itself created under its own scratch root, and execution rechecks this plan and each directory again before removing it".into(),
+            note: if build_output.is_empty() {
+                "slice 1 recycles only allocations this prototype itself created under its own scratch root, and execution rechecks this plan and each directory again before removing it".into()
+            } else {
+                "recycling removes only allocations and build directories this store itself prepared and marked, rechecking this plan and each directory again before removing it; a build tree that already held bytes at dispatch was bound, never claimed, so it's kept and its cost can be recorded with --keep-build-output".into()
+            },
+            build_output,
         }
     }
 
     pub fn recycle_plan(&self, id: &AssignmentId) -> Result<RecyclePlan> {
+        self.recycle_plan_keeping(id, false)
+    }
+
+    /// The plan a coordinator reads before keeping build output on
+    /// purpose. The hash covers the intention, because a plan approved
+    /// for keeping a tree shouldn't authorize deleting it.
+    pub fn recycle_plan_keeping(&self, id: &AssignmentId, keep_build: bool) -> Result<RecyclePlan> {
         let _lock = self.lock()?;
         let loaded = self.load()?;
-        Ok(self.plan(&loaded, &Self::view_of(&loaded, id)?))
+        Ok(self.plan(&loaded, &Self::view_of(&loaded, id)?, keep_build))
     }
 
     pub fn recycle(
@@ -3563,14 +4228,45 @@ impl AssignmentStore {
         id: &AssignmentId,
         expected_plan_hash: Option<&str>,
     ) -> Result<RecycleReport> {
+        self.recycle_keeping(m, id, expected_plan_hash, false)
+    }
+
+    /// Recycle, optionally keeping the declared build output on purpose.
+    /// A kept tree records its measured cost in the journal, and those
+    /// bytes stay in counters and doctor until a later recycle evicts
+    /// them. Keeping is accounting, not a warm pool: nothing offers the
+    /// tree to another assignment.
+    pub fn recycle_keeping(
+        &self,
+        m: &Mutation,
+        id: &AssignmentId,
+        expected_plan_hash: Option<&str>,
+        keep_build: bool,
+    ) -> Result<RecycleReport> {
         let _lock = self.lock()?;
         let loaded = self.load_mutable()?;
-        let fingerprint = fp("recycle", m, id, json!({ "plan_hash": expected_plan_hash }));
+        // The flag joins the fingerprint only when it's set, so an
+        // operation admitted before build output existed still retries
+        // as itself instead of reading as spent.
+        let mut intent = json!({ "plan_hash": expected_plan_hash });
+        if keep_build {
+            intent["keep_build_output"] = json!(true);
+        }
+        let fingerprint = fp("recycle", m, id, intent);
         if let Some(prior) = Self::prior(&loaded, m, &fingerprint)? {
-            if let EventKind::Recycled { removed, kept, .. } = &prior.event {
+            if let EventKind::Recycled {
+                removed,
+                kept,
+                build_output_removed,
+                build_output_kept,
+                ..
+            } = &prior.event
+            {
                 return Ok(RecycleReport {
                     removed: removed.clone(),
                     kept: kept.clone(),
+                    build_output_removed: build_output_removed.clone(),
+                    build_output_kept: build_output_kept.clone(),
                     assignment: Self::view_of(&loaded, id)?,
                 });
             }
@@ -3578,18 +4274,21 @@ impl AssignmentStore {
         let view = Self::view_of(&loaded, id)?;
         Self::expect_uncontested(&view)?;
         Self::expect_coordinator(&loaded, &view, m)?;
-        let plan = self.plan(&loaded, &view);
+        let plan = self.plan(&loaded, &view, keep_build);
         if let Some(expected) = expected_plan_hash {
             if expected != plan.plan_hash {
                 return Err(conflict(
                     "recycle-plan-changed",
-                    format!("the plan rechecked at execution differs from {expected}, because the assignment or the data in its allocations moved; read a fresh plan before removing anything"),
+                    format!("the plan rechecked at execution differs from {expected}, because the assignment or the data it covers moved; read a fresh plan before removing anything"),
                 ));
             }
         }
         let mut removed = Vec::new();
         let mut kept = Vec::new();
         for entry in &plan.entries {
+            if entry.action == "absent" {
+                continue;
+            }
             if entry.action != "remove" {
                 kept.push(format!(
                     "{}: {}",
@@ -3627,10 +4326,69 @@ impl AssignmentStore {
                 )),
             }
         }
-        if removed.is_empty() {
+        let mut build_removed = Vec::new();
+        let mut build_kept = Vec::new();
+        for entry in &plan.build_output {
+            if entry.action == "keep" && !entry.explicit_keep {
+                kept.push(format!(
+                    "build {}: {}",
+                    entry.directory,
+                    entry.reasons.join("; ")
+                ));
+                continue;
+            }
+            // Judge the tree once more at the last moment, the same way
+            // allocations are judged. The digest can't see a same-size,
+            // same-timestamp content swap, and a same-user process can
+            // still race the removal itself; build output is regenerable,
+            // so that's the window this prototype accepts and names.
+            let mut seen = std::collections::BTreeSet::new();
+            let now =
+                self.plan_build_entry(&loaded, &view, &entry.directory, keep_build, &mut seen);
+            if now.action != entry.action
+                || now.explicit_keep != entry.explicit_keep
+                || now.digest != entry.digest
+            {
+                kept.push(format!(
+                    "build {}: the directory changed since the plan ({}), so unsure data is kept",
+                    entry.directory,
+                    if now.reasons == entry.reasons {
+                        "its metadata digest moved".to_owned()
+                    } else {
+                        now.reasons.join("; ")
+                    }
+                ));
+                continue;
+            }
+            match entry.action.as_str() {
+                "absent" => {
+                    if !view
+                        .build_output_removed
+                        .iter()
+                        .any(|d| d.path == entry.directory)
+                    {
+                        build_removed.push(entry.measurement.clone());
+                    }
+                }
+                "keep" => build_kept.push(entry.measurement.clone()),
+                _ => {
+                    let path = entry.path.as_ref().expect("a removable entry has a path");
+                    match fs::remove_dir_all(path) {
+                        Ok(()) => build_removed.push(entry.measurement.clone()),
+                        Err(error) => kept.push(format!(
+                            "build {}: removal failed ({error}), so it's kept and named",
+                            entry.directory
+                        )),
+                    }
+                }
+            }
+        }
+        if removed.is_empty() && build_removed.is_empty() && build_kept.is_empty() {
             return Ok(RecycleReport {
                 removed,
                 kept,
+                build_output_removed: build_removed,
+                build_output_kept: build_kept,
                 assignment: view,
             });
         }
@@ -3644,12 +4402,16 @@ impl AssignmentStore {
             EventKind::Recycled {
                 removed: removed.clone(),
                 kept: kept.clone(),
+                build_output_removed: build_removed.clone(),
+                build_output_kept: build_kept.clone(),
                 extra: Default::default(),
             },
         )?;
         Ok(RecycleReport {
             removed,
             kept,
+            build_output_removed: build_removed,
+            build_output_kept: build_kept,
             assignment: self.after(id)?,
         })
     }
@@ -3739,6 +4501,78 @@ impl AssignmentStore {
         conflicts
     }
 
+    /// Recorded build bytes, per assignment, from the journal alone.
+    /// Rescanning would be fresher and worse: counters and doctor run
+    /// under the store lock, and neither should hold every claim on the
+    /// store while it lists somebody's target tree. So a tree nobody has
+    /// measured shows no number at all, a kept tree keeps charging its
+    /// recorded cost, and an evicted one stops.
+    fn build_output_summaries(loaded: &Loaded) -> Vec<BuildOutputSummary> {
+        loaded
+            .folded
+            .assignments
+            .values()
+            .filter_map(|view| {
+                let build = view.facts.build_output.as_ref()?;
+                let directories: Vec<BuildDirectorySummary> = build
+                    .paths()
+                    .into_iter()
+                    .map(|path| {
+                        if view.build_output_removed.iter().any(|d| d.path == path) {
+                            return BuildDirectorySummary {
+                                path: path.to_owned(),
+                                status: "recycled".into(),
+                                allocated_bytes: Some(0),
+                                notes: Vec::new(),
+                            };
+                        }
+                        if let Some(kept) = view.build_output_kept.iter().find(|d| d.path == path) {
+                            return BuildDirectorySummary {
+                                path: path.to_owned(),
+                                status: "kept".into(),
+                                allocated_bytes: Some(kept.allocated_bytes),
+                                notes: kept.notes.clone(),
+                            };
+                        }
+                        match view
+                            .writable_check
+                            .as_ref()
+                            .and_then(|check| check.build_output.as_ref())
+                            .and_then(|check| check.directories.iter().find(|d| d.path == path))
+                        {
+                            Some(measured) => BuildDirectorySummary {
+                                path: path.to_owned(),
+                                status: if measured.present {
+                                    "present".into()
+                                } else {
+                                    "missing".into()
+                                },
+                                allocated_bytes: Some(measured.allocated_bytes),
+                                notes: measured.notes.clone(),
+                            },
+                            None => BuildDirectorySummary {
+                                path: path.to_owned(),
+                                status: "unmeasured".into(),
+                                allocated_bytes: None,
+                                notes: Vec::new(),
+                            },
+                        }
+                    })
+                    .collect();
+                let allocated_bytes = directories.iter().try_fold(0u64, |total, d| {
+                    d.allocated_bytes.map(|bytes| total.saturating_add(bytes))
+                });
+                Some(BuildOutputSummary {
+                    assignment_id: view.assignment_id.clone(),
+                    state: view.state,
+                    byte_bound: build.byte_bound,
+                    allocated_bytes,
+                    directories,
+                })
+            })
+            .collect()
+    }
+
     pub fn conflicts(&self, at: Timestamp) -> Result<Vec<Conflict>> {
         let _lock = self.lock()?;
         let loaded = self.load()?;
@@ -3781,6 +4615,7 @@ impl AssignmentStore {
             events: loaded.raw_events.len(),
             outbox,
             conflicts,
+            build_output: Self::build_output_summaries(&loaded),
             notes,
         })
     }
@@ -3858,6 +4693,7 @@ impl AssignmentStore {
                 .filter(|e| matches!(e.event, EventKind::MergeConflictResolved { .. }))
                 .count() as u64,
             outbox_queued: json_files(&self.root().join("outbox")).len(),
+            build_output: Self::build_output_summaries(&loaded),
             unavailable: vec![
                 "ready-beside-idle-capacity: needs capacity observations slice 1 doesn't have".into(),
                 "coordinator-attention: needs observations slice 1 doesn't have; the dogfood log records it by hand with receipts".into(),

@@ -4434,3 +4434,947 @@ fn a_winner_who_already_finished_stays_finished_after_the_resolution() {
         .unwrap();
     assert_eq!(f.store.show(&id("a")).unwrap().state, State::Closed);
 }
+
+impl Fixture {
+    fn dispatch_build(&self, name: &str, directories: &[&str], byte_bound: u64) {
+        self.dispatch_with(name, |facts| {
+            facts.build_output = Some(BuildOutput {
+                directories: directories
+                    .iter()
+                    .map(|path| BuildDirectory::new(*path))
+                    .collect(),
+                byte_bound,
+                extra: Default::default(),
+            });
+        });
+    }
+
+    /// Bytes a compressing filesystem can't shrink away, so an allocated
+    /// threshold means the same thing on tmpfs, ext4, and btrfs.
+    fn write_bytes(&self, relative: &str, count: usize) {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let bytes: Vec<u8> = (0..count)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 32) as u8
+            })
+            .collect();
+        let path = self.work_root().join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    fn claim_worker(&self, name: &str) {
+        self.store
+            .claim(&self.m(worker(), 20), &id(name), 3_600)
+            .unwrap();
+    }
+    fn finish_build(&self, name: &str) -> ReportOutcome {
+        self.deliverable(name, "d1");
+        self.finish(name, "d1")
+    }
+}
+
+#[test]
+fn build_output_measures_the_tree_itself_in_allocated_bytes() {
+    let f = Fixture::new();
+    f.dispatch_build("a", &["target", "other-target"], 64 * 1024 * 1024);
+    // Dispatch prepared both trees, because neither held anything yet.
+    assert!(f
+        .work_root()
+        .join("target/.mb-assignment-build-output.json")
+        .is_file());
+    f.claim_worker("a");
+    f.write_bytes("target/debug/deps/lib.rlib", 100_000);
+    f.write_work("target/debug/build/out.txt", "small");
+    let first = f.check(worker(), "a", 25, &[]);
+    assert!(first.passed, "{first:?}");
+    let build = first.build_output.clone().unwrap();
+    assert_eq!(build.directories.len(), 2);
+    assert_eq!(
+        build.allocated_bytes,
+        build
+            .directories
+            .iter()
+            .map(|d| d.allocated_bytes)
+            .sum::<u64>()
+    );
+    let target = &build.directories[0];
+    assert!(
+        target.present && target.allocated_bytes >= 100_000,
+        "{target:?}"
+    );
+    assert!(
+        target.apparent_bytes >= 100_005,
+        "nested files count without anybody listing them: {target:?}"
+    );
+
+    // Cargo link-copies its final binaries, so the same inode under a
+    // second name — and in a second declared tree — counts once.
+    fs::hard_link(
+        f.work_root().join("target/debug/deps/lib.rlib"),
+        f.work_root().join("target/debug/lib.rlib"),
+    )
+    .unwrap();
+    fs::hard_link(
+        f.work_root().join("target/debug/deps/lib.rlib"),
+        f.work_root().join("other-target/lib.rlib"),
+    )
+    .unwrap();
+    // A sparse file claims far more than the blocks it spent, and the
+    // bound judges the blocks while the record keeps both numbers.
+    let sparse = fs::File::create(f.work_root().join("target/sparse.bin")).unwrap();
+    sparse.set_len(8 * 1024 * 1024).unwrap();
+    drop(sparse);
+    let second = f.check(worker(), "a", 26, &[]);
+    assert!(second.passed, "{second:?}");
+    let build = second.build_output.clone().unwrap();
+    let target = &build.directories[0];
+    assert!(
+        target.apparent_bytes > 8 * 1024 * 1024
+            && target.allocated_bytes + 1024 * 1024 < target.apparent_bytes,
+        "allocated and apparent tell different stories: {target:?}"
+    );
+    assert!(
+        target.notes.iter().any(|n| n.contains("hardlinked")),
+        "{target:?}"
+    );
+    assert!(
+        build.directories[1]
+            .notes
+            .iter()
+            .any(|n| n.contains("already counted")),
+        "{:?}",
+        build.directories[1]
+    );
+    // A retry of one check returns that check's measurement, not a
+    // remeasurement of whatever the tree became since.
+    assert_eq!(f.store.show(&id("a")).unwrap().writable_check, Some(second));
+}
+
+#[test]
+fn an_over_bound_build_tree_refuses_by_name_and_shuts_the_finish() {
+    let f = Fixture::new();
+    f.dispatch_with("a", |facts| {
+        facts.writable_set = Some(WritableSet {
+            prefixes: vec!["src".into()],
+            byte_bound: None,
+            lease_until: None,
+            extra: Default::default(),
+        });
+        facts.build_output = Some(BuildOutput {
+            directories: vec![BuildDirectory::new("target")],
+            byte_bound: 1_024,
+            extra: Default::default(),
+        });
+    });
+    f.claim_worker("a");
+    f.write_work("src/lib.rs", "pub fn x() {}");
+    f.write_bytes("target/debug/mb", 64_000);
+    let check = f.check(worker(), "a", 25, &["src/lib.rs"]);
+    assert!(!check.passed, "{check:?}");
+    let measured = check.build_output.as_ref().unwrap().allocated_bytes;
+    assert!(measured > 1_024);
+    assert!(
+        check.violations.iter().any(|v| {
+            v.starts_with("build-output-over-bound:")
+                && v.contains(&measured.to_string())
+                && v.contains("1024 byte bound")
+                && v.contains("target")
+        }),
+        "{check:?}"
+    );
+
+    // The source half was fine, so only the build guard shuts the door.
+    let refused = f.finish_build("a");
+    assert!(!refused.accepted, "{}", refused.projection);
+    assert!(
+        refused
+            .refusals
+            .iter()
+            .any(|r| r.starts_with("build-output-over-bound:")),
+        "{:?}",
+        refused.refusals
+    );
+    assert!(
+        !refused
+            .refusals
+            .iter()
+            .any(|r| r.starts_with("writable-set")),
+        "{:?}",
+        refused.refusals
+    );
+
+    // Shrinking the tree and rechecking is the way through. There's no
+    // number a caller can hand the door instead.
+    fs::remove_dir_all(f.work_root().join("target/debug")).unwrap();
+    // The marker and directory still spend blocks, which may or may not
+    // fit 1024 depending on the filesystem, so the honest route here is
+    // a missing tree: zero bytes, with the absence recorded.
+    fs::remove_dir_all(f.work_root().join("target")).unwrap();
+    let check = f.check(worker(), "a", 45, &["src/lib.rs"]);
+    assert!(check.passed, "{check:?}");
+    let outcome = f.finish("a", "d1");
+    assert!(outcome.accepted, "{}", outcome.projection);
+}
+
+#[cfg(unix)]
+#[test]
+fn build_symlinks_dont_escape_the_accounting() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    f.dispatch_build("a", &["target"], 64 * 1024 * 1024);
+    f.claim_worker("a");
+    f.write_bytes("target/debug/real.bin", 10_000);
+    f.write_bytes("elsewhere/huge.bin", 500_000);
+    symlink(
+        f.work_root().join("target/debug/real.bin"),
+        f.work_root().join("target/debug/alias.bin"),
+    )
+    .unwrap();
+    symlink("no-such-place", f.work_root().join("target/broken")).unwrap();
+    let inside = f.check(worker(), "a", 25, &[]);
+    assert!(inside.passed, "{inside:?}");
+    let measured = &inside.build_output.as_ref().unwrap().directories[0];
+    assert!(
+        measured.notes.iter().any(|n| n.contains("not followed")),
+        "{measured:?}"
+    );
+    assert!(
+        measured.apparent_bytes < 100_000,
+        "the alias didn't recount its target: {measured:?}"
+    );
+
+    // A link to bytes parked elsewhere is the escape hatch, for a file
+    // and for a whole directory alike.
+    symlink(
+        f.work_root().join("elsewhere/huge.bin"),
+        f.work_root().join("target/debug/parked.bin"),
+    )
+    .unwrap();
+    symlink(
+        f.work_root().join("elsewhere"),
+        f.work_root().join("target/parked-tree"),
+    )
+    .unwrap();
+    let escaped = f.check(worker(), "a", 26, &[]);
+    assert!(!escaped.passed, "{escaped:?}");
+    for name in ["parked.bin", "parked-tree"] {
+        assert!(
+            escaped
+                .violations
+                .iter()
+                .any(|v| v.contains(name) && v.contains("escape the bound")),
+            "{name} isn't named: {escaped:?}"
+        );
+    }
+    let measured = &escaped.build_output.as_ref().unwrap().directories[0];
+    assert!(
+        measured.apparent_bytes < 100_000,
+        "nothing behind a link was followed or charged: {measured:?}"
+    );
+
+    // A declared tree that's itself a link, or sits behind one, refuses
+    // at dispatch, because the coordinator can declare the real place.
+    symlink(
+        f.work_root().join("elsewhere"),
+        f.work_root().join("linked"),
+    )
+    .unwrap();
+    for (name, directory) in [("b", "linked"), ("c", "linked/target")] {
+        let mut facts = f.facts();
+        facts.build_output = Some(BuildOutput {
+            directories: vec![BuildDirectory::new(directory)],
+            byte_bound: 1_000_000,
+            extra: Default::default(),
+        });
+        error_named(
+            f.store.create(&f.m(coord(), 30), Some(id(name)), facts),
+            "build-output-symlink",
+        );
+    }
+}
+
+#[test]
+fn a_missing_build_tree_is_zero_with_a_note_not_a_silent_pass() {
+    let f = Fixture::new();
+    f.dispatch_build("a", &["target"], 1_000_000);
+    f.claim_worker("a");
+    fs::remove_dir_all(f.work_root().join("target")).unwrap();
+    let check = f.check(worker(), "a", 25, &[]);
+    assert!(check.passed, "{check:?}");
+    let measured = &check.build_output.as_ref().unwrap().directories[0];
+    assert!(!measured.present && measured.allocated_bytes == 0);
+    assert!(
+        measured
+            .notes
+            .iter()
+            .any(|n| n.contains("doesn't exist") && n.contains("recorded")),
+        "{measured:?}"
+    );
+    let outcome = f.finish_build("a");
+    assert!(outcome.accepted, "{}", outcome.projection);
+    let finish = outcome.assignment.finish.unwrap();
+    let build = finish
+        .guards
+        .iter()
+        .find(|g| g.name == "build_output")
+        .unwrap();
+    assert_eq!(build.status, GuardStatus::Passed);
+    assert!(
+        build.detail.contains("doesn't exist"),
+        "the finish record carries the absence: {build:?}"
+    );
+    assert!(finish
+        .guards
+        .iter()
+        .any(|g| g.name == "writable_set" && g.status == GuardStatus::NotApplicable));
+    // An absent tree evicts as accounting, with zero bytes.
+    f.close("a");
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    assert!(
+        plan.safe && plan.build_output[0].action == "absent",
+        "{plan:?}"
+    );
+    let report = f
+        .store
+        .recycle(&f.m(coord(), 60), &id("a"), Some(&plan.plan_hash))
+        .unwrap();
+    assert_eq!(report.build_output_removed.len(), 1);
+    assert_eq!(report.build_output_removed[0].allocated_bytes, 0);
+}
+
+#[test]
+fn build_dispatch_refuses_trees_the_store_cant_bound_honestly() {
+    let f = Fixture::new();
+    let build = |directories: &[&str], byte_bound: u64| BuildOutput {
+        directories: directories
+            .iter()
+            .map(|path| BuildDirectory::new(*path))
+            .collect(),
+        byte_bound,
+        extra: Default::default(),
+    };
+    let cases: Vec<(&str, BuildOutput, &str)> = vec![
+        ("none", build(&[], 10), "at least one directory"),
+        ("zero", build(&["target"], 0), "positive byte bound"),
+        ("absolute", build(&["/etc"], 10), "plain relative path"),
+        ("nested", build(&["target", "target/debug"], 10), "overlap"),
+        ("repeated", build(&["target", "target"], 10), "overlap"),
+        (
+            "store",
+            build(&[".minibeads/target"], 10),
+            "build-output-store",
+        ),
+        // The fixture's scratch root is `allocations` beside the store.
+        (
+            "scratch",
+            build(&["allocations/target"], 10),
+            "build-output-scratch",
+        ),
+    ];
+    for (name, output, expected) in cases {
+        let mut facts = f.facts();
+        facts.build_output = Some(output);
+        error_named(
+            f.store.create(&f.m(coord(), 10), Some(id(name)), facts),
+            expected,
+        );
+    }
+    // A source prefix inside a build tree makes the deliverable and the
+    // regenerable output the same bytes. The reverse is ordinary.
+    let mut facts = f.facts();
+    facts.writable_set = Some(WritableSet {
+        prefixes: vec!["target/debug".into()],
+        byte_bound: None,
+        lease_until: None,
+        extra: Default::default(),
+    });
+    facts.build_output = Some(build(&["target"], 1_000_000));
+    error_named(
+        f.store.create(&f.m(coord(), 11), Some(id("inside")), facts),
+        "sits inside build directory",
+    );
+    assert!(f.store.list().unwrap().is_empty());
+    assert!(
+        !f.work_root().join("target").exists(),
+        "a refused dispatch left no prepared tree behind"
+    );
+
+    f.dispatch_with("ordinary", |facts| {
+        facts.writable_set = Some(WritableSet {
+            prefixes: vec!["ext/minibeads".into()],
+            byte_bound: None,
+            lease_until: None,
+            extra: Default::default(),
+        });
+        facts.build_output = Some(build(&["ext/minibeads/target"], 1_000_000));
+    });
+    f.claim_worker("ordinary");
+    f.write_work("ext/minibeads/src/lib.rs", "pub fn x() {}");
+    f.write_work("ext/minibeads/target/debug/mb", "binary");
+    let listed = f.check(
+        worker(),
+        "ordinary",
+        25,
+        &["ext/minibeads/src/lib.rs", "ext/minibeads/target/debug/mb"],
+    );
+    assert!(!listed.passed, "{listed:?}");
+    assert!(
+        listed
+            .violations
+            .iter()
+            .any(|v| v.contains("build walk already counts")),
+        "{listed:?}"
+    );
+    assert!(
+        f.check(worker(), "ordinary", 26, &["ext/minibeads/src/lib.rs"])
+            .passed
+    );
+}
+
+#[test]
+fn the_finish_door_wants_a_current_generation_disk_check() {
+    let f = Fixture::new();
+    f.dispatch_build("a", &["target"], 64 * 1024 * 1024);
+    f.claim_worker("a");
+    f.write_work("target/debug/mb", "binary");
+    // No check at all.
+    let refused = f.finish_build("a");
+    assert!(!refused.accepted);
+    assert!(
+        refused
+            .refusals
+            .iter()
+            .any(|r| r.starts_with("build-output: no `check-writable`")),
+        "{:?}",
+        refused.refusals
+    );
+    assert!(f.check(worker(), "a", 41, &[]).passed);
+
+    // The claim moves, and the new holder doesn't inherit the old
+    // holder's measurement of a tree it may have filled since.
+    f.store
+        .takeover(&f.m(worker2(), 10_000), &id("a"), ClaimGeneration(1), 3_600)
+        .unwrap();
+    let refused = f
+        .store
+        .report_finished(&f.mg(worker2(), 10_001, 2), &id("a"), finish_request("d1"))
+        .unwrap();
+    assert!(!refused.accepted, "{}", refused.projection);
+    assert!(
+        refused
+            .refusals
+            .iter()
+            .any(|r| r.contains("remeasure the build trees")),
+        "{:?}",
+        refused.refusals
+    );
+    assert!(f.check(worker2(), "a", 10_002, &[]).passed);
+    assert!(
+        f.store
+            .report_finished(&f.mg(worker2(), 10_003, 2), &id("a"), finish_request("d1"))
+            .unwrap()
+            .accepted
+    );
+}
+
+#[test]
+fn a_check_from_before_build_output_cant_carry_a_finish() {
+    // An older binary preserves `build_output` as an unknown field and
+    // happily records a passing source check with no measurement in it.
+    // Hand-writing that event is what its journal would look like here.
+    let f = Fixture::new();
+    f.dispatch_with("a", |facts| {
+        facts.writable_set = Some(WritableSet {
+            prefixes: vec!["src".into()],
+            byte_bound: None,
+            lease_until: None,
+            extra: Default::default(),
+        });
+        facts.build_output = Some(BuildOutput {
+            directories: vec![BuildDirectory::new("target")],
+            byte_bound: 64 * 1024 * 1024,
+            extra: Default::default(),
+        });
+    });
+    f.claim_worker("a");
+    f.write_work("src/lib.rs", "pub fn x() {}");
+    f.write_work("target/debug/mb", "binary");
+    assert!(f.check(worker(), "a", 25, &["src/lib.rs"]).passed);
+    let base = f
+        .store
+        .events(Some(&id("a")))
+        .unwrap()
+        .into_iter()
+        .find(|e| matches!(e.event, EventKind::WritableSetChecked { .. }))
+        .unwrap();
+    let mut old = f.craft(&base, "old-binary-check");
+    if let EventKind::WritableSetChecked {
+        violations,
+        passed,
+        build_output,
+        ..
+    } = &mut old.event
+    {
+        *violations = Vec::new();
+        *passed = true;
+        *build_output = None;
+    }
+    old.seal().unwrap();
+    f.hand_write(&old);
+
+    let refused = f.finish_build("a");
+    assert!(!refused.accepted, "{}", refused.projection);
+    assert!(
+        refused
+            .refusals
+            .iter()
+            .any(|r| r.contains("carries no build-output measurement")),
+        "{:?}",
+        refused.refusals
+    );
+    assert!(f.check(worker(), "a", 45, &["src/lib.rs"]).passed);
+    assert!(f.finish("a", "d1").accepted);
+}
+
+#[test]
+fn recycling_removes_only_a_tree_this_store_prepared() {
+    let f = Fixture::new();
+    // The motivating case: a target that already holds bytes when the
+    // dispatch names it. The bound covers it; ownership doesn't follow.
+    f.write_bytes("shared/debug/mb", 50_000);
+    f.dispatch_with("a", |facts| {
+        facts.allocations = vec![AllocationId::parse("scratch-a").unwrap()];
+        facts.build_output = Some(BuildOutput {
+            directories: vec![BuildDirectory::new("target"), BuildDirectory::new("shared")],
+            byte_bound: 64 * 1024 * 1024,
+            extra: Default::default(),
+        });
+    });
+    assert!(
+        !f.work_root()
+            .join("shared/.mb-assignment-build-output.json")
+            .exists(),
+        "dispatch mustn't fabricate ownership of a shared cache"
+    );
+    assert!(f
+        .work_root()
+        .join("target/.mb-assignment-build-output.json")
+        .is_file());
+    f.claim_worker("a");
+    f.write_bytes("target/debug/mb", 50_000);
+    let check = f.check(worker(), "a", 25, &[]);
+    assert!(check.passed, "{check:?}");
+    assert!(
+        check.build_output.as_ref().unwrap().allocated_bytes >= 100_000,
+        "the bound covers the shared tree's bytes too"
+    );
+    assert!(f.finish_build("a").accepted);
+    f.close("a");
+
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    assert!(!plan.safe, "{plan:?}");
+    assert_eq!(plan.entries[0].action, "remove");
+    assert_eq!(plan.build_output[0].action, "remove");
+    assert_eq!(plan.build_output[1].action, "keep");
+    assert!(
+        plan.build_output[1]
+            .reasons
+            .iter()
+            .any(|r| r.contains("bound and never claimed")),
+        "{:?}",
+        plan.build_output[1]
+    );
+    let report = f
+        .store
+        .recycle(&f.m(coord(), 60), &id("a"), Some(&plan.plan_hash))
+        .unwrap();
+    assert!(!f.work_root().join("target").exists(), "the bytes are gone");
+    assert!(
+        f.work_root().join("shared/debug/mb").is_file(),
+        "the shared cache survives"
+    );
+    assert_eq!(report.build_output_removed.len(), 1);
+    assert!(report.build_output_removed[0].allocated_bytes >= 50_000);
+    assert!(report.kept.iter().any(|k| k.starts_with("build shared:")));
+    // The journal, not the receipt, is what later readers see.
+    let view = f.store.show(&id("a")).unwrap();
+    assert_eq!(view.build_output_removed, report.build_output_removed);
+
+    // A tree that reappears where a recycled one stood is new data.
+    f.write_work("target/debug/new", "somebody else's");
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    assert_eq!(plan.build_output[0].action, "keep");
+    assert!(
+        plan.build_output[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("new data")),
+        "{:?}",
+        plan.build_output[0]
+    );
+}
+
+#[test]
+fn keeping_build_output_records_its_cost_until_eviction() {
+    let f = Fixture::new();
+    f.write_bytes("shared/debug/mb", 50_000);
+    f.dispatch_build("a", &["shared"], 64 * 1024 * 1024);
+    // Unmeasured isn't zero, in counters or doctor.
+    let counters = f.store.counters().unwrap();
+    assert_eq!(counters.build_output.len(), 1);
+    assert_eq!(counters.build_output[0].allocated_bytes, None);
+    assert_eq!(counters.build_output[0].directories[0].status, "unmeasured");
+
+    f.claim_worker("a");
+    assert!(f.check(worker(), "a", 25, &[]).passed);
+    assert!(f.finish_build("a").accepted);
+    f.close("a");
+    let kept_plan = f.store.recycle_plan_keeping(&id("a"), true).unwrap();
+    assert!(kept_plan.safe, "{kept_plan:?}");
+    assert!(kept_plan.build_output[0].explicit_keep);
+    let removing = f.store.recycle_plan(&id("a")).unwrap();
+    assert_ne!(
+        kept_plan.plan_hash, removing.plan_hash,
+        "a plan read for keeping can't authorize deleting"
+    );
+    // The keep hash refuses a removing recycle outright.
+    error_named(
+        f.store
+            .recycle(&f.m(coord(), 59), &id("a"), Some(&kept_plan.plan_hash)),
+        "recycle-plan-changed",
+    );
+    let report = f
+        .store
+        .recycle_keeping(
+            &f.m(coord(), 60),
+            &id("a"),
+            Some(&kept_plan.plan_hash),
+            true,
+        )
+        .unwrap();
+    assert!(report.kept.is_empty(), "an asked-for keep isn't trouble");
+    assert_eq!(report.build_output_kept.len(), 1);
+    let cost = report.build_output_kept[0].allocated_bytes;
+    assert!(cost >= 50_000 && f.work_root().join("shared/debug/mb").is_file());
+
+    for summary in [
+        f.store.counters().unwrap().build_output,
+        f.store.doctor(at(70)).unwrap().build_output,
+    ] {
+        assert_eq!(summary[0].allocated_bytes, Some(cost), "{summary:?}");
+        assert_eq!(summary[0].directories[0].status, "kept");
+        assert_eq!(summary[0].byte_bound, 64 * 1024 * 1024);
+    }
+    // This tree was never this store's to evict, so the cost stands and
+    // a removing recycle keeps saying why instead of clearing it.
+    let report = f.store.recycle(&f.m(coord(), 61), &id("a"), None).unwrap();
+    assert!(report.build_output_removed.is_empty());
+    assert_eq!(
+        f.store.counters().unwrap().build_output[0].allocated_bytes,
+        Some(cost)
+    );
+}
+
+#[test]
+fn counters_follow_an_owned_tree_from_measured_to_recycled() {
+    let f = Fixture::new();
+    f.dispatch_build("a", &["target"], 64 * 1024 * 1024);
+    f.claim_worker("a");
+    f.write_bytes("target/debug/mb", 50_000);
+    assert!(f.check(worker(), "a", 25, &[]).passed);
+    let summary = f.store.counters().unwrap().build_output;
+    assert_eq!(summary[0].directories[0].status, "present");
+    assert!(summary[0].allocated_bytes.unwrap() >= 50_000);
+    assert!(f.finish_build("a").accepted);
+    f.close("a");
+
+    // Keep it, then evict it: the kept cost leaves with the bytes.
+    let report = f
+        .store
+        .recycle_keeping(&f.m(coord(), 60), &id("a"), None, true)
+        .unwrap();
+    assert_eq!(report.build_output_kept.len(), 1);
+    assert_eq!(
+        f.store.counters().unwrap().build_output[0].directories[0].status,
+        "kept"
+    );
+    let report = f.store.recycle(&f.m(coord(), 61), &id("a"), None).unwrap();
+    assert_eq!(report.build_output_removed.len(), 1);
+    let summary = f.store.counters().unwrap().build_output;
+    assert_eq!(summary[0].allocated_bytes, Some(0));
+    assert_eq!(summary[0].directories[0].status, "recycled");
+    assert!(f.store.show(&id("a")).unwrap().build_output_kept.is_empty());
+}
+
+#[test]
+fn recycle_safety_covers_live_pinned_changed_and_shared_claims() {
+    let f = Fixture::new();
+    f.dispatch_build("a", &["target"], 64 * 1024 * 1024);
+    // Live work recycles nothing and keeps nothing on the record.
+    let plan = f.store.recycle_plan_keeping(&id("a"), true).unwrap();
+    assert_eq!(plan.build_output[0].action, "keep");
+    assert!(!plan.build_output[0].explicit_keep);
+    assert!(plan.build_output[0]
+        .reasons
+        .iter()
+        .any(|r| r.contains("not terminal")));
+    f.claim_worker("a");
+    f.write_work("target/debug/mb", "binary");
+    assert!(f.check(worker(), "a", 25, &[]).passed);
+    assert!(f.finish_build("a").accepted);
+    f.close("a");
+
+    // A second dispatch still holding the same tree stops the deletion,
+    // even though the marker names the first assignment.
+    f.dispatch_build("b", &["target"], 64 * 1024 * 1024);
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    assert_eq!(plan.build_output[0].action, "keep");
+    assert!(
+        plan.build_output[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("b also declares")),
+        "{:?}",
+        plan.build_output[0]
+    );
+    f.store
+        .abandon(&f.m(coord(), 55), &id("b"), "not needed")
+        .unwrap();
+    // Abandoning doesn't collect anything, so b's claim on the tree
+    // still stands: nobody collected its outputs.
+    assert_eq!(
+        f.store.recycle_plan(&id("a")).unwrap().build_output[0].action,
+        "keep"
+    );
+
+    // A changed tree refuses a hash read earlier, and a tampered marker
+    // reads as somebody else's tree.
+    let g = Fixture::new();
+    g.dispatch_build("a", &["target"], 64 * 1024 * 1024);
+    g.claim_worker("a");
+    g.write_work("target/debug/mb", "binary");
+    assert!(g.check(worker(), "a", 25, &[]).passed);
+    assert!(g.finish_build("a").accepted);
+    g.close("a");
+    let plan = g.store.recycle_plan(&id("a")).unwrap();
+    assert!(plan.safe, "{plan:?}");
+    g.write_work("target/debug/more", "late bytes");
+    error_named(
+        g.store
+            .recycle(&g.m(coord(), 60), &id("a"), Some(&plan.plan_hash)),
+        "recycle-plan-changed",
+    );
+    fs::write(
+        g.work_root()
+            .join("target/.mb-assignment-build-output.json"),
+        "{}",
+    )
+    .unwrap();
+    let report = g.store.recycle(&g.m(coord(), 61), &id("a"), None).unwrap();
+    assert!(report.build_output_removed.is_empty());
+    assert!(g.work_root().join("target/debug/mb").is_file());
+    assert!(report.kept[0].contains("no marker"), "{:?}", report.kept);
+
+    // Pinned build output is quarantined, never deleted, though its cost
+    // can still be recorded.
+    let h = Fixture::new();
+    h.dispatch_with("a", |facts| {
+        facts.retention = Retention::Pinned;
+        facts.build_output = Some(BuildOutput {
+            directories: vec![BuildDirectory::new("target")],
+            byte_bound: 64 * 1024 * 1024,
+            extra: Default::default(),
+        });
+    });
+    h.claim_worker("a");
+    h.write_work("target/debug/mb", "binary");
+    assert!(h.check(worker(), "a", 25, &[]).passed);
+    assert!(h.finish_build("a").accepted);
+    h.close("a");
+    let plan = h.store.recycle_plan(&id("a")).unwrap();
+    assert_eq!(plan.build_output[0].action, "keep");
+    assert!(plan.build_output[0].reasons[0].contains("pinned"));
+    assert_eq!(
+        h.store
+            .recycle_keeping(&h.m(coord(), 60), &id("a"), None, true)
+            .unwrap()
+            .build_output_kept
+            .len(),
+        1
+    );
+    assert!(h.work_root().join("target/debug/mb").is_file());
+}
+
+#[test]
+fn reopening_reprepares_an_evicted_build_tree() {
+    let f = Fixture::new();
+    f.dispatch_build("a", &["target"], 64 * 1024 * 1024);
+    f.claim_worker("a");
+    f.write_work("target/debug/mb", "binary");
+    assert!(f.check(worker(), "a", 25, &[]).passed);
+    assert!(f.finish_build("a").accepted);
+    f.close("a");
+    f.store.recycle(&f.m(coord(), 60), &id("a"), None).unwrap();
+    assert!(!f.work_root().join("target").exists());
+
+    let view = f
+        .store
+        .reopen(&f.m(coord(), 70), &id("a"), "more work")
+        .unwrap();
+    assert!(view.build_output_removed.is_empty() && view.writable_check.is_none());
+    assert!(f
+        .work_root()
+        .join("target/.mb-assignment-build-output.json")
+        .is_file());
+    f.store.claim(&f.m(worker(), 80), &id("a"), 3_600).unwrap();
+    f.write_work("target/debug/mb", "binary again");
+    assert!(f.check(worker(), "a", 85, &[]).passed);
+    assert!(f.finish("a", "d1").accepted);
+    f.close("a");
+    assert_eq!(
+        f.store.recycle_plan(&id("a")).unwrap().build_output[0].action,
+        "remove"
+    );
+}
+
+#[test]
+fn records_from_before_build_output_keep_their_exact_shape() {
+    // Old JSON in, identical JSON out, at every level build output
+    // touched. That's what lets an old record keep its hash and fold.
+    fn round_trip<T: Serialize + serde::de::DeserializeOwned>(value: serde_json::Value) {
+        let typed: T = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(typed).unwrap(), value);
+    }
+    round_trip::<DispatchFacts>(serde_json::json!({
+        "partition": "p1", "role": "worker", "summary": "old",
+        "retention": "ephemeral", "standing": false, "fresh_session": "fresh",
+        "deliverables_owned": [], "continued_deliverables": [],
+        "writable_set": {"prefixes": ["src"]},
+        "allocations": ["scratch-a"], "dependencies": []
+    }));
+    round_trip::<EventKind>(serde_json::json!({
+        "kind": "writable-set-checked",
+        "payload": {"paths": ["src/a"], "violations": [], "byte_total": 3, "passed": true}
+    }));
+    round_trip::<EventKind>(serde_json::json!({
+        "kind": "recycled",
+        "payload": {"removed": ["scratch-a"], "kept": []}
+    }));
+    // And the new shapes carry unknown fields of their own, so the next
+    // addition doesn't need a schema bump either.
+    round_trip::<BuildOutput>(serde_json::json!({
+        "directories": [{"path": "target", "future": future(1)}],
+        "byte_bound": 10, "future": future(2)
+    }));
+    round_trip::<BuildOutputCheck>(serde_json::json!({
+        "directories": [{"path": "target", "present": true, "allocated_bytes": 8,
+            "apparent_bytes": 3, "notes": ["n"], "future": future(3)}],
+        "allocated_bytes": 8, "byte_bound": 10, "future": future(4)
+    }));
+
+    // A whole old-style life, with no build field anywhere in its view,
+    // its plan, its counters, or its doctor report.
+    let f = Fixture::new();
+    f.dispatch_with("a", |facts| {
+        facts.writable_set = Some(WritableSet {
+            prefixes: vec!["src".into()],
+            byte_bound: None,
+            lease_until: None,
+            extra: Default::default(),
+        });
+        facts.allocations = vec![AllocationId::parse("scratch-a").unwrap()];
+    });
+    f.claim_worker("a");
+    f.write_work("src/lib.rs", "pub fn x() {}");
+    assert!(f.check(worker(), "a", 25, &["src/lib.rs"]).passed);
+    assert!(f.finish_build("a").accepted);
+    f.close("a");
+    let view = serde_json::to_value(f.store.show(&id("a")).unwrap()).unwrap();
+    assert!(view["facts"].get("build_output").is_none(), "{view}");
+    assert!(view.get("build_output_removed").is_none());
+    assert!(view["writable_check"].get("build_output").is_none());
+    let guards: Vec<&str> = view["finish"]["guards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["name"].as_str().unwrap())
+        .collect();
+    assert!(!guards.contains(&"build_output"), "{guards:?}");
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    assert!(plan.safe && plan.build_output.is_empty());
+    assert!(serde_json::to_value(&plan)
+        .unwrap()
+        .get("build_output")
+        .is_none());
+    assert!(serde_json::to_value(f.store.counters().unwrap())
+        .unwrap()
+        .get("build_output")
+        .is_none());
+    assert!(serde_json::to_value(f.store.doctor(at(70)).unwrap())
+        .unwrap()
+        .get("build_output")
+        .is_none());
+    let report = f
+        .store
+        .recycle(&f.m(coord(), 60), &id("a"), Some(&plan.plan_hash))
+        .unwrap();
+    assert_eq!(report.removed.len(), 1);
+    for event in f.store.events(Some(&id("a"))).unwrap() {
+        let text = serde_json::to_string(&event).unwrap();
+        assert!(!text.contains("build_output"), "{text}");
+        assert_eq!(event.hash, event.compute_hash().unwrap());
+    }
+}
+
+#[test]
+fn a_build_only_check_that_failed_for_a_listed_path_stays_shut() {
+    // With no source set there's no writable guard to own the violation,
+    // so the build guard has to, or a failed check would slip past both.
+    let f = Fixture::new();
+    f.dispatch_build("a", &["target"], 64 * 1024 * 1024);
+    f.claim_worker("a");
+    f.write_work("src/lib.rs", "pub fn x() {}");
+    f.write_work("target/debug/mb", "binary");
+    let check = f.check(worker(), "a", 25, &["src/lib.rs"]);
+    assert!(!check.passed, "{check:?}");
+    let refused = f.finish_build("a");
+    assert!(!refused.accepted, "{}", refused.projection);
+    assert!(
+        refused
+            .refusals
+            .iter()
+            .any(|r| r.contains("without a source writable set")),
+        "{:?}",
+        refused.refusals
+    );
+    assert!(f.check(worker(), "a", 45, &[]).passed);
+    assert!(f.finish("a", "d1").accepted);
+
+    // The same declaration through raw JSON facts, which is how a
+    // coordinator script would send it.
+    let view = f
+        .store
+        .create_from_json(
+            &f.m(coord(), 50),
+            Some(id("json")),
+            serde_json::json!({
+                "role": "worker",
+                "build_output": {
+                    "directories": [{"path": "json-target"}],
+                    "byte_bound": 1048576
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        view.facts.build_output.as_ref().unwrap().paths(),
+        ["json-target"]
+    );
+    assert!(f
+        .work_root()
+        .join("json-target/.mb-assignment-build-output.json")
+        .is_file());
+}

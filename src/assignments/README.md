@@ -28,6 +28,9 @@ when it repeats what's already there.
   nothing else, so shuffled arrival, duplicated delivery, and skewed clocks
   fold identically. Anything it can't apply becomes a named conflict while
   the last legal state stays readable; timestamps never settle a conflict.
+- `build.rs` walks declared build trees in allocated bytes and holds the
+  marker that says this store prepared one, which is what separates a tree
+  recycling may remove from a shared cache it only bounds.
 - `store.rs` is the door. Claims, dependency edges, sequence assignment, and
   outbox admission all run under the store's existing coarse `Lock`, which is
   what makes them safe within one partition on one machine.
@@ -51,9 +54,12 @@ fact named and exits 75, and guards the prototype can't check honestly are
 recorded as unverified pointers with holders.
 
 Writable sets are enforced by checking paths and refusing the finish door,
-not by sandboxing processes. Recycling removes only allocations this
-prototype created under its own scratch root, after rechecking the plan, and
-unknown or pinned data is kept and reported.
+not by sandboxing processes. Declared build trees are measured by walking
+them in that same check, so the bound covers the bytes that matter rather
+than only the listed files. Recycling removes only allocations this
+prototype created under its own scratch root and build directories it
+prepared and marked, after rechecking the plan, and unknown, shared, or
+pinned data is kept and reported.
 
 Storage lives under `.minibeads/assignments/`: `config.json`, append-only
 events in `records/<id>/events/`, the mutable claim in `claims/`, and queued
@@ -114,6 +120,153 @@ journal refuses reads and mutations alike by name, which is what keeps
 `--readonly` honest and human issues untouched; a core command recovers it.
 Flush, recycle, and doctor exit 3 when live trouble needs a person, while
 historical refused claims stay in doctor's list without failing it.
+
+## Build output inside the bound
+
+A writable set that lists plain files doesn't bound the bytes that matter.
+This worktree's debug build tree runs to about two gigabytes while every
+declared source output together is a rounding error beside it, and listing
+the tree wasn't an option, because a directory in the path list fails by
+name. So a dispatch can now declare build-output directories as typed facts
+of their own, distinct from source prefixes: `--build-dir` names one tree,
+relative to the worktree root, and `--build-byte-bound` bounds them
+together. The declaration is optional per assignment, and an assignment
+without it is complete.
+
+The bound is shared across the declared trees rather than split per
+directory, because the host cares about the sum. A lane that needs a bigger
+debug tree by shrinking its release tree hasn't cost the disk anything, and
+the check still measures every directory separately, so the tree that
+ballooned gets named in the refusal. Declaring trees requires the bound,
+since naming a build tree without bounding it would record the bytes that
+matter and then let them grow without limit.
+
+The worktree root is the beads directory's parent. A repository store sits
+at the top of its checkout, so this needs no configuration and travels with
+the checkout, where an absolute root in the config wouldn't. The price is
+plain: a store that doesn't live in its worktree bounds trees under its own
+parent and no further, and a check whose `--root` names somewhere else
+records the mismatch instead of judging source in one tree and build bytes
+in another.
+
+### What gets measured
+
+`check-writable` walks every declared tree itself, in the same check that
+judges the listed source outputs, and there's still no flag for handing it a
+number. The bound judges allocated bytes — `st_blocks * 512` over the
+directory and everything in it — because that's what the disk spent. The
+apparent size of regular files rides beside it in the record, so a sparse
+file claiming eight megabytes over a handful of blocks is visible rather
+than quietly cheap. Hardlinks deduplicate by device and inode across every
+declared directory, in declared order, since cargo link-copies its final
+binaries out of `deps/` and charging those blocks twice would punish an
+ordinary build.
+
+Symlinks aren't followed, and they can't become the escape hatch. A link
+that resolves inside its own tree counts as the link itself, because its
+target already counts at its real name, and a broken link hides nothing. A
+link resolving outside the declared directory fails the check by name,
+for a file and for a whole parked tree alike, because bytes stored
+elsewhere shouldn't pass a bound by pointing at them. A declared tree
+that's itself a link, or sits behind one, refuses at dispatch, since the
+coordinator can declare the real place instead, and the walk rejudges exact
+containment if a link appears later.
+
+A missing tree counts zero allocated bytes with a note that says the
+absence was recorded. It isn't a silent pass: the note rides in the journal,
+in the human check output, and in the finish guard's detail, so a finish
+over a deleted target says so. A tree that changes while it's being walked,
+or a directory the walk can't list, fails the check rather than recording a
+partial number. Over the bound, the refusal is `build-output-over-bound`
+with the measured total, each directory's bytes, and the bound, and the
+check exits 65 like any other refusal.
+
+The finish door requires a current-generation disk check whenever build
+trees are declared, and the `build_output` guard exists only then, so an
+older assignment finishes with exactly the guard list it always had. The
+door doesn't rewalk the tree. It rejudges the recorded measurement against
+the dispatch — same directories, same bound, a total that's the sum of its
+parts, inside the bound — the same way it reruns the lexical half of the
+source check. That makes the check a snapshot the current holder recorded,
+with the same honest limit source files already had: a tree that grows after
+the check isn't seen until somebody checks again. Walking under the store
+lock is also why the walk reads metadata only, so even a large target costs
+a listing rather than a read of its contents.
+
+### Recycling, keeping, and the tree the store never owned
+
+Dispatch prepares a missing or empty build directory and marks it with this
+store's binding, and that marker is the only thing that makes a tree
+recyclable. A tree that already holds bytes when the dispatch names it —
+the two-gigabyte target that motivated this — is bound and nothing more.
+Planting a marker in it would fabricate an ownership the store never had,
+and a shared cache mustn't become deletable because a dispatch mentioned
+it. That distinction is the safety bar, and it means the prototype doesn't
+delete a real cargo target it didn't prepare; it plans that tree as a keep,
+with the reason named, and a coordinator who wants it gone removes it as a
+person.
+
+Removal clears the same bar an allocation does: finished or closed with an
+accepted finish that collected the outputs, ephemeral, this store's own
+marker, exactly its own place under the worktree root, and a plan digest
+that execution rechecks just before removing anything. Two dispatches can
+declare one target, though, so there's one more bar allocations never
+needed: nobody else may still hold a claim on the tree, whether they're
+live, pinned, unharvested, or keeping it on purpose. The digest covers
+every entry's identity, size, blocks, and timestamp, plus the marker's own
+bytes. It deliberately doesn't hash contents the way an allocation's does,
+because build output is regenerable and reading two gigabytes twice under
+the store lock would hold every claim on the store for the duration. A
+same-size swap that also restores the timestamp stays inside the same-user
+caveat the rest of recycling already carries, and a FIFO or anything else a
+plan can't cover keeps the tree.
+
+A coordinator can also keep build output on purpose with
+`recycle --keep-build-output`, which records the measured cost in the
+journal. Keeping clears a lower bar than deleting, since recording what a
+pre-existing shared tree costs is the whole point of keeping it, but the
+work still has to be finished and harvested and the measurement still has
+to be honest. Kept bytes stay in counters and doctor until a later recycle
+evicts them, and they aren't offered to another assignment, because there's
+no warm pool here. The plan hash covers the intention too, so a plan read
+for keeping a tree can't authorize deleting it. An absent tree, owned or
+not, evicts as accounting at zero bytes, and a directory that reappears
+where a recycled one stood is new data the assignment doesn't own.
+Reopening re-prepares a missing or empty tree, so the new epoch doesn't
+inherit last epoch's eviction or kept cost.
+
+Counters and doctor show recorded build bytes per assignment, from the
+journal alone. Rescanning would be fresher and worse, because both run
+under the store lock and neither should hold every claim while it lists
+somebody's target. So a tree nobody has measured shows `unmeasured` rather
+than zero, a kept tree keeps charging its recorded cost, and an evicted one
+stops.
+
+### What an older binary does with a new record
+
+Build output adds no event kind and no schema version, because a new kind
+would make an older binary quarantine the event as unreadable. Instead the
+new fields nest inside records that already existed: `build_output` in the
+dispatch facts, in the `writable-set-checked` payload, and the removed and
+kept lists in the `recycled` payload. An older binary captures all of them
+as unknown nested fields, its hash covers them, and its journal keeps them
+byte for byte. Old records fold unchanged in the other direction too, since
+every new field defaults and skips while empty — an old assignment's facts,
+view, plan, counters, and finish guards keep their exact shape, and a plan
+hash read before build output existed still matches.
+
+Preservation isn't enforcement, though, and the gap is worth stating exactly.
+An older binary doesn't know what the fields mean, so its `check-writable`
+measures source only and can record a passing check over a target that has
+since ballooned; this binary's finish door refuses that check, because it
+carries no build-output measurement. A build-only assignment is worse:
+the older binary sees no writable set at all, marks the disk guard
+not-applicable, and can finish it over any number of bytes. Its recycle
+removes allocations and leaves every build tree standing. One case does
+stay shut on its own — a new over-bound check records `passed: false` with
+the violation named, so an older finish door that sees a writable set
+refuses it — but that's luck, not a downgrade path. Don't run an older
+binary against a store whose assignments declare build output.
 
 ## Unknown fields and the hash
 

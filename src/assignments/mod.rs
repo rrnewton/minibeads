@@ -25,6 +25,7 @@
 //! them is the `kind`/`payload` wrapper serde builds for a tagged enum, and
 //! the readers refuse an unknown field there by name instead.
 
+mod build;
 mod fold;
 mod store;
 #[cfg(test)]
@@ -35,9 +36,9 @@ pub use fold::{
     MergeClaimConflict, MergeContender, WritableCheck,
 };
 pub use store::{
-    AssignmentStore, Counters, DoctorReport, FlushReport, InitOutcome, InitRequest, Mutation,
-    OfflineAction, OfflineIntent, PruneReport, ReadyDuration, RecycleEntry, RecyclePlan,
-    RecycleReport, ReportOutcome,
+    AssignmentStore, BuildDirectorySummary, BuildOutputSummary, Counters, DoctorReport,
+    FlushReport, InitOutcome, InitRequest, Mutation, OfflineAction, OfflineIntent, PruneReport,
+    ReadyDuration, RecycleBuildEntry, RecycleEntry, RecyclePlan, RecycleReport, ReportOutcome,
 };
 
 use chrono::{DateTime, Utc};
@@ -850,6 +851,216 @@ impl WritableSet {
     }
 }
 
+/// Whether one lexical relative path is another, or sits under it.
+pub(crate) fn path_within(path: &str, prefix: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    let prefix = prefix.trim_end_matches('/');
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|r| r.starts_with('/'))
+}
+
+/// One build-output directory, distinct from a source prefix on purpose.
+/// Nobody lists its files as declared outputs; the store walks it itself,
+/// because a build tree is exactly the part a path list can't be trusted
+/// to cover. The path is relative to the worktree root, which is the
+/// beads directory's parent, so a committed repository store doesn't
+/// carry one machine's home directory.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BuildDirectory {
+    pub path: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl BuildDirectory {
+    pub fn new(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            extra: Map::new(),
+        }
+    }
+}
+
+/// The build trees one dispatch may fill, under one shared byte bound.
+///
+/// The bound is shared rather than per directory because the host cares
+/// about the sum, and a lane that needs a bigger debug tree by shrinking
+/// its release tree hasn't cost the disk anything. The check still
+/// measures every directory separately, so the tree that ballooned gets
+/// named. Declaring directories requires the bound: naming a build tree
+/// without bounding it would record the bytes that matter and then let
+/// them grow without limit.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BuildOutput {
+    pub directories: Vec<BuildDirectory>,
+    /// Allocated bytes across every declared directory. Allocated, not
+    /// apparent, because that's what the disk actually spent; the check
+    /// records the apparent size beside it so a sparse file is visible.
+    pub byte_bound: u64,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl BuildOutput {
+    pub fn paths(&self) -> Vec<&str> {
+        self.directories.iter().map(|d| d.path.as_str()).collect()
+    }
+
+    pub(crate) fn validate(&self, writable: Option<&WritableSet>) -> Result<()> {
+        if self.directories.is_empty() {
+            return Err(invalid(
+                "build output needs at least one directory; a byte bound alone declares no build tree",
+            ));
+        }
+        if self.byte_bound == 0 {
+            return Err(invalid(
+                "build output needs a positive byte bound, because even an empty prepared directory spends blocks on itself and its marker",
+            ));
+        }
+        for directory in &self.directories {
+            if let Some(problem) = lexical_path_problem("build directory", &directory.path, false) {
+                return Err(invalid(problem));
+            }
+        }
+        // Nested or repeated trees would count the same blocks twice and
+        // give recycling two owners for one directory.
+        for (index, directory) in self.directories.iter().enumerate() {
+            for other in &self.directories[index + 1..] {
+                if path_within(&directory.path, &other.path)
+                    || path_within(&other.path, &directory.path)
+                {
+                    return Err(invalid(format!(
+                        "build directories {} and {} overlap, so their blocks would be counted twice",
+                        directory.path, other.path
+                    )));
+                }
+            }
+        }
+        // A build tree inside a source prefix is ordinary
+        // (`ext/minibeads` writable, its `target` the build tree), and the
+        // check refuses listed outputs inside it so nothing counts twice.
+        // The reverse isn't ordinary: a source prefix inside, or equal to,
+        // a build tree asks the store to treat regenerable output as the
+        // deliverable.
+        if let Some(set) = writable {
+            for directory in &self.directories {
+                for prefix in &set.prefixes {
+                    if path_within(prefix, &directory.path) {
+                        return Err(invalid(format!(
+                            "writable prefix {prefix} sits inside build directory {}, so declared outputs and build output would be the same bytes",
+                            directory.path
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// What a recorded measurement fails to prove, judged from the record
+    /// alone. The finish door reruns this rather than trusting a passed
+    /// bit, the same way it reruns the lexical half of the source check,
+    /// so an old binary's check — which knows nothing about build output
+    /// and records none — can't carry a finish here.
+    pub(crate) fn check_problems(&self, check: Option<&BuildOutputCheck>) -> Vec<String> {
+        let Some(check) = check else {
+            return vec![
+                "the recorded check carries no build-output measurement, so the declared build trees weren't measured"
+                    .into(),
+            ];
+        };
+        let mut problems = Vec::new();
+        let measured: Vec<&str> = check.directories.iter().map(|d| d.path.as_str()).collect();
+        if measured != self.paths() {
+            problems.push(format!(
+                "the recorded check measured [{}] and the dispatch declared [{}]",
+                measured.join(", "),
+                self.paths().join(", ")
+            ));
+        }
+        if check.byte_bound != self.byte_bound {
+            problems.push(format!(
+                "the recorded check judged build output against {} bytes and the dispatch bound it at {}",
+                check.byte_bound, self.byte_bound
+            ));
+        }
+        let sum = check
+            .directories
+            .iter()
+            .try_fold(0u64, |total, d| total.checked_add(d.allocated_bytes));
+        if sum != Some(check.allocated_bytes) {
+            problems
+                .push("the recorded build-output total isn't the sum of its directories".into());
+        }
+        for directory in &check.directories {
+            if !directory.present
+                && (directory.allocated_bytes != 0 || directory.apparent_bytes != 0)
+            {
+                problems.push(format!(
+                    "{} was recorded missing with bytes beside the absence",
+                    directory.path
+                ));
+            }
+        }
+        if check.allocated_bytes > self.byte_bound {
+            problems.push(build_over_bound(check));
+        }
+        problems
+    }
+}
+
+/// The one spelling of an over-bound refusal, shared by the check that
+/// records it and the finish door that rejudges the record, so the two
+/// never name different numbers for the same measurement.
+pub(crate) fn build_over_bound(check: &BuildOutputCheck) -> String {
+    let per_directory: Vec<String> = check
+        .directories
+        .iter()
+        .map(|d| format!("{} {} allocated bytes", d.path, d.allocated_bytes))
+        .collect();
+    format!(
+        "build-output-over-bound: build output totals {} allocated bytes ({}) over the {} byte bound",
+        check.allocated_bytes,
+        per_directory.join(", "),
+        check.byte_bound
+    )
+}
+
+/// What the store measured in one build directory.
+///
+/// `allocated_bytes` is `st_blocks * 512` over the directory and
+/// everything in it on Unix, deduplicated by device and inode so the
+/// hardlinks cargo leaves between `deps/` and the final binary count
+/// once. `apparent_bytes` sums regular-file lengths, which is what makes
+/// a sparse file's claim visible beside the blocks it really spent. A
+/// missing directory is `present: false` with zero bytes and a note,
+/// never a silent pass.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BuildDirectoryMeasurement {
+    pub path: String,
+    pub present: bool,
+    pub allocated_bytes: u64,
+    pub apparent_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// One check's build-output measurement, recorded in the journal beside
+/// the source verdict so a finish, a counter, and a recycle plan all
+/// read the same numbers instead of rescanning a tree under the lock.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BuildOutputCheck {
+    pub directories: Vec<BuildDirectoryMeasurement>,
+    pub allocated_bytes: u64,
+    pub byte_bound: u64,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
 /// The dispatch facts carried by `created`. There's no topic key, successor,
 /// reuse flag, or donation field, and the door refuses those keys by name in
 /// raw input so unknown-field capture can't smuggle them in.
@@ -878,6 +1089,11 @@ pub struct DispatchFacts {
     pub continued_deliverables: Vec<DeliverableContinuation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writable_set: Option<WritableSet>,
+    /// Build trees this dispatch may fill, bounded together. Absent on
+    /// every record written before they existed, and skipped when absent,
+    /// so old records keep their exact bytes and fold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_output: Option<BuildOutput>,
     #[serde(default)]
     pub allocations: Vec<AllocationId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -906,6 +1122,7 @@ impl DispatchFacts {
             deliverables_owned: Vec::new(),
             continued_deliverables: Vec::new(),
             writable_set: None,
+            build_output: None,
             allocations: Vec::new(),
             allocation_lease_until: None,
             dependencies: Vec::new(),
@@ -913,7 +1130,7 @@ impl DispatchFacts {
         }
     }
     pub fn has_disk_declarations(&self) -> bool {
-        self.writable_set.is_some() || !self.allocations.is_empty()
+        self.writable_set.is_some() || self.build_output.is_some() || !self.allocations.is_empty()
     }
     pub(crate) fn validate(&self) -> Result<()> {
         if self.role.trim().is_empty() {
@@ -921,6 +1138,9 @@ impl DispatchFacts {
         }
         if let Some(set) = &self.writable_set {
             set.validate()?;
+        }
+        if let Some(build) = &self.build_output {
+            build.validate(self.writable_set.as_ref())?;
         }
         match (self.fresh_session, self.continued_deliverables.is_empty()) {
             (FreshSession::RevivalSameDeliverable, true) => Err(invalid(
@@ -1224,6 +1444,14 @@ pub enum EventKind {
         violations: Vec<String>,
         byte_total: Option<u64>,
         passed: bool,
+        /// The build trees the same check measured. Nested in the event
+        /// kind that already existed, rather than a new kind, so an older
+        /// binary captures it as an unknown payload field — hashed and
+        /// preserved — instead of quarantining the event as unreadable.
+        /// It won't enforce what it preserved, though; the README says
+        /// exactly where that line falls.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        build_output: Option<BuildOutputCheck>,
         #[serde(flatten)]
         extra: Map<String, Value>,
     },
@@ -1294,6 +1522,17 @@ pub enum EventKind {
     Recycled {
         removed: Vec<AllocationId>,
         kept: Vec<String>,
+        /// Build trees this recycle evicted, with the bytes each held
+        /// just before removal. An absent tree records zero, which is
+        /// the eviction accounting catching up with the disk.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        build_output_removed: Vec<BuildDirectoryMeasurement>,
+        /// Build trees a coordinator explicitly kept, with their cost.
+        /// Kept bytes stay in counters and doctor until eviction; they
+        /// aren't offered to another assignment, because there's no
+        /// warm pool here.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        build_output_kept: Vec<BuildDirectoryMeasurement>,
         #[serde(flatten)]
         extra: Map<String, Value>,
     },

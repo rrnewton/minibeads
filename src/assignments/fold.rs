@@ -88,6 +88,12 @@ pub struct WritableCheck {
     /// somebody else's verdict.
     #[serde(default)]
     pub claim_generation: ClaimGeneration,
+    /// The build trees this check measured, when the dispatch declared
+    /// any and the checking binary knew to look. A check from before
+    /// build output existed has none, which the finish door treats as
+    /// unmeasured rather than as zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_output: Option<BuildOutputCheck>,
 }
 
 /// One claim in a merge conflict, named well enough for a coordinator to
@@ -138,6 +144,15 @@ pub struct AssignmentView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writable_check: Option<WritableCheck>,
     pub recycled_allocations: Vec<AllocationId>,
+    /// Build trees recycling evicted in this epoch, with the bytes each
+    /// held just before. Skipped while empty, so a view from before
+    /// build output existed keeps its exact shape.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_output_removed: Vec<BuildDirectoryMeasurement>,
+    /// Build trees a coordinator explicitly kept, at their recorded
+    /// cost. A later eviction takes the directory out of this list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_output_kept: Vec<BuildDirectoryMeasurement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_conflict: Option<MergeClaimConflict>,
     pub history: Vec<EventId>,
@@ -914,6 +929,8 @@ fn apply(
             waiting: None,
             writable_check: None,
             recycled_allocations: Vec::new(),
+            build_output_removed: Vec::new(),
+            build_output_kept: Vec::new(),
             merge_conflict: None,
             history: vec![event.event_id.clone()],
             created_at: event.recorded_at,
@@ -1319,6 +1336,7 @@ fn apply_growing(
             violations,
             byte_total,
             passed,
+            build_output,
             ..
         } => {
             view.writable_check = Some(WritableCheck {
@@ -1328,6 +1346,7 @@ fn apply_growing(
                 passed: *passed,
                 recorded_at: event.recorded_at,
                 claim_generation: event.claim_generation,
+                build_output: build_output.clone(),
             });
             true
         }
@@ -1337,11 +1356,30 @@ fn apply_growing(
             }
             true
         }
-        EventKind::Recycled { removed, .. } => {
+        EventKind::Recycled {
+            removed,
+            build_output_removed,
+            build_output_kept,
+            ..
+        } => {
             for id in removed {
                 if !view.recycled_allocations.contains(id) {
                     view.recycled_allocations.push(id.clone());
                 }
+            }
+            // A directory's latest explicit decision wins. Keeping a
+            // tree again updates its recorded cost, and evicting one a
+            // coordinator kept earlier takes it off the kept list, so
+            // counters never charge for bytes that are gone.
+            for kept in build_output_kept {
+                view.build_output_kept.retain(|d| d.path != kept.path);
+                view.build_output_removed.retain(|d| d.path != kept.path);
+                view.build_output_kept.push(kept.clone());
+            }
+            for evicted in build_output_removed {
+                view.build_output_kept.retain(|d| d.path != evicted.path);
+                view.build_output_removed.retain(|d| d.path != evicted.path);
+                view.build_output_removed.push(evicted.clone());
             }
             true
         }
@@ -1357,6 +1395,11 @@ fn apply_growing(
             view.blocked = None;
             view.waiting = None;
             view.writable_check = None;
+            // A new epoch rechecks its build trees from scratch, and
+            // reopening re-prepares a missing or empty one, so last
+            // epoch's eviction or kept cost doesn't describe this life.
+            view.build_output_removed = Vec::new();
+            view.build_output_kept = Vec::new();
             view.closed_at = None;
             clear_holder(view);
             true

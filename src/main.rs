@@ -1266,7 +1266,14 @@ enum AssignmentCommands {
     /// Dispatch one assignment. Disk fields are optional: an assignment
     /// without a writable set or allocation is complete.
     ///
-    /// Example: mb assignment create fix-parser --op op-1 --task-ref agent-utils-3402 --role worker --writable ext/minibeads --allocation scratch-fix --dep earlier
+    /// A build tree is declared separately from source prefixes, because
+    /// nobody lists its files as outputs: --build-dir names one (repeatable,
+    /// relative to the worktree root) and --build-byte-bound bounds them
+    /// together. A missing or empty tree gets this store's marker and can
+    /// recycle later; a tree that already holds bytes is bound only, since
+    /// naming a shared cache shouldn't make it deletable.
+    ///
+    /// Example: mb assignment create fix-parser --op op-1 --task-ref agent-utils-3402 --role worker --writable ext/minibeads/src --build-dir ext/minibeads/target --build-byte-bound 4294967296 --allocation scratch-fix --dep earlier
     Create {
         /// Assignment id (defaults to one derived from --op, so retries match)
         id: Option<assignments::AssignmentId>,
@@ -1301,7 +1308,7 @@ enum AssignmentCommands {
         /// Deliverable continued by a revival (repeatable; needs --revival-of)
         #[arg(long = "continued-deliverable")]
         continued: Vec<assignments::DeliverableId>,
-        /// Writable path prefix (repeatable). Declaring none means no disk layer.
+        /// Writable path prefix (repeatable). Build output alone is also a complete disk declaration.
         #[arg(long)]
         writable: Vec<String>,
         /// Byte bound over the writable set
@@ -1313,6 +1320,16 @@ enum AssignmentCommands {
         /// When the writable-set lease ends (RFC 3339)
         #[arg(long)]
         writable_lease_until: Option<String>,
+        /// Build-output directory (repeatable), relative to the worktree
+        /// root, which is the beads directory's parent. The check walks it
+        /// itself; its files don't belong in the listed outputs.
+        #[arg(long = "build-dir")]
+        build_dirs: Vec<String>,
+        /// Shared bound over every build directory, in allocated bytes.
+        /// Required with --build-dir: naming a build tree without bounding
+        /// it would record the bytes that matter and let them grow anyway.
+        #[arg(long)]
+        build_byte_bound: Option<u64>,
         /// Scratch allocation id (repeatable). The prototype creates it under
         /// the configured scratch root, with a marker recycling later checks.
         #[arg(long)]
@@ -1572,7 +1589,10 @@ enum AssignmentCommands {
     /// The list names declared outputs that exist as plain files, not
     /// every touched path, so deletions don't belong in it. The store
     /// measures the files itself, which means there's no flag for handing
-    /// it a byte total instead.
+    /// it a byte total instead. Declared build trees get walked in the
+    /// same check, in allocated bytes with hardlinks counted once, so an
+    /// over-bound target refuses here by name; a missing tree records
+    /// zero bytes with a note.
     ///
     /// Example: mb assignment check-writable fix-parser --op op-5 --claim-generation 1 --root . src/parser.rs tests/parser.rs
     CheckWritable {
@@ -1589,14 +1609,27 @@ enum AssignmentCommands {
         mutation: AssignmentMutationArgs,
     },
     /// Show exactly what recycling would remove, what it would keep, and why.
-    RecyclePlan { id: assignments::AssignmentId },
-    /// Remove own prototype scratch allocations, rechecking the plan first.
-    /// Unknown, unsure, and pinned data is kept and reported.
+    RecyclePlan {
+        id: assignments::AssignmentId,
+        /// Plan for keeping the declared build output at its measured
+        /// cost, rather than evicting it. The plan hash covers the
+        /// intention.
+        #[arg(long)]
+        keep_build_output: bool,
+    },
+    /// Remove own prototype scratch allocations and build directories this
+    /// store prepared, rechecking the plan first. Unknown, unsure, shared,
+    /// and pinned data is kept and reported.
     Recycle {
         id: assignments::AssignmentId,
         /// Plan hash from recycle-plan; a changed plan refuses
         #[arg(long)]
         plan_hash: Option<String>,
+        /// Keep the declared build output and record what it costs. Kept
+        /// bytes stay in counters and doctor until a later recycle evicts
+        /// them; keeping is accounting, not a warm pool.
+        #[arg(long)]
+        keep_build_output: bool,
         #[command(flatten)]
         mutation: AssignmentMutationArgs,
     },
@@ -1825,6 +1858,53 @@ fn lane_exemption(
     })
 }
 
+/// One build tree as a person reads it, notes included, because a
+/// missing tree counting zero is a fact the human line has to carry and
+/// not just the JSON.
+fn build_measurement_line(measured: &assignments::BuildDirectoryMeasurement) -> String {
+    format!(
+        "  build {}: {} allocated bytes ({} apparent){}",
+        measured.path,
+        measured.allocated_bytes,
+        measured.apparent_bytes,
+        if measured.notes.is_empty() {
+            String::new()
+        } else {
+            format!("; {}", measured.notes.join("; "))
+        }
+    )
+}
+
+fn build_summary_lines(summary: &assignments::BuildOutputSummary) -> Vec<String> {
+    let mut lines = vec![format!(
+        "  build output {} [{}]: {}, bound {}",
+        summary.assignment_id,
+        summary.state,
+        summary
+            .allocated_bytes
+            .map(|bytes| format!("{bytes} allocated bytes"))
+            .unwrap_or_else(|| "unmeasured".into()),
+        summary.byte_bound
+    )];
+    for directory in &summary.directories {
+        lines.push(format!(
+            "    {} {}: {}{}",
+            directory.path,
+            directory.status,
+            directory
+                .allocated_bytes
+                .map(|bytes| format!("{bytes} allocated bytes"))
+                .unwrap_or_else(|| "no recorded measurement".into()),
+            if directory.notes.is_empty() {
+                String::new()
+            } else {
+                format!("; {}", directory.notes.join("; "))
+            }
+        ));
+    }
+    lines
+}
+
 fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: bool) -> Result<()> {
     use assignments::*;
     let store = AssignmentStore::new(beads_dir.to_path_buf());
@@ -1900,6 +1980,8 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
             byte_bound,
             allocation_lease_until,
             writable_lease_until,
+            build_dirs,
+            build_byte_bound,
             allocation,
             dependencies,
             facts_json,
@@ -1945,6 +2027,16 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                         lease_until: writable_lease_until
                             .map(|t| Timestamp::parse(&t))
                             .transpose()?,
+                        extra: Default::default(),
+                    });
+                }
+                if !build_dirs.is_empty() && build_byte_bound.is_none() {
+                    anyhow::bail!("--build-dir needs --build-byte-bound, because a named build tree without a bound records the bytes that matter and then lets them grow without limit");
+                }
+                if !build_dirs.is_empty() || build_byte_bound.is_some() {
+                    facts.build_output = Some(BuildOutput {
+                        directories: build_dirs.into_iter().map(BuildDirectory::new).collect(),
+                        byte_bound: build_byte_bound.unwrap_or_default(),
                         extra: Default::default(),
                     });
                 }
@@ -2352,13 +2444,29 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
             if json {
                 print_assignment_json(&check)?;
             } else if check.passed {
-                println!(
-                    "{id}: {} inside the declared writable set.",
-                    assignments::path_count_label(check.paths.len())
-                );
+                if !check.paths.is_empty() {
+                    println!(
+                        "{id}: {} inside the declared writable set.",
+                        assignments::path_count_label(check.paths.len())
+                    );
+                }
+                if let Some(build) = &check.build_output {
+                    println!(
+                        "{id}: build output {} allocated bytes, bound {}.",
+                        build.allocated_bytes, build.byte_bound
+                    );
+                    for directory in &build.directories {
+                        println!("{}", build_measurement_line(directory));
+                    }
+                }
             } else {
                 for violation in &check.violations {
                     eprintln!("{id}: {violation}");
+                }
+                if let Some(build) = &check.build_output {
+                    for directory in &build.directories {
+                        eprintln!("{}", build_measurement_line(directory));
+                    }
                 }
             }
             if check.passed {
@@ -2367,8 +2475,11 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                 std::process::exit(65)
             }
         }
-        AssignmentCommands::RecyclePlan { id } => {
-            let plan = store.recycle_plan(&id)?;
+        AssignmentCommands::RecyclePlan {
+            id,
+            keep_build_output,
+        } => {
+            let plan = store.recycle_plan_keeping(&id, keep_build_output)?;
             if json {
                 print_assignment_json(&plan)
             } else {
@@ -2389,6 +2500,20 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                         entry.reasons.join("; ")
                     );
                 }
+                for entry in &plan.build_output {
+                    println!(
+                        "  {} build {}{}: {}",
+                        entry.action,
+                        entry.directory,
+                        entry
+                            .path
+                            .as_ref()
+                            .map(|p| format!(" ({})", p.display()))
+                            .unwrap_or_default(),
+                        entry.reasons.join("; ")
+                    );
+                    println!("{}", build_measurement_line(&entry.measurement));
+                }
                 println!("{}", plan.note);
                 Ok(())
             }
@@ -2396,15 +2521,32 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
         AssignmentCommands::Recycle {
             id,
             plan_hash,
+            keep_build_output,
             mutation,
         } => {
-            let report =
-                store.recycle(&assignment_mutation(&mutation)?, &id, plan_hash.as_deref())?;
+            let report = store.recycle_keeping(
+                &assignment_mutation(&mutation)?,
+                &id,
+                plan_hash.as_deref(),
+                keep_build_output,
+            )?;
             if json {
                 print_assignment_json(&report)?;
             } else {
                 for removed in &report.removed {
                     println!("removed {removed}");
+                }
+                for removed in &report.build_output_removed {
+                    println!(
+                        "removed build {} ({} allocated bytes)",
+                        removed.path, removed.allocated_bytes
+                    );
+                }
+                for kept in &report.build_output_kept {
+                    println!(
+                        "kept build {} ({} allocated bytes, recorded until eviction)",
+                        kept.path, kept.allocated_bytes
+                    );
                 }
                 for kept in &report.kept {
                     println!("kept {kept}");
@@ -2455,6 +2597,11 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                         duration.assignment_id, duration.seconds
                     );
                 }
+                for summary in &counters.build_output {
+                    for line in build_summary_lines(summary) {
+                        println!("{line}");
+                    }
+                }
                 for missing in &counters.unavailable {
                     println!("  unavailable: {missing}");
                 }
@@ -2476,6 +2623,11 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                         conflict.name,
                         assignments::one_line(&conflict.detail)
                     );
+                }
+                for summary in &report.build_output {
+                    for line in build_summary_lines(summary) {
+                        println!("{line}");
+                    }
                 }
                 for note in &report.notes {
                     println!("  note: {note}");

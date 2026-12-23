@@ -862,3 +862,230 @@ fn resolve_merge_settles_two_machines_claiming_from_one_base() {
     let journal: serde_json::Value = serde_json::from_str(&journal).unwrap();
     assert_eq!(journal["events"][0]["sequence"], 6, "{journal}");
 }
+
+#[test]
+fn build_output_bounds_a_tree_and_recycles_it_through_the_cli() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    setup(dir);
+    // Naming a tree without bounding it isn't a declaration the CLI makes.
+    let unbounded = mb(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "create",
+            "x",
+            "--op",
+            "c0",
+            "--build-dir",
+            "target",
+        ],
+    );
+    assert!(!unbounded.status.success());
+    assert!(
+        text(&unbounded).contains("--build-byte-bound"),
+        "{}",
+        text(&unbounded)
+    );
+
+    run(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "create",
+            "a1",
+            "--op",
+            "c1",
+            "--writable",
+            "src",
+            "--build-dir",
+            "target",
+            "--build-byte-bound",
+            "1048576",
+            "--allocation",
+            "scratch-a",
+        ],
+    );
+    assert!(
+        dir.join("target/.mb-assignment-build-output.json")
+            .is_file(),
+        "dispatch prepared the empty tree"
+    );
+    run(
+        dir,
+        Some("w1"),
+        &["assignment", "claim", "a1", "--op", "k1"],
+    );
+    std::fs::create_dir(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/x.rs"), "fn x() {}\n").unwrap();
+    std::fs::create_dir_all(dir.join("target/debug")).unwrap();
+    // Incompressible, so the allocated size doesn't depend on the
+    // filesystem the temp directory landed on.
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let bytes: Vec<u8> = (0..2_000_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u8
+        })
+        .collect();
+    std::fs::write(dir.join("target/debug/mb"), &bytes).unwrap();
+
+    let refused = mb(
+        dir,
+        Some("w1"),
+        &[
+            "--json",
+            "assignment",
+            "check-writable",
+            "a1",
+            "--op",
+            "w1",
+            "--claim-generation",
+            "1",
+            "src/x.rs",
+        ],
+    );
+    assert_eq!(refused.status.code(), Some(65), "{}", text(&refused));
+    let verdict = json(&refused);
+    assert_eq!(verdict["passed"], false, "{verdict}");
+    assert!(
+        verdict["build_output"]["allocated_bytes"].as_u64().unwrap() > 1_048_576,
+        "{verdict}"
+    );
+    assert!(
+        verdict["violations"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("build-output-over-bound:"),
+        "{verdict}"
+    );
+
+    std::fs::write(dir.join("target/debug/mb"), &bytes[..100_000]).unwrap();
+    let checked = run(
+        dir,
+        Some("w1"),
+        &[
+            "assignment",
+            "check-writable",
+            "a1",
+            "--op",
+            "w2",
+            "--claim-generation",
+            "1",
+            "src/x.rs",
+        ],
+    );
+    assert!(checked.contains("build output"), "{checked}");
+    assert!(checked.contains("allocated bytes"), "{checked}");
+    run(
+        dir,
+        Some("w1"),
+        &[
+            "assignment",
+            "deliverable",
+            "a1",
+            "--op",
+            "d1",
+            "--claim-generation",
+            "1",
+            "--deliverable",
+            "fix",
+            "--head",
+            "abc",
+        ],
+    );
+    let done = run(
+        dir,
+        Some("w1"),
+        &[
+            "assignment",
+            "report",
+            "a1",
+            "--kind",
+            "finished",
+            "--op",
+            "f1",
+            "--claim-generation",
+            "1",
+            "--deliverable",
+            "fix",
+            "--handoff-ref",
+            "h.md",
+            "--validation-ref",
+            "cargo test",
+            "--declared-outputs-collected",
+        ],
+    );
+    assert!(done.starts_with("DONE: a1"), "{done}");
+    run(
+        dir,
+        Some("coord"),
+        &["assignment", "close", "a1", "--op", "cl1"],
+    );
+
+    // Keeping records the cost, and counters and doctor both show it.
+    let kept = run(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "recycle",
+            "a1",
+            "--op",
+            "r0",
+            "--keep-build-output",
+        ],
+    );
+    assert!(kept.contains("kept build target"), "{kept}");
+    for verb in ["counters", "doctor"] {
+        let shown = run(dir, None, &["--json", "assignment", verb]);
+        let shown: serde_json::Value = serde_json::from_str(&shown).unwrap();
+        assert_eq!(
+            shown["build_output"][0]["directories"][0]["status"], "kept",
+            "{verb}: {shown}"
+        );
+        assert!(
+            shown["build_output"][0]["allocated_bytes"]
+                .as_u64()
+                .unwrap()
+                >= 100_000,
+            "{verb}: {shown}"
+        );
+    }
+
+    let plan: serde_json::Value = serde_json::from_str(&run(
+        dir,
+        None,
+        &["--json", "assignment", "recycle-plan", "a1"],
+    ))
+    .unwrap();
+    assert_eq!(plan["build_output"][0]["action"], "remove", "{plan}");
+    run(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "recycle",
+            "a1",
+            "--op",
+            "r1",
+            "--plan-hash",
+            plan["plan_hash"].as_str().unwrap(),
+        ],
+    );
+    assert!(!dir.join("target").exists(), "the build bytes are gone");
+    let counters: serde_json::Value =
+        serde_json::from_str(&run(dir, None, &["--json", "assignment", "counters"])).unwrap();
+    assert_eq!(
+        counters["build_output"][0]["allocated_bytes"], 0,
+        "{counters}"
+    );
+    assert_eq!(
+        counters["build_output"][0]["directories"][0]["status"],
+        "recycled"
+    );
+}
