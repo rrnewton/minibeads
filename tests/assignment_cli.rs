@@ -778,7 +778,7 @@ fn resolve_merge_settles_two_machines_claiming_from_one_base() {
         text(&doctor)
     );
     let shown = run(dir, None, &["assignment", "show", "a1"]);
-    assert!(shown.contains("merge-claim-conflict=sequence-3"), "{shown}");
+    assert!(shown.contains("merge-claim-conflict=generation-1"), "{shown}");
     assert!(!shown.contains("holder="), "{shown}");
     let blocked = mb(
         dir,

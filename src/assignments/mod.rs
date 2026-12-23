@@ -1379,6 +1379,14 @@ pub enum EventKind {
     Created {
         facts: Box<DispatchFacts>,
         task_ref_present_at_dispatch: bool,
+        /// Build directories dispatch itself prepared and marked, as
+        /// opposed to trees that already held bytes. Recycling needs this
+        /// journal record beside the marker, because a marker planted
+        /// later from committed config values isn't ownership. Absent on
+        /// records written before the decision was recorded, and those
+        /// trees are kept rather than trusted on a marker alone.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        prepared_build_directories: Vec<String>,
         #[serde(flatten)]
         extra: Map<String, Value>,
     },
@@ -1452,6 +1460,16 @@ pub enum EventKind {
         /// exactly where that line falls.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         build_output: Option<BuildOutputCheck>,
+        /// Violations owned by the source guard, typed as their own list.
+        /// Splitting the combined `violations` by a string prefix let a
+        /// writable prefix spelled `build-output/` hide its own failures
+        /// from both guards. Absent on older checks, whose violations the
+        /// finish door charges conservatively instead of guessing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_violations: Option<Vec<String>>,
+        /// Violations owned by the build-output guard.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        build_violations: Option<Vec<String>>,
         #[serde(flatten)]
         extra: Map<String, Value>,
     },
@@ -1480,9 +1498,13 @@ pub enum EventKind {
         #[serde(flatten)]
         extra: Map<String, Value>,
     },
-    /// A coordinator's choice between claims written at one sequence from
-    /// one base. The fold replays the winner's lineage and then fences
-    /// every token from before the merge at `generation`.
+    /// A coordinator's choice between claims that compete for one claim
+    /// generation from divergent lineages. `sequence` names the earliest
+    /// contender for people; it doesn't identify the group, because
+    /// sequence is store-global and unrelated work offsets it freely.
+    /// The winner and loser event ids identify the group instead. The
+    /// fold replays the winner's lineage and then fences every token from
+    /// before the merge at `generation`.
     MergeConflictResolved {
         sequence: Sequence,
         winner_event_id: EventId,
@@ -1501,6 +1523,11 @@ pub enum EventKind {
     },
     Reopened {
         reason: String,
+        /// Build directories reopening prepared afresh, for the same
+        /// reason `created` records its own: the marker alone isn't the
+        /// ownership record.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        prepared_build_directories: Vec<String>,
         #[serde(flatten)]
         extra: Map<String, Value>,
     },
@@ -1584,6 +1611,17 @@ pub struct Event {
     pub claim_generation: ClaimGeneration,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence: Option<Sequence>,
+    /// The heads of this assignment's journal when the serializer admitted
+    /// the event: what the writer had actually seen. Sequence can't carry
+    /// this, since it's store-global and one unrelated dispatch offsets it,
+    /// so competing claims and the lineage under each one are causal facts
+    /// here rather than sequence coincidences. `None` marks an event
+    /// written before predecessors were recorded, which is different from
+    /// `Some(vec![])`, the first event of an assignment that saw nothing.
+    /// An older binary captures the field as an unknown envelope field and
+    /// its hash covers it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub causal_predecessors: Option<Vec<EventId>>,
     pub actor: Actor,
     pub recorded_at: Timestamp,
     pub transition_table_hash: String,
@@ -1682,22 +1720,21 @@ pub fn refuse_unknown_tag_fields(value: &Value, level: &str) -> Result<()> {
     }
 }
 
-const FORBIDDEN_KEYS: &[&str] = &[
-    "topic",
+/// Exact names, plus stems the normalized key may not contain anywhere.
+/// An exact list alone left the plurals and `_id` forms open — `topic_keys`,
+/// `successor_assignment_id`, `cache_donation`, `warm_pool`, `donated`, and
+/// `reuse_request` all sailed through — and a denylist that needs every
+/// spelling enumerated will always miss the next one. The stems name the
+/// concepts themselves, so a key carrying one is reuse planning whatever
+/// it's decorated with.
+const FORBIDDEN_KEYS: &[&str] = &["topic"];
+const FORBIDDEN_STEMS: &[&str] = &[
     "topickey",
     "successor",
-    "successorforcache",
     "reuse",
-    "reuseclaim",
-    "cachereuse",
-    "warmcachereuse",
-    "donation",
-    "reuseclaims",
-    "successorassignment",
-    "successors",
+    "donat",
     "warmcache",
-    "donatedto",
-    "donate",
+    "warmpool",
 ];
 
 pub fn forbidden_key(value: &Value) -> Option<String> {
@@ -1709,7 +1746,9 @@ pub fn forbidden_key(value: &Value) -> Option<String> {
                     .filter(|c| c.is_ascii_alphanumeric())
                     .map(|c| c.to_ascii_lowercase())
                     .collect();
-                if FORBIDDEN_KEYS.contains(&normalized.as_str()) {
+                if FORBIDDEN_KEYS.contains(&normalized.as_str())
+                    || FORBIDDEN_STEMS.iter().any(|stem| normalized.contains(stem))
+                {
                     return Some(key.clone());
                 }
                 if let Some(found) = forbidden_key(child) {

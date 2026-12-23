@@ -153,6 +153,12 @@ impl DoctorReport {
                     | "claim-refused"
                     | "offline-conflict"
                     | "duplicate-sequence"
+                    // A settled merge leaves these behind on purpose: the
+                    // losing lineage stays in the journal and in the list,
+                    // and a duplicate resolution already lost to one that
+                    // stands. Neither needs a person forever.
+                    | "merge-quarantined-event"
+                    | "duplicate-merge-resolution"
             )
         })
     }
@@ -339,6 +345,13 @@ pub(super) struct Loaded {
     pub(super) raw_events: Vec<Event>,
     pub(super) claim_files: BTreeMap<AssignmentId, Claim>,
     pub(super) newer: Option<(String, String, &'static str)>,
+    /// Event files this mb couldn't read as events at all: git conflict
+    /// markers, an unknown kind or enum variant from a newer binary, a
+    /// wrapper field it can't carry, a forbidden key. Mutations refuse
+    /// while any of these stand, because the store can't know what
+    /// authority it's mutating around, and it can't reuse the sequence
+    /// the unreadable event already spent.
+    pub(super) unreadable: Vec<Conflict>,
 }
 
 pub struct AssignmentStore {
@@ -425,6 +438,14 @@ impl AssignmentStore {
         }
         let mut request = request;
         request.scratch_root = request.scratch_root.map(|root| stored_scratch_root(&root));
+        if let Some(root) = &request.scratch_root {
+            let resolved = if root.is_absolute() {
+                root.clone()
+            } else {
+                self.beads_dir.join(root)
+            };
+            self.expect_scratch_safe(&resolved)?;
+        }
         let _lock = Lock::acquire_without_recovery(&self.beads_dir)?;
         if self.is_initialized() {
             return self.reinit(request);
@@ -486,7 +507,15 @@ impl AssignmentStore {
                 // real configured root now — it resolves against the beads
                 // directory — so it gets the same conflict protection as
                 // an absolute one rather than being replaceable on sight.
-                Some(existing) if stored_scratch_root(existing) == root => {}
+                Some(existing)
+                    if stored_scratch_root(existing) == root
+                        || self.resolved_scratch(existing) == self.resolved_scratch(&root) =>
+                {
+                    // The same directory absolute, relative, or through a
+                    // link isn't a contradiction. Nothing migrates the
+                    // stored spelling, though, so a portable spelling
+                    // still takes a hand edit.
+                }
                 Some(existing) => {
                     return Err(conflict(
                         "scratch-root-conflict",
@@ -502,7 +531,11 @@ impl AssignmentStore {
         // Exemptions are a set of declarations, so a lane the store lacks
         // in this kind merges in even when it already holds the other kind.
         for exemption in declared_exemptions(request.lane_exemptions) {
-            if config.lane_exemptions.contains(&exemption) {
+            if config.lane_exemptions.iter().any(|e| {
+                e.registry == exemption.registry
+                    && e.lane == exemption.lane
+                    && e.kind == exemption.kind
+            }) {
                 continue;
             }
             added.push(exemption.label());
@@ -540,9 +573,71 @@ impl AssignmentStore {
 
     fn read_config(&self) -> Result<Config> {
         let text = fs::read_to_string(self.config_path())?;
-        let value: Value = serde_json::from_str(&text)?;
+        // Config is the file two machines most plausibly both edit, so
+        // conflict markers here shouldn't surface as a bare serde error
+        // with no route out.
+        let value: Value = serde_json::from_str(&text).map_err(|error| {
+            invalid(format!(
+                "assignments/config.json isn't readable JSON ({error}); if a git merge left conflict markers in it, resolve the config by hand — keep one partition and scratch root, and merge the lane exemptions from both sides — because no verb can guess which config the store has"
+            ))
+        })?;
         refuse_forbidden_keys(&value)?;
-        Ok(serde_json::from_value(value)?)
+        serde_json::from_value(value).map_err(|error| {
+            invalid(format!(
+                "assignments/config.json doesn't fit {CONFIG_SCHEMA} ({error}); a newer binary may have written a lane or retention kind this one doesn't know, so upgrade mb or resolve the config by hand rather than mutating around it"
+            ))
+        })
+    }
+
+    /// Why a scratch root may not hold allocations, if it may not. A
+    /// relative root makes the dangerous spellings short — `assignments/records`
+    /// put an allocation beside the journal, and recycling it deleted the
+    /// record whole — so the check resolves symlinks and refuses overlap
+    /// in either direction with anything the store itself owns. The
+    /// portable `assignments/scratch` stays legal, since it overlaps none
+    /// of it.
+    fn scratch_overlap(&self, root: &Path) -> Option<String> {
+        let root = resolved_path(root);
+        let beads = resolved_path(&self.beads_dir);
+        let mut protected: Vec<PathBuf> = [
+            "issues",
+            "comments",
+            "config.yaml",
+            "config-minibeads.yaml",
+            "issues.jsonl",
+            "github-sync-state.json",
+            "sync_ancestors",
+            "command_history.log",
+            "minibeads.lock",
+            crate::transaction::JOURNAL,
+            ".gitignore",
+            ".gitattributes",
+            "assignments/records",
+            "assignments/claims",
+            "assignments/outbox",
+            "assignments/config.json",
+        ]
+        .iter()
+        .map(|part| beads.join(part))
+        .collect();
+        protected.push(resolved_path(&self.work_root()).join(".git"));
+        protected
+            .into_iter()
+            .find(|path| root.starts_with(path) || path.starts_with(&root))
+            .map(|path| path.display().to_string())
+    }
+
+    fn expect_scratch_safe(&self, root: &Path) -> Result<()> {
+        match self.scratch_overlap(root) {
+            None => Ok(()),
+            Some(path) => Err(conflict(
+                "scratch-root-store",
+                format!(
+                    "scratch root {} overlaps {path}, which the store itself owns; an allocation there would let recycling delete the journal, a claim, or human issues, so name a directory of its own, for example assignments/scratch",
+                    root.display()
+                ),
+            )),
+        }
     }
 
     /// The scratch root as a path this machine can open. A stored absolute
@@ -558,6 +653,14 @@ impl AssignmentStore {
             } else {
                 self.beads_dir.join(root)
             }
+        })
+    }
+
+    fn resolved_scratch(&self, root: &Path) -> PathBuf {
+        resolved_path(&if root.is_absolute() {
+            root.to_path_buf()
+        } else {
+            self.beads_dir.join(root)
         })
     }
 
@@ -613,6 +716,32 @@ fn lexical_path(path: &Path) -> PathBuf {
 
 fn absolute_path(path: &Path) -> PathBuf {
     lexical_path(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+/// A path with symlinks resolved as far as the filesystem allows: the
+/// nearest existing ancestor canonicalizes, and the rest rides lexically
+/// behind it, since a scratch root usually doesn't exist yet and a link
+/// in its parent still decides where it lands.
+fn resolved_path(path: &Path) -> PathBuf {
+    let absolute = absolute_path(path);
+    let mut ancestor = absolute.as_path();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canonical) = ancestor.canonicalize() {
+            let mut out = canonical;
+            for part in suffix.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (ancestor.parent(), ancestor.file_name()) {
+            (Some(parent), Some(name)) => {
+                suffix.push(name.to_owned());
+                ancestor = parent;
+            }
+            _ => return absolute,
+        }
+    }
 }
 
 /// The spelling a config keeps. An absolute root folds lexically, as it
@@ -760,6 +889,18 @@ impl AssignmentStore {
         let mut claim_files = BTreeMap::new();
         for path in json_files(&self.root().join("claims")) {
             let text = fs::read_to_string(&path).unwrap_or_default();
+            if let Some(key) = serde_json::from_str::<Value>(&text)
+                .ok()
+                .as_ref()
+                .and_then(forbidden_key)
+            {
+                conflicts.push(Conflict::new(
+                    "claim-forbidden-key",
+                    ConflictCategory::Forbidden,
+                    format!("{} carries forbidden key {key:?}; the claim file is a projection, so the next mutation rebuilds it from the journal without the key", path.display()),
+                ));
+                continue;
+            }
             match serde_json::from_str::<Claim>(&text) {
                 Ok(claim) if claim.schema == CLAIM_SCHEMA => {
                     claim_files.insert(claim.assignment_id.clone(), claim);
@@ -776,6 +917,21 @@ impl AssignmentStore {
                 )),
             }
         }
+        // Loader-level failures only. An altered hash is an event this mb
+        // can read and quarantine by name, and wedging every mutation on
+        // a hand edit at u64::MAX would be its own denial; an event it
+        // can't even represent is different, because a newer binary's
+        // claim or resolution could be sitting inside it.
+        let unreadable: Vec<Conflict> = conflicts
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.name.as_str(),
+                    "unreadable-event" | "unknown-field" | "forbidden-key"
+                )
+            })
+            .cloned()
+            .collect();
         let mut folded = fold_events(events.clone());
         conflicts.extend(folded.conflicts);
         folded.conflicts = conflicts;
@@ -785,13 +941,48 @@ impl AssignmentStore {
             raw_events: events,
             claim_files,
             newer,
+            unreadable,
         })
     }
 
-    /// Load for a mutation: refuse a newer schema by name, then repair any
-    /// claim projection a crash left behind the journal.
-    fn load_mutable(&self) -> Result<Loaded> {
+    /// Load with the claim projection repaired from the journal. The
+    /// journal is the authority in both directions: a lagging claim file
+    /// is rewritten, and a claim file for work the journal says nobody
+    /// holds — git markers from a merge, say — doesn't survive either.
+    fn load_repaired(&self) -> Result<Loaded> {
         let mut loaded = self.load()?;
+        for view in loaded.folded.assignments.values() {
+            match &view.claim {
+                Some(claim) => {
+                    if loaded.claim_files.get(&view.assignment_id) != Some(claim) {
+                        write_json(&self.claim_path(&view.assignment_id), claim)?;
+                        loaded
+                            .claim_files
+                            .insert(view.assignment_id.clone(), claim.clone());
+                    }
+                }
+                None => {
+                    let path = self.claim_path(&view.assignment_id);
+                    if path.exists() {
+                        fs::remove_file(&path)?;
+                        loaded.claim_files.remove(&view.assignment_id);
+                    }
+                }
+            }
+        }
+        Ok(loaded)
+    }
+
+    /// Load for a mutation: repair the projection, then refuse a newer
+    /// schema or an unreadable journal by name. Repair comes first so a
+    /// torn store still ends up readable, but nothing new gets admitted
+    /// around an event this mb can't read — that event may be another
+    /// machine's claim under git conflict markers, or a newer binary's
+    /// resolution, and claiming beside it would print "final" over
+    /// authority nobody here has seen. The sequence it spent stays spent
+    /// for the same reason.
+    fn load_mutable(&self) -> Result<Loaded> {
+        let loaded = self.load_repaired()?;
         if let Some((schema, location, understood)) = &loaded.newer {
             return Err(AssignmentError::NewerSchema {
                 schema: schema.clone(),
@@ -799,15 +990,15 @@ impl AssignmentStore {
                 understood,
             });
         }
-        for view in loaded.folded.assignments.values() {
-            if let Some(claim) = &view.claim {
-                if loaded.claim_files.get(&view.assignment_id) != Some(claim) {
-                    write_json(&self.claim_path(&view.assignment_id), claim)?;
-                    loaded
-                        .claim_files
-                        .insert(view.assignment_id.clone(), claim.clone());
-                }
-            }
+        if let Some(first) = loaded.unreadable.first() {
+            return Err(conflict(
+                &first.name.clone(),
+                format!(
+                    "mutations refuse while the journal holds {} event file(s) this mb can't read, starting with: {}; resolve any git conflict markers by hand or upgrade mb, because the unreadable event may carry a claim or resolution and no sequence gets reused around it. Reads, doctor, and recycle plans stay available",
+                    loaded.unreadable.len(),
+                    first.detail
+                ),
+            ));
         }
         Ok(loaded)
     }
@@ -956,8 +1147,13 @@ impl AssignmentStore {
         // that result away: the claim this operation admitted may be one of
         // the contenders now, and saying it held would be the coin flip the
         // fold refuses to make.
-        if let Some(view) = loaded.folded.get(&event.assignment_id) {
-            Self::expect_uncontested(view)?;
+        // A resolution's own retry is the exception: it already settled
+        // its group, and a later freeze on the same assignment shouldn't
+        // turn its receipt into a conflict.
+        if !matches!(event.event, EventKind::MergeConflictResolved { .. }) {
+            if let Some(view) = loaded.folded.get(&event.assignment_id) {
+                Self::expect_uncontested(view)?;
+            }
         }
         Ok(Some(event.clone()))
     }
@@ -990,6 +1186,25 @@ impl AssignmentStore {
                     "the journal already carries the largest sequence there is, so nothing else can be admitted",
                 )
             })?;
+        // The heads of this assignment's journal, which is what the writer
+        // had seen. Ordinarily that's one event; after a merge it's one
+        // per lineage, and the next admission joins them. Events written
+        // before predecessors existed name none, so the first new event
+        // over an old journal lists its old events as heads once.
+        let named: std::collections::BTreeSet<&EventId> = loaded
+            .folded
+            .events
+            .iter()
+            .filter(|e| &e.assignment_id == id)
+            .flat_map(|e| e.causal_predecessors.iter().flatten())
+            .collect();
+        let causal_predecessors: Vec<EventId> = loaded
+            .folded
+            .events
+            .iter()
+            .filter(|e| &e.assignment_id == id && !named.contains(&e.event_id))
+            .map(|e| e.event_id.clone())
+            .collect();
         let mut event = Event {
             schema: EVENT_SCHEMA.into(),
             event_id: EventId::from_op(&m.op_id),
@@ -999,6 +1214,7 @@ impl AssignmentStore {
             epoch,
             claim_generation: generation,
             sequence: Some(Sequence(sequence)),
+            causal_predecessors: Some(causal_predecessors),
             actor: m.actor.clone(),
             recorded_at: m.at,
             transition_table_hash: transition_table_hash(),
@@ -1094,9 +1310,9 @@ impl AssignmentStore {
         Err(conflict(
             "merge-claim-conflict",
             format!(
-                "{} was claimed more than once at sequence {} from one base ({named}), so no holder or coordinator mutation moves it until a coordinator runs `mb assignment resolve-merge {} --winner-op OP --op OP`; {} events from the competing claims onward are quarantined in the journal rather than discarded",
+                "{} was claimed more than once for generation {} from divergent lineages ({named}), so no holder or coordinator mutation moves it until a coordinator runs `mb assignment resolve-merge {} --winner-op OP --op OP`; {} events from the competing claims onward are quarantined in the journal rather than discarded",
                 view.assignment_id,
-                merge.sequence,
+                merge.claim_generation,
                 view.assignment_id,
                 merge.quarantined_events
             ),
@@ -1290,9 +1506,10 @@ impl AssignmentStore {
         config: &Config,
         id: &AssignmentId,
         facts: &DispatchFacts,
-    ) -> Result<()> {
+        already_prepared: &[String],
+    ) -> Result<Vec<String>> {
         let Some(build) = &facts.build_output else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let root = self.work_root().canonicalize().map_err(|error| {
             invalid(format!(
@@ -1304,12 +1521,14 @@ impl AssignmentStore {
             .beads_dir
             .canonicalize()
             .unwrap_or_else(|_| absolute_path(&self.beads_dir));
-        let scratch = self
-            .scratch_root(config)
-            .map(|root| root.canonicalize().unwrap_or_else(|_| absolute_path(&root)));
+        let scratch = self.scratch_root(config).map(|root| resolved_path(&root));
+        #[derive(PartialEq)]
         enum Prep {
             Create,
             Mark,
+            /// This store prepared it earlier and the journal or the lone
+            /// marker still proves that, so it stays prepared.
+            Own,
             Leave,
         }
         // Preflight every tree before touching any of them, the same way
@@ -1325,6 +1544,14 @@ impl AssignmentStore {
                     "build-output-store",
                     format!(
                         "build directory {declared} overlaps the assignment store itself, and the journal isn't build output"
+                    ),
+                ));
+            }
+            if overlaps(&root.join(".git")) {
+                return Err(conflict(
+                    "build-output-store",
+                    format!(
+                        "build directory {declared} overlaps the checkout's .git, and repository internals aren't build output a lane may fill or recycling may remove"
                     ),
                 ));
             }
@@ -1377,8 +1604,22 @@ impl AssignmentStore {
                             ),
                         ));
                     }
-                    if fs::read_dir(&dir)?.next().is_none() {
+                    let entries: Vec<String> = fs::read_dir(&dir)?
+                        .flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect();
+                    if entries.is_empty() {
                         Prep::Mark
+                    } else if has_own_build_marker(&dir, config, id, declared)
+                        && (entries == [BUILD_MARKER]
+                            || already_prepared.iter().any(|p| p == declared))
+                    {
+                        // A lone marker is a crash between preparing and
+                        // admitting. Data beside the marker only stays own
+                        // when the journal already recorded the preparation,
+                        // because a marker planted into a shared tree after
+                        // dispatch mustn't launder itself at a reopening.
+                        Prep::Own
                     } else {
                         Prep::Leave
                     }
@@ -1388,10 +1629,14 @@ impl AssignmentStore {
         }
         let mut created: Vec<PathBuf> = Vec::new();
         let mut markers: Vec<PathBuf> = Vec::new();
+        let mut prepared: Vec<String> = Vec::new();
         for (dir, declared, prep) in planned {
+            if prep != Prep::Leave {
+                prepared.push(declared.clone());
+            }
             let outcome = (|| -> Result<()> {
                 match prep {
-                    Prep::Leave => Ok(()),
+                    Prep::Leave | Prep::Own => Ok(()),
                     Prep::Create => {
                         if let Some(parent) = dir.parent() {
                             fs::create_dir_all(parent)?;
@@ -1420,7 +1665,7 @@ impl AssignmentStore {
                 return Err(error);
             }
         }
-        Ok(())
+        Ok(prepared)
     }
 
     fn prepare_allocations(
@@ -1432,6 +1677,9 @@ impl AssignmentStore {
         let Some(root) = self.scratch_root(config) else {
             return Ok(());
         };
+        // A hand-edited config bypasses init, and the config carries no
+        // hash, so the allocation door judges the root again.
+        self.expect_scratch_safe(&root)?;
         // Preflight every allocation before creating any of them, so a
         // refusal on the second doesn't leave the first one's marker
         // poisoning that id for every other assignment.
@@ -1580,6 +1828,11 @@ impl AssignmentStore {
                     format!("the dispatch references {referenced}, which isn't in this store yet; create it first so edges and parents always name real records"),
                 ));
             }
+            // The freeze runs in the other direction too. A child or an
+            // edge attached over quarantined history would judge a record
+            // the fold hasn't admitted, and the edge could vanish as a
+            // cycle the moment the winning lineage replays.
+            Self::expect_uncontested(&loaded.folded.assignments[referenced])?;
         }
         if let Some(parent_id) = &facts.parent {
             let parent = Self::view_of(&loaded, parent_id)?;
@@ -1612,7 +1865,8 @@ impl AssignmentStore {
             .task_ref
             .as_ref()
             .is_some_and(|task| self.observe_task(task) != TaskObservation::Missing);
-        self.prepare_build_output(&loaded.config, &id, &facts)?;
+        let prepared_build_directories =
+            self.prepare_build_output(&loaded.config, &id, &facts, &[])?;
         self.prepare_allocations(&loaded.config, &id, &facts)?;
         self.admit(
             &loaded,
@@ -1624,6 +1878,7 @@ impl AssignmentStore {
             EventKind::Created {
                 facts: Box::new(facts),
                 task_ref_present_at_dispatch: task_present,
+                prepared_build_directories,
                 extra: Default::default(),
             },
         )?;
@@ -1705,10 +1960,19 @@ impl AssignmentStore {
             .find(|view| {
                 &view.assignment_id != target
                     && view.state.is_live()
-                    && view
+                    && (view
                         .active_claim()
                         .and_then(|c| c.holder.as_ref())
                         .is_some_and(|holder| holder.same_lane(&m.actor))
+                        // A contender for a frozen assignment may be handed
+                        // it by the resolution, so its lane isn't free in
+                        // the meantime.
+                        || view.merge_conflict.as_ref().is_some_and(|merge| {
+                            merge
+                                .contenders
+                                .iter()
+                                .any(|c| c.holder.same_lane(&m.actor))
+                        }))
             })
             .map(|view| view.assignment_id.clone())
     }
@@ -2007,8 +2271,8 @@ impl AssignmentStore {
             return Err(conflict(
                 "merge-winner-not-a-contender",
                 format!(
-                    "{winner_op} isn't one of the claims competing for {id} at sequence {}; choose {}",
-                    merge.sequence,
+                    "{winner_op} isn't one of the claims competing for {id} at generation {}; choose {}",
+                    merge.claim_generation,
                     merge
                         .contenders
                         .iter()
@@ -2142,9 +2406,10 @@ impl AssignmentStore {
             if view.dependencies.contains(blocker) {
                 return Ok(None);
             }
-            if !loaded.folded.assignments.contains_key(blocker) {
+            let Some(blocking) = loaded.folded.assignments.get(blocker) else {
                 return Err(conflict("missing-dependency", format!("{blocker} isn't in this store, so {id} can't depend on it yet")));
-            }
+            };
+            Self::expect_uncontested(blocking)?;
             if would_cycle(&loaded.folded, id, blocker) {
                 return Err(conflict("cyclic-dependency", format!("{id} depending on {blocker} would close a cycle; edges are admitted under the same lock as claims so this check can't race another edge")));
             }
@@ -2176,15 +2441,24 @@ impl AssignmentStore {
                 extra: extra.clone(),
             },
         );
-        self.simple(m, id, fingerprint, Authority::Coordinator, |_, view| {
-            Ok(view
-                .dependencies
-                .contains(blocker)
-                .then(|| EventKind::DependencyRemoved {
-                    blocker: blocker.clone(),
-                    extra,
-                }))
-        })
+        self.simple(
+            m,
+            id,
+            fingerprint,
+            Authority::Coordinator,
+            |loaded, view| {
+                if let Some(blocking) = loaded.folded.assignments.get(blocker) {
+                    Self::expect_uncontested(blocking)?;
+                }
+                Ok(view
+                    .dependencies
+                    .contains(blocker)
+                    .then(|| EventKind::DependencyRemoved {
+                        blocker: blocker.clone(),
+                        extra,
+                    }))
+            },
+        )
     }
 
     pub fn add_evidence(
@@ -2448,9 +2722,15 @@ impl AssignmentStore {
             // The new epoch rechecks its build trees, so a tree recycling
             // evicted comes back prepared and marked rather than as an
             // unowned directory the next build happens to fill.
-            self.prepare_build_output(&loaded.config, id, &view.facts)?;
+            let prepared_build_directories = self.prepare_build_output(
+                &loaded.config,
+                id,
+                &view.facts,
+                &view.prepared_build_directories,
+            )?;
             Ok(Some(EventKind::Reopened {
                 reason: reason.to_owned(),
+                prepared_build_directories,
                 extra: Default::default(),
             }))
         })
@@ -2510,6 +2790,8 @@ impl AssignmentStore {
                 byte_total,
                 passed,
                 build_output,
+                source_violations,
+                build_violations,
                 ..
             } = &prior.event
             {
@@ -2521,6 +2803,8 @@ impl AssignmentStore {
                     recorded_at: prior.recorded_at,
                     claim_generation: prior.claim_generation,
                     build_output: build_output.clone(),
+                    source_violations: source_violations.clone(),
+                    build_violations: build_violations.clone(),
                 });
             }
         }
@@ -2532,7 +2816,7 @@ impl AssignmentStore {
                 "{id} has no writable-set declaration and no build output, which is a complete assignment without the disk layer; declare one at dispatch to check paths against it"
             )));
         }
-        let (mut violations, byte_total) = match &view.facts.writable_set {
+        let (mut source_violations, byte_total) = match &view.facts.writable_set {
             Some(set) => {
                 let (filesystem, byte_total) = measure_writable(set, root, &paths);
                 let mut violations = set.violations(&paths, Some(byte_total));
@@ -2561,27 +2845,35 @@ impl AssignmentStore {
             for path in &paths {
                 for directory in build.paths() {
                     if path_within(path, directory) {
-                        violations.push(format!(
+                        source_violations.push(format!(
                             "{path} sits inside build directory {directory}, whose bytes the build walk already counts"
                         ));
                     }
                 }
             }
         }
+        let mut build_violations: Vec<String> = Vec::new();
         let build_output = view.facts.build_output.as_ref().map(|build| {
             let work_root = self.work_root();
             let canonical = work_root.canonicalize().unwrap_or_else(|_| work_root.clone());
             if root.canonicalize().ok().as_deref() != Some(canonical.as_path()) {
-                violations.push(format!(
+                build_violations.push(format!(
                     "build-output: the check root {} isn't the worktree root {}, and one check can't judge source in one tree and build bytes in another",
                     root.display(),
                     canonical.display()
                 ));
             }
             let (measured, problems) = measure_build_output(&canonical, build);
-            violations.extend(problems);
+            build_violations.extend(problems);
             measured
         });
+        // The combined list stays for readers and older binaries; the
+        // typed halves are what the finish guards judge.
+        let violations: Vec<String> = source_violations
+            .iter()
+            .chain(build_violations.iter())
+            .cloned()
+            .collect();
         let check = WritableCheck {
             paths: paths.clone(),
             violations: violations.clone(),
@@ -2590,6 +2882,8 @@ impl AssignmentStore {
             recorded_at: m.at,
             claim_generation: view.claim_generation(),
             build_output: build_output.clone(),
+            source_violations: Some(source_violations.clone()),
+            build_violations: Some(build_violations.clone()),
         };
         self.admit(
             &loaded,
@@ -2604,6 +2898,8 @@ impl AssignmentStore {
                 byte_total,
                 passed: check.passed,
                 build_output,
+                source_violations: Some(source_violations),
+                build_violations: Some(build_violations),
                 extra: Default::default(),
             },
         )?;
@@ -2772,6 +3068,7 @@ impl AssignmentStore {
     /// this before admitting a queued finish, because a refusal spends the
     /// operation and a deliverable queued beside it should land first.
     fn evaluate_finish(
+        &self,
         loaded: &Loaded,
         m: &Mutation,
         id: &AssignmentId,
@@ -2920,12 +3217,15 @@ impl AssignmentStore {
             // can't carry a finish. Recorded filesystem violations count
             // too, whatever the bit beside them says.
             (Some(set), Some(check), _) => {
+                // The typed half, never a spelling: a writable prefix
+                // called `build-output/` produces source violations that
+                // start with exactly the build guard's old prefix. A
+                // check from before the split charges every violation
+                // here, which can fail a finish twice but can't pass one.
                 let mut problems: Vec<String> = check
-                    .violations
-                    .iter()
-                    .filter(|v| !v.starts_with("build-output"))
-                    .cloned()
-                    .collect();
+                    .source_violations
+                    .clone()
+                    .unwrap_or_else(|| check.violations.clone());
                 let mut lexical = set.violations(&check.paths, check.byte_total);
                 if let Some(build) = &view.facts.build_output {
                     for path in &check.paths {
@@ -2973,11 +3273,11 @@ impl AssignmentStore {
 
         // The build guard exists only where a dispatch declared build
         // trees, so an assignment from before they existed finishes with
-        // exactly the guard list it always had. The check is a snapshot
-        // the current holder recorded, not a remeasurement: the door
-        // rejudges the record's numbers against the dispatch, the same
-        // way it reruns the lexical source half, and it doesn't walk a
-        // target tree under the lock on every finish.
+        // exactly the guard list it always had. The door rejudges the
+        // recorded check and then walks the trees again, because a bound
+        // a lane can satisfy by checking before it builds isn't a bound.
+        // The walk reads metadata only and check-writable already pays it
+        // under the same lock, so the finish pays it once more.
         if let Some(build) = &view.facts.build_output {
             match (current_check, stale_check) {
                 (None, None) => {
@@ -3014,14 +3314,29 @@ impl AssignmentStore {
                     // With no source set there's no other guard to own a
                     // listed path, so a check that failed for one can't
                     // slip past both guards.
-                    let mut problems: Vec<String> = check
-                        .violations
-                        .iter()
-                        .filter(|v| {
-                            v.starts_with("build-output") || view.facts.writable_set.is_none()
-                        })
-                        .cloned()
-                        .collect();
+                    let mut problems: Vec<String> = match &check.build_violations {
+                        Some(typed) => {
+                            let mut problems = typed.clone();
+                            if view.facts.writable_set.is_none() {
+                                problems.extend(check.source_violations.iter().flatten().cloned());
+                            }
+                            problems
+                        }
+                        // A check from before the typed split: the colon is
+                        // what separates the guard's own lines from a path
+                        // that merely starts with the same words, and the
+                        // source guard already charged every violation.
+                        None => check
+                            .violations
+                            .iter()
+                            .filter(|v| {
+                                v.starts_with("build-output:")
+                                    || v.starts_with("build-output-over-bound:")
+                                    || view.facts.writable_set.is_none()
+                            })
+                            .cloned()
+                            .collect(),
+                    };
                     for problem in build.check_problems(check.build_output.as_ref()) {
                         let named = if problem.starts_with("build-output") {
                             problem
@@ -3032,11 +3347,24 @@ impl AssignmentStore {
                             problems.push(named);
                         }
                     }
+                    // The recorded numbers prove the holder checked; the
+                    // fresh walk proves the trees the finish leaves behind
+                    // are still inside the bound. A tree that ballooned,
+                    // reappeared, or turned into a link after the check
+                    // fails here by its current name.
+                    let work_root = self.work_root();
+                    let canonical = work_root
+                        .canonicalize()
+                        .unwrap_or_else(|_| work_root.clone());
+                    let (fresh, fresh_problems) = measure_build_output(&canonical, build);
+                    for problem in fresh_problems {
+                        let named = format!("{problem} (rewalked at the finish door)");
+                        if !problems.iter().any(|p| problem.starts_with(p.as_str())) {
+                            problems.push(named);
+                        }
+                    }
                     if problems.is_empty() {
-                        let measured = check
-                            .build_output
-                            .as_ref()
-                            .expect("no problems means measured");
+                        let measured = &fresh;
                         let notes: Vec<&str> = measured
                             .directories
                             .iter()
@@ -3169,7 +3497,7 @@ impl AssignmentStore {
         }
         let view = Self::view_of(&loaded, id)?;
         Self::expect_uncontested(&view)?;
-        let (refusals, guards) = Self::evaluate_finish(&loaded, m, id, &view, &request);
+        let (refusals, guards) = self.evaluate_finish(&loaded, m, id, &view, &request);
         let accepted = refusals.is_empty();
         let event = self.admit(
             &loaded,
@@ -3346,6 +3674,7 @@ fn intent_extra_problem(intent: &OfflineIntent) -> Option<String> {
         "epoch",
         "claim_generation",
         "sequence",
+        "causal_predecessors",
         "actor",
         "recorded_at",
         "transition_table_hash",
@@ -3545,7 +3874,7 @@ impl AssignmentStore {
                 let fingerprint = action_fingerprint(&m, id, &intent.action);
                 if Self::prior(&loaded, &m, &fingerprint)?.is_none() {
                     let view = Self::view_of(&loaded, id)?;
-                    let (refusals, _) = Self::evaluate_finish(&loaded, &m, id, &view, request);
+                    let (refusals, _) = self.evaluate_finish(&loaded, &m, id, &view, request);
                     if !refusals.is_empty() {
                         return Ok(FlushAttempt::Deferred);
                     }
@@ -3603,10 +3932,24 @@ impl AssignmentStore {
     /// a person would need to retry them.
     pub fn outbox_flush(&self) -> Result<FlushReport> {
         let _lock = self.lock()?;
-        let loaded = self.load_mutable()?;
         let mut report = FlushReport::default();
         let (intents, problems) = self.read_outbox();
         report.kept.extend(problems);
+        // An unreadable journal fences admission, not the report: every
+        // intent stays queued with its payload and the reason named,
+        // because a conflict event recorded around an unseen claim would
+        // spend operations nobody can judge yet.
+        let repaired = self.load_repaired()?;
+        if let Some(first) = repaired.unreadable.first() {
+            for (_, intent) in &intents {
+                report.kept.push(format!(
+                    "{} stays queued while the journal holds an event this mb can't read ({}: {})",
+                    intent.op_id, first.name, first.detail
+                ));
+            }
+            return Ok(report);
+        }
+        let loaded = self.load_mutable()?;
         let mut pending: Vec<(PathBuf, OfflineIntent, Option<AssignmentError>)> = Vec::new();
         for (path, intent) in intents {
             if matches!(intent.action, OfflineAction::Claim { .. }) {
@@ -3699,12 +4042,25 @@ impl AssignmentStore {
                 }
                 continue;
             };
+            // A growing record the fence superseded keeps its payload: a
+            // resolution moves the generation under evidence both lanes
+            // queued in good faith, and turning that into an offline
+            // conflict would delete the only copy. State moves still
+            // record their refusal, because the journal can say all of it.
+            let growing_intent = matches!(
+                intent.action,
+                OfflineAction::Evidence(_)
+                    | OfflineAction::Deliverable(_)
+                    | OfflineAction::DeliverableHead { .. }
+                    | OfflineAction::Message(_)
+            );
             if matches!(
                 &error,
                 AssignmentError::Conflict { name, .. }
                     if name == "missing-deliverable"
                         || name == "missing-dependency"
                         || name == "merge-claim-conflict"
+                        || (growing_intent && name == "stale-generation")
             ) {
                 report.kept.push(format!(
                     "{} didn't revalidate yet ({error}), so it stays queued until that settles",
@@ -3769,13 +4125,22 @@ enum FlushAttempt {
 
 /// Digest of one allocation directory: its own identity, then every entry
 /// in sorted order with its type, identity, and contents. Symlinks record
-/// their target and aren't followed, and anything that isn't a file,
-/// directory, or symlink keeps the allocation, because opening a FIFO
-/// would hang the plan. Reading contents under the store lock is the price
-/// of a plan hash that actually covers the data it planned over.
+/// their target and aren't followed, a directory reached twice is a loop
+/// the plan won't chase, and anything that isn't a file, directory, or
+/// symlink keeps the allocation, because opening a FIFO would hang the
+/// plan.
+///
+/// The work is bounded, which a real allocation taught us the hard way: a
+/// 1 TiB sparse file among 22,506 honest ones made `recycle-plan` read
+/// zeros for over six minutes, under the store lock, before it ever
+/// reached the FIFO that would have kept the tree anyway. So the walk
+/// classifies every entry before it reads any of them, hashes a file's
+/// allocated extents rather than its apparent size where the filesystem
+/// can name them, and keeps the allocation by name once the entry or byte
+/// budget runs out instead of taking unbounded time to prove a plan.
 fn allocation_digest(dir: &Path) -> std::result::Result<String, String> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
+    const MAX_ENTRIES: usize = 1_000_000;
+    const MAX_CONTENT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
     fn identity(meta: &fs::Metadata) -> String {
         #[cfg(unix)]
         {
@@ -3788,23 +4153,40 @@ fn allocation_digest(dir: &Path) -> std::result::Result<String, String> {
             String::new()
         }
     }
-    let mut lines = Vec::new();
     let root_meta = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
-    lines.push(format!("dir . {}", identity(&root_meta)));
-    let mut stack = vec![dir.to_path_buf()];
     let mut found: Vec<PathBuf> = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    let mut visited_dirs: std::collections::BTreeSet<String> =
+        [identity(&root_meta)].into_iter().collect();
     while let Some(current) = stack.pop() {
         let entries = fs::read_dir(&current).map_err(|e| format!("{}: {e}", current.display()))?;
         for entry in entries {
             let entry = entry.map_err(|e| e.to_string())?;
             let path = entry.path();
+            // DirEntry's type doesn't follow links, so a symlink loop
+            // records one line here and the walk never descends into it.
             if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+                if !identity(&meta).is_empty() && !visited_dirs.insert(identity(&meta)) {
+                    return Err(format!(
+                        "{} is a directory the walk already reached, so a loop or a bind mount sits inside the allocation and the plan won't chase it",
+                        path.strip_prefix(dir).unwrap_or(&path).display()
+                    ));
+                }
                 stack.push(path.clone());
             }
             found.push(path);
+            if found.len() > MAX_ENTRIES {
+                return Err(format!(
+                    "the allocation holds more than {MAX_ENTRIES} entries, so the plan keeps it by name rather than hashing without bound under the store lock"
+                ));
+            }
         }
     }
     found.sort();
+    // Classify everything before reading anything, so a FIFO or a socket
+    // keeps the tree promptly instead of after the largest file.
+    let mut classified: Vec<(PathBuf, String, fs::Metadata)> = Vec::with_capacity(found.len());
     for path in found {
         let relative = path
             .strip_prefix(dir)
@@ -3812,45 +4194,121 @@ fn allocation_digest(dir: &Path) -> std::result::Result<String, String> {
             .display()
             .to_string();
         let meta = fs::symlink_metadata(&path).map_err(|e| format!("{relative}: {e}"))?;
-        if meta.file_type().is_symlink() {
-            let target = fs::read_link(&path).map_err(|e| format!("{relative}: {e}"))?;
-            lines.push(format!(
-                "symlink {relative} {} -> {}",
-                identity(&meta),
-                target.display()
-            ));
-        } else if meta.is_dir() {
-            lines.push(format!("dir {relative} {}", identity(&meta)));
-        } else if meta.is_file() {
-            let mut file = fs::File::open(&path).map_err(|e| format!("{relative}: {e}"))?;
-            let mut hasher = Sha256::new();
-            let mut buffer = [0u8; 8192];
-            loop {
-                let read = file
-                    .read(&mut buffer)
-                    .map_err(|e| format!("{relative}: {e}"))?;
-                if read == 0 {
-                    break;
-                }
-                hasher.update(&buffer[..read]);
-            }
-            let hash: String = hasher
-                .finalize()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            lines.push(format!(
-                "file {relative} {} {} {hash}",
-                identity(&meta),
-                meta.len()
-            ));
-        } else {
+        if !meta.file_type().is_symlink() && !meta.is_dir() && !meta.is_file() {
             return Err(format!(
                 "{relative} isn't a file, directory, or symlink, so the plan can't cover it"
             ));
         }
+        classified.push((path, relative, meta));
+    }
+    let mut lines = vec![format!("dir . {}", identity(&root_meta))];
+    let mut budget = MAX_CONTENT_BYTES;
+    for (path, relative, meta) in &classified {
+        if meta.file_type().is_symlink() {
+            let target = fs::read_link(path).map_err(|e| format!("{relative}: {e}"))?;
+            lines.push(format!(
+                "symlink {relative} {} -> {}",
+                identity(meta),
+                target.display()
+            ));
+        } else if meta.is_dir() {
+            lines.push(format!("dir {relative} {}", identity(meta)));
+        } else {
+            let hash = hash_file_contents(path, meta.len(), &mut budget)
+                .map_err(|e| format!("{relative}: {e}"))?;
+            lines.push(format!(
+                "file {relative} {} {} {hash}",
+                identity(meta),
+                meta.len()
+            ));
+        }
     }
     Ok(sha256_hex(lines.join("\n").as_bytes()))
+}
+
+/// One file's contents, hashed over the bytes the disk actually holds.
+/// `SEEK_DATA`/`SEEK_HOLE` name the allocated extents on Unix, and the
+/// offsets ride in the hash beside the bytes, so a sparse file costs its
+/// real data and a hole can't move without changing the digest. A
+/// filesystem that won't name extents gets the plain read, still under
+/// the caller's budget, which is checked before any read starts.
+fn hash_file_contents(
+    path: &Path,
+    len: u64,
+    budget: &mut u64,
+) -> std::result::Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let extents = data_extents(&file, len).unwrap_or_else(|| vec![(0, len)]);
+    let total: u64 = extents.iter().map(|(start, end)| end - start).sum();
+    if total > *budget {
+        return Err(
+            "its contents would take the plan past its content budget, so the allocation is kept by name rather than hashed without bound under the store lock".to_string(),
+        );
+    }
+    *budget -= total;
+    let mut hasher = Sha256::new();
+    hasher.update(len.to_le_bytes());
+    let mut buffer = [0u8; 65_536];
+    for (start, end) in extents {
+        hasher.update(start.to_le_bytes());
+        hasher.update(end.to_le_bytes());
+        file.seek(SeekFrom::Start(start))
+            .map_err(|e| e.to_string())?;
+        let mut left = end - start;
+        while left > 0 {
+            let want = left.min(buffer.len() as u64) as usize;
+            let read = file.read(&mut buffer[..want]).map_err(|e| e.to_string())?;
+            if read == 0 {
+                return Err("it shrank while the plan was hashing it".into());
+            }
+            hasher.update(&buffer[..read]);
+            left -= read as u64;
+        }
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+#[cfg(unix)]
+fn data_extents(file: &fs::File, len: u64) -> Option<Vec<(u64, u64)>> {
+    use std::os::unix::io::AsRawFd;
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let mut extents = Vec::new();
+    let mut offset: i64 = 0;
+    let len_i64 = i64::try_from(len).ok()?;
+    while offset < len_i64 {
+        // SAFETY: the fd belongs to the open file, and lseek with
+        // SEEK_DATA/SEEK_HOLE only reports positions.
+        let data = unsafe { libc::lseek(file.as_raw_fd(), offset, libc::SEEK_DATA) };
+        if data < 0 {
+            // ENXIO means no data from here on; anything else means this
+            // filesystem won't name extents and the caller reads plainly.
+            return if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) {
+                Some(extents)
+            } else {
+                None
+            };
+        }
+        let hole = unsafe { libc::lseek(file.as_raw_fd(), data, libc::SEEK_HOLE) };
+        if hole <= data {
+            return None;
+        }
+        extents.push((data as u64, (hole.min(len_i64)) as u64));
+        offset = hole;
+    }
+    Some(extents)
+}
+
+#[cfg(not(unix))]
+fn data_extents(_file: &fs::File, _len: u64) -> Option<Vec<(u64, u64)>> {
+    None
 }
 
 impl AssignmentStore {
@@ -3872,8 +4330,23 @@ impl AssignmentStore {
                 MarkerState::Unknown,
             );
         };
-        let path = root.join(allocation.as_str());
+        // A symlinked scratch root plans the place it actually names, so
+        // a coordinator approves what would really go away.
+        let shown_root =
+            if fs::symlink_metadata(&root).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                root.canonicalize().unwrap_or_else(|_| root.clone())
+            } else {
+                root.clone()
+            };
+        let path = shown_root.join(allocation.as_str());
         let mut problems = Vec::new();
+        if let Some(owned) = self.scratch_overlap(&root) {
+            problems.push(format!(
+                "the configured scratch root {} overlaps {owned}, which the store itself owns, so nothing under it is recyclable however its marker reads",
+                root.display()
+            ));
+            return (Some(path), problems, None, MarkerState::Unknown);
+        }
         match fs::symlink_metadata(&path) {
             Err(_) => problems.push(format!("{} doesn't exist", path.display())),
             Ok(meta) if meta.file_type().is_symlink() => problems.push(format!(
@@ -3997,7 +4470,16 @@ impl AssignmentStore {
                             walk.measurement.allocated_bytes
                         ),
                         "kept bytes stay in counters and doctor until eviction, and they aren't offered to another assignment".into(),
-                    ],
+                    ]
+                    .into_iter()
+                    .chain(walk.uncoverable.iter().cloned())
+                    .chain(
+                        (view.facts.retention == Retention::Pinned).then(|| {
+                            "pinned: quarantined with its holder alarmed, never salvaged or deleted"
+                                .into()
+                        }),
+                    )
+                    .collect(),
                 )
             } else {
                 ("keep".to_owned(), false, problems)
@@ -4017,6 +4499,16 @@ impl AssignmentStore {
                 "pinned: quarantined with its holder alarmed, never salvaged or deleted".into(),
             );
         }
+        if !view
+            .prepared_build_directories
+            .iter()
+            .any(|p| p == declared)
+        {
+            problems.push(format!(
+                "{} wasn't recorded as prepared by this store at dispatch or reopening; a tree that already held bytes was bound and never claimed, and a marker planted afterwards from committed config values isn't ownership, so shared or unsure data is kept",
+                dir.display()
+            ));
+        }
         if !has_own_build_marker(&dir, &loaded.config, &view.assignment_id, declared) {
             problems.push(format!(
                 "{} has no marker for this store's {}/{declared}; a tree that already held bytes at dispatch was bound and never claimed, and shared or unsure data is kept",
@@ -4035,8 +4527,12 @@ impl AssignmentStore {
                 if !path_within(path, declared) && !path_within(declared, path) {
                     continue;
                 }
-                let releasable = matches!(other.state, State::Finished | State::Closed)
+                // Abandoned or released sharers hold no claim on the tree;
+                // blocking deletion on them forever helped nobody, since
+                // their own bound might be the smaller one.
+                let releasable = (matches!(other.state, State::Finished | State::Closed)
                     && other.harvested()
+                    || matches!(other.state, State::Abandoned | State::Released))
                     && other.facts.retention != Retention::Pinned
                     && !other.build_output_kept.iter().any(|d| d.path == path);
                 if !releasable {
@@ -4498,6 +4994,73 @@ impl AssignmentStore {
                 conflicts.push(conflict);
             }
         }
+        // Cross-assignment invariants aren't per-assignment facts, so a
+        // merge of disjoint assignments can still break them while every
+        // view folds cleanly on its own. Doctor names them here, where
+        // the config's lane exemptions are known; a healthy store holding
+        // two live assignments on one lane was the worst of these.
+        let mut by_lane: BTreeMap<(String, String), Vec<&AssignmentView>> = BTreeMap::new();
+        for view in loaded.folded.assignments.values() {
+            if !view.state.is_live() {
+                continue;
+            }
+            if let Some(holder) = view.active_claim().and_then(|c| c.holder.as_ref()) {
+                let exempt = loaded
+                    .config
+                    .lane_exemptions
+                    .iter()
+                    .any(|e| e.registry == holder.registry && e.lane == holder.lane);
+                if !exempt {
+                    by_lane
+                        .entry((
+                            holder.registry.as_str().to_owned(),
+                            holder.lane.as_str().to_owned(),
+                        ))
+                        .or_default()
+                        .push(view);
+                }
+            }
+            if view.active_claim().is_some() {
+                let unclosed: Vec<String> = view
+                    .dependencies
+                    .iter()
+                    .filter(|blocker| {
+                        !loaded
+                            .folded
+                            .get(blocker)
+                            .is_some_and(|b| b.state == State::Closed)
+                    })
+                    .map(|b| b.to_string())
+                    .collect();
+                if !unclosed.is_empty() {
+                    let mut conflict = Conflict::new(
+                        "claimed-with-unclosed-dependency",
+                        ConflictCategory::Claim,
+                        format!("{} is claimed and {} while {} isn't closed, so live work is waiting on a blocker its claim never saw; a coordinator releases the claim, removes the edge, or closes the blocker", view.assignment_id, view.state, unclosed.join(", ")),
+                    )
+                    .held_by(view.active_claim().and_then(|c| c.holder.as_ref()).map(Actor::label).unwrap_or_default());
+                    conflict.assignment_id = Some(view.assignment_id.clone());
+                    conflicts.push(conflict);
+                }
+            }
+        }
+        for ((registry, lane), views) in by_lane {
+            if views.len() > 1 {
+                let named = views
+                    .iter()
+                    .map(|v| v.assignment_id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let mut conflict = Conflict::new(
+                    "lane-double-occupancy",
+                    ConflictCategory::Claim,
+                    format!("lane {registry}/{lane} holds {} live assignments ({named}), and one active assignment per lane is the default unless config declares a coordinator or standing exemption; a coordinator releases all but one", views.len()),
+                )
+                .held_by(format!("{registry}/{lane}"));
+                conflict.assignment_id = Some(views[0].assignment_id.clone());
+                conflicts.push(conflict);
+            }
+        }
         conflicts
     }
 
@@ -4686,12 +5249,23 @@ impl AssignmentStore {
                 .values()
                 .filter(|v| v.merge_conflict.is_some())
                 .count(),
-            merge_resolutions: loaded
-                .folded
-                .events
-                .iter()
-                .filter(|e| matches!(e.event, EventKind::MergeConflictResolved { .. }))
-                .count() as u64,
+            merge_resolutions: {
+                let standing: std::collections::BTreeSet<&EventId> = loaded
+                    .folded
+                    .assignments
+                    .values()
+                    .flat_map(|v| v.history.iter())
+                    .collect();
+                loaded
+                    .folded
+                    .events
+                    .iter()
+                    .filter(|e| {
+                        matches!(e.event, EventKind::MergeConflictResolved { .. })
+                            && standing.contains(&e.event_id)
+                    })
+                    .count() as u64
+            },
             outbox_queued: json_files(&self.root().join("outbox")).len(),
             build_output: Self::build_output_summaries(&loaded),
             unavailable: vec![

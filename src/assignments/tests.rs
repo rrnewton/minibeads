@@ -981,6 +981,16 @@ fn law13_partial_failure_leaves_a_readable_store_and_the_outbox_survives() {
     let report = f.store.outbox_flush().unwrap();
     assert_eq!(report.kept.len(), 1);
     assert_eq!(f.store.outbox_list().unwrap().len(), 1);
+    // The torn event fences every mutation until a person settles it,
+    // because this mb can't know whether a claim sits inside it and it
+    // won't reuse the sequence it spent. Reads and the queued intent
+    // above stayed available the whole time.
+    error_named(
+        f.store
+            .create(&f.m(coord(), 31), Some(id("ghost")), f.facts()),
+        "unreadable-event",
+    );
+    fs::remove_file(f.store.root().join("records/a/events/evt-torn.json")).unwrap();
     f.dispatch("ghost");
     f.store
         .claim(&f.m(worker2(), 31), &id("ghost"), 3_600)
@@ -5143,11 +5153,12 @@ fn recycle_safety_covers_live_pinned_changed_and_shared_claims() {
     f.store
         .abandon(&f.m(coord(), 55), &id("b"), "not needed")
         .unwrap();
-    // Abandoning doesn't collect anything, so b's claim on the tree
-    // still stands: nobody collected its outputs.
+    // Abandoning is the coordinator saying b needs nothing from the
+    // tree, so it doesn't block deletion forever — a sharer whose own
+    // bound was the smaller one couldn't have finished its way out.
     assert_eq!(
         f.store.recycle_plan(&id("a")).unwrap().build_output[0].action,
-        "keep"
+        "remove"
     );
 
     // A changed tree refuses a hash read earlier, and a tampered marker
@@ -5377,4 +5388,1280 @@ fn a_build_only_check_that_failed_for_a_listed_path_stays_shut() {
         .work_root()
         .join("json-target/.mb-assignment-build-output.json")
         .is_file());
+}
+
+// Cold delta must-fix regressions (#3402). The merge cases below are the
+// shapes the review probed against the real binary: offset sequences, a
+// loser's coordinator verbs, and resolutions that disagree with each other.
+
+fn settle(f: &Fixture, op: &str, name: &str, winner: &str, seconds: i64) -> AssignmentView {
+    f.store
+        .resolve_merge(
+            &manual(op, coord(), seconds),
+            &id(name),
+            &OpId::parse(winner).unwrap(),
+            3_600,
+            "settled by the coordinator",
+        )
+        .unwrap()
+}
+
+#[test]
+fn offset_competing_claims_freeze_whichever_machine_did_more_work() {
+    // Sequence is store-global, so one unrelated dispatch before claiming
+    // used to escape the freeze entirely and hand authority to whichever
+    // machine had done less other work. Both mirrors freeze now, because
+    // the claims compete for one generation.
+    for offset_first in [false, true] {
+        let f = Fixture::new();
+        f.dispatch("a");
+        let g = clone_store(&f);
+        if offset_first {
+            f.store
+                .create(
+                    &manual("unrel-f", coord(), 15),
+                    Some(id("unrel")),
+                    f.facts(),
+                )
+                .unwrap();
+        } else {
+            g.store
+                .create(
+                    &manual("unrel-g", coord(), 15),
+                    Some(id("unrel")),
+                    g.facts(),
+                )
+                .unwrap();
+        }
+        f.store
+            .claim(&manual("claim-f", worker(), 20), &id("a"), 3_600)
+            .unwrap();
+        g.store
+            .claim(&manual("claim-g", worker2(), 20), &id("a"), 3_600)
+            .unwrap();
+        g.store
+            .add_evidence(
+                &manualg("ev-g", worker2(), 30, 1),
+                &id("a"),
+                note("e-g", "note", "g"),
+            )
+            .unwrap();
+        merge_records(&g, &f);
+
+        let view = f.store.show(&id("a")).unwrap();
+        assert_eq!(view.state, State::Queued, "offset_first={offset_first}");
+        assert!(view.active_claim().is_none());
+        let merge = view.merge_conflict.as_ref().expect("the freeze must stand");
+        assert_eq!(merge.claim_generation, ClaimGeneration(1));
+        assert_eq!(merge.contenders.len(), 2);
+        assert!(f.store.doctor(at(60)).unwrap().needs_attention());
+        error_named(
+            f.store
+                .claim(&manual("claim-third", actor("w3", "d3"), 40), &id("a"), 60),
+            "merge-claim-conflict",
+        );
+        // The coordinator verb the review found missing works here.
+        let view = settle(&f, "resolve-a", "a", "claim-g", 50);
+        assert_eq!(holder_lane(&view).as_deref(), Some("w2"));
+        assert_eq!(view.evidence.len(), 1);
+        assert!(view.merge_conflict.is_none());
+    }
+
+    // Offset takeovers contend over their generation the same way, and
+    // the pre-merge holder stays on paper until a coordinator chooses.
+    let f = Fixture::new();
+    f.dispatch("a");
+    f.store
+        .claim(&manual("claim-a", worker(), 20), &id("a"), 60)
+        .unwrap();
+    let g = clone_store(&f);
+    g.store
+        .create(
+            &manual("unrel-g", coord(), 30),
+            Some(id("unrel")),
+            g.facts(),
+        )
+        .unwrap();
+    f.store
+        .takeover(
+            &manual("take-f", worker2(), 1_000),
+            &id("a"),
+            ClaimGeneration(1),
+            3_600,
+        )
+        .unwrap();
+    g.store
+        .takeover(
+            &manual("take-g", actor("w3", "d3"), 1_000),
+            &id("a"),
+            ClaimGeneration(1),
+            3_600,
+        )
+        .unwrap();
+    merge_records(&g, &f);
+    let view = f.store.show(&id("a")).unwrap();
+    assert_eq!(holder_lane(&view).as_deref(), Some("w1"));
+    assert_eq!(
+        view.merge_conflict.as_ref().unwrap().claim_generation,
+        ClaimGeneration(2)
+    );
+    assert_eq!(
+        holder_lane(&settle(&f, "resolve-a", "a", "take-g", 1_100)).as_deref(),
+        Some("w3")
+    );
+}
+
+#[test]
+fn a_resolution_replays_one_lineage_and_the_losers_verbs_stay_quarantined() {
+    // The winner finished while the other machine's coordinator abandoned
+    // the same work. Choosing the winner used to produce neither lineage:
+    // abandoned, with the winner's finish as the conflict.
+    let f = Fixture::new();
+    f.dispatch("a");
+    let g = clone_store(&f);
+    f.store
+        .claim(&manual("claim-f", worker(), 20), &id("a"), 3_600)
+        .unwrap();
+    f.store
+        .add_deliverable(
+            &manualg("deliv-f", worker(), 30, 1),
+            &id("a"),
+            deliverable_record("d1"),
+        )
+        .unwrap();
+    assert!(
+        f.store
+            .report_finished(
+                &manualg("finish-f", worker(), 40, 1),
+                &id("a"),
+                finish_request("d1")
+            )
+            .unwrap()
+            .accepted
+    );
+    g.store
+        .claim(&manual("claim-g", worker2(), 20), &id("a"), 3_600)
+        .unwrap();
+    g.store
+        .abandon(&manual("abandon-g", coord(), 30), &id("a"), "giving up")
+        .unwrap();
+    merge_records(&g, &f);
+    let view = settle(&f, "resolve-a", "a", "claim-f", 50);
+    assert_eq!(view.state, State::Finished);
+    assert!(view.finish.is_some());
+    assert!(conflict_names(&f).contains(&"merge-quarantined-event".to_owned()));
+    assert!(
+        !f.store.doctor(at(60)).unwrap().needs_attention(),
+        "a settled merge is history, not live trouble forever: {:?}",
+        f.store.doctor(at(60)).unwrap().conflicts
+    );
+    f.store
+        .close(&manual("close-a", coord(), 60), &id("a"), "accepted")
+        .unwrap();
+
+    // Both sides finished and closed, and the loser then reopened. The
+    // winner's closed first life stands.
+    let f = Fixture::new();
+    f.dispatch("a");
+    let g = clone_store(&f);
+    for (store, who, suffix) in [(&f, worker(), "f"), (&g, worker2(), "g")] {
+        store
+            .store
+            .claim(
+                &manual(&format!("claim-{suffix}"), who.clone(), 20),
+                &id("a"),
+                3_600,
+            )
+            .unwrap();
+        store
+            .store
+            .add_deliverable(
+                &manualg(&format!("deliv-{suffix}"), who.clone(), 30, 1),
+                &id("a"),
+                deliverable_record("d1"),
+            )
+            .unwrap();
+        assert!(
+            store
+                .store
+                .report_finished(
+                    &manualg(&format!("finish-{suffix}"), who, 40, 1),
+                    &id("a"),
+                    finish_request("d1"),
+                )
+                .unwrap()
+                .accepted
+        );
+        store
+            .store
+            .close(
+                &manual(&format!("close-{suffix}"), coord(), 45),
+                &id("a"),
+                "done",
+            )
+            .unwrap();
+    }
+    g.store
+        .reopen(&manual("reopen-g", coord(), 46), &id("a"), "again")
+        .unwrap();
+    merge_records(&g, &f);
+    let view = settle(&f, "resolve-a", "a", "claim-f", 50);
+    assert_eq!(view.state, State::Closed);
+    assert_eq!(view.epoch, Epoch(1));
+
+    // Dependency edits, a failed writable check, and a recycle from the
+    // losing side don't cross into a winner who's still working either.
+    let f = Fixture::new();
+    f.dispatch("x");
+    f.dispatch_with("a", |facts| {
+        facts.writable_set = Some(WritableSet {
+            prefixes: vec!["out".into()],
+            byte_bound: None,
+            lease_until: None,
+            extra: Default::default(),
+        });
+        facts.allocations = vec![AllocationId::parse("scratch-a").unwrap()];
+    });
+    let g = clone_store(&f);
+    f.store
+        .claim(&manual("claim-f", worker(), 20), &id("a"), 3_600)
+        .unwrap();
+    g.store
+        .claim(&manual("claim-g", worker2(), 20), &id("a"), 3_600)
+        .unwrap();
+    g.store
+        .dep_add(&manual("dep-g", coord(), 25), &id("a"), &id("x"))
+        .unwrap();
+    let check = g
+        .store
+        .check_writable(
+            &manualg("check-g", worker2(), 26, 1),
+            &id("a"),
+            &g.work_root(),
+            vec!["out/ghost.txt".into()],
+        )
+        .unwrap();
+    assert!(!check.passed);
+    g.store
+        .dep_remove(&manual("undep-g", coord(), 27), &id("a"), &id("x"))
+        .unwrap();
+    g.store
+        .add_deliverable(
+            &manualg("deliv-g", worker2(), 30, 1),
+            &id("a"),
+            deliverable_record("d1"),
+        )
+        .unwrap();
+    // The check above failed, so the loser's finish needs an honest one
+    // before its recycle can run at all.
+    g.write_work("out/real.txt", "real");
+    assert!(
+        g.store
+            .check_writable(
+                &manualg("check-g2", worker2(), 31, 1),
+                &id("a"),
+                &g.work_root(),
+                vec!["out/real.txt".into()],
+            )
+            .unwrap()
+            .passed
+    );
+    assert!(
+        g.store
+            .report_finished(
+                &manualg("finish-g", worker2(), 32, 1),
+                &id("a"),
+                finish_request("d1")
+            )
+            .unwrap()
+            .accepted
+    );
+    g.store
+        .recycle(&manual("recycle-g", coord(), 33), &id("a"), None)
+        .unwrap();
+    g.store
+        .dep_add(&manual("dep-g2", coord(), 34), &id("a"), &id("x"))
+        .unwrap();
+    merge_records(&g, &f);
+    let view = settle(&f, "resolve-a", "a", "claim-f", 50);
+    assert_eq!(view.state, State::Working);
+    assert!(view.dependencies.is_empty(), "{:?}", view.dependencies);
+    assert!(
+        view.writable_check.is_none(),
+        "the loser's check isn't the winner's verdict"
+    );
+    assert!(view.finish.is_none());
+    assert!(view.recycled_allocations.is_empty());
+    // Growing records still stay, because evidence isn't authority.
+    assert!(view
+        .deliverable(&DeliverableId::parse("d1").unwrap())
+        .is_some());
+}
+
+#[test]
+fn competing_resolutions_keep_the_freeze_until_one_resolution_saw_both() {
+    let f = Fixture::new();
+    f.dispatch("a");
+    let g = clone_store(&f);
+    f.store
+        .claim(&manual("claim-f", worker(), 20), &id("a"), 3_600)
+        .unwrap();
+    f.store
+        .add_evidence(
+            &manualg("ev-f", worker(), 30, 1),
+            &id("a"),
+            note("e-f", "note", "f"),
+        )
+        .unwrap();
+    g.store
+        .claim(&manual("claim-g", worker2(), 20), &id("a"), 3_600)
+        .unwrap();
+    g.store
+        .add_evidence(
+            &manualg("ev-g", worker2(), 30, 1),
+            &id("a"),
+            note("e-g", "note", "g"),
+        )
+        .unwrap();
+    merge_records(&g, &f);
+    // Two coordinators settle the same merged store differently. The op
+    // names are chosen so a hash order would pick either one; neither name
+    // nor the unrelated dispatch offsetting one side gets a vote.
+    let h = clone_store(&f);
+    settle(&f, "resolve-f", "a", "claim-f", 50);
+    f.store
+        .set_state(
+            &manualg("state-f", worker(), 55, 2),
+            &id("a"),
+            State::ReadyReview,
+            "",
+        )
+        .unwrap();
+    f.store
+        .add_evidence(
+            &manualg("ev-post-f", worker(), 56, 2),
+            &id("a"),
+            note("e-post-f", "note", "f"),
+        )
+        .unwrap();
+    h.store
+        .create(
+            &manual("unrel-h", coord(), 45),
+            Some(id("unrel")),
+            h.facts(),
+        )
+        .unwrap();
+    settle(&h, "resolve-g4", "a", "claim-g", 50);
+    h.store
+        .set_state(
+            &manualg("state-g", worker2(), 55, 2),
+            &id("a"),
+            State::ReadyGate,
+            "",
+        )
+        .unwrap();
+    h.store
+        .add_evidence(
+            &manualg("ev-post-g", worker2(), 56, 2),
+            &id("a"),
+            note("e-post-g", "note", "g"),
+        )
+        .unwrap();
+    merge_records(&h, &f);
+
+    let view = f.store.show(&id("a")).unwrap();
+    assert_eq!(view.state, State::Queued, "neither resolution takes hold");
+    let merge = view
+        .merge_conflict
+        .as_ref()
+        .expect("the freeze stands one level up");
+    assert_eq!(merge.competing_resolutions.len(), 2);
+    assert!(conflict_names(&f).contains(&"competing-merge-resolutions".to_owned()));
+    error_named(
+        f.store.add_evidence(
+            &manualg("ev-late", worker(), 60, 2),
+            &id("a"),
+            note("e-late", "note", "x"),
+        ),
+        "merge-claim-conflict",
+    );
+
+    // A resolution that saw both ends it. Work written under either
+    // contested resolution stays quarantined beside the loser's, while
+    // every side's evidence stays evidence.
+    let view = settle(&f, "resolve-final", "a", "claim-g", 70);
+    assert_eq!(holder_lane(&view).as_deref(), Some("w2"));
+    assert_eq!(
+        view.state,
+        State::Working,
+        "no contested state move merged in"
+    );
+    assert_eq!(view.claim_generation(), ClaimGeneration(3));
+    let mut evidence: Vec<&str> = view
+        .evidence
+        .iter()
+        .map(|e| e.evidence_id.as_str())
+        .collect();
+    evidence.sort();
+    assert_eq!(evidence, ["e-f", "e-g", "e-post-f", "e-post-g"]);
+    assert!(view.merge_conflict.is_none());
+}
+
+#[test]
+fn a_journal_without_predecessors_freezes_by_generation_and_quarantines_what_it_cant_attribute() {
+    // Strip the causal field the way an older binary's journal reads, then
+    // reseal: the generation still names the contention, the winner's
+    // holder verbs still carry their holder, and the coordinator verb
+    // nobody can attribute quarantines instead of guessing a lineage.
+    let f = Fixture::new();
+    f.dispatch("a");
+    let g = clone_store(&f);
+    g.store
+        .create(
+            &manual("unrel-g", coord(), 15),
+            Some(id("unrel")),
+            g.facts(),
+        )
+        .unwrap();
+    f.store
+        .claim(&manual("claim-f", worker(), 20), &id("a"), 3_600)
+        .unwrap();
+    f.store
+        .add_deliverable(
+            &manualg("deliv-f", worker(), 30, 1),
+            &id("a"),
+            deliverable_record("d1"),
+        )
+        .unwrap();
+    assert!(
+        f.store
+            .report_finished(
+                &manualg("finish-f", worker(), 40, 1),
+                &id("a"),
+                finish_request("d1")
+            )
+            .unwrap()
+            .accepted
+    );
+    g.store
+        .claim(&manual("claim-g", worker2(), 20), &id("a"), 3_600)
+        .unwrap();
+    g.store
+        .abandon(&manual("abandon-g", coord(), 30), &id("a"), "giving up")
+        .unwrap();
+    merge_records(&g, &f);
+    fn strip(dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            if entry.path().is_dir() {
+                strip(&entry.path());
+            } else if entry.path().extension().is_some_and(|e| e == "json") {
+                let mut raw: serde_json::Value =
+                    serde_json::from_str(&fs::read_to_string(entry.path()).unwrap()).unwrap();
+                if raw
+                    .as_object_mut()
+                    .is_some_and(|m| m.remove("causal_predecessors").is_some())
+                {
+                    raw["hash"] = serde_json::json!(canonical_hash(&raw));
+                    fs::write(entry.path(), serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+                }
+            }
+        }
+    }
+    strip(&f.store.root().join("records"));
+    let view = f.store.show(&id("a")).unwrap();
+    assert_eq!(view.state, State::Queued);
+    assert!(view.merge_conflict.is_some());
+    let view = settle(&f, "resolve-a", "a", "claim-f", 50);
+    assert_eq!(view.state, State::Finished);
+    assert!(conflict_names(&f).contains(&"merge-quarantined-event".to_owned()));
+}
+
+#[test]
+fn real_git_conflict_markers_fence_mutations_until_a_person_resolves_them() {
+    // Op ids are human-chosen, so two machines both using `op-claim-a`
+    // write one filename with different contents and git conflicts over
+    // it for real. Reads stay available; nothing claims beside the
+    // markers, and no sequence gets reused around them.
+    let f = Fixture::new();
+    f.dispatch("a");
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=mb test",
+                "-c",
+                "user.email=mb@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(f.work_root())
+            .output()
+            .unwrap()
+    };
+    let ok = |args: &[&str]| {
+        let out = git(args);
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    ok(&["init", "-b", "main", "-q"]);
+    ok(&["add", ".minibeads"]);
+    ok(&["commit", "-q", "-m", "base"]);
+    ok(&["checkout", "-q", "-b", "side"]);
+    f.store
+        .claim(&manual("op-claim-a", worker(), 20), &id("a"), 3_600)
+        .unwrap();
+    ok(&["add", ".minibeads"]);
+    ok(&["commit", "-q", "-m", "side claim"]);
+    ok(&["checkout", "-q", "main"]);
+    f.store
+        .claim(&manual("op-claim-a", worker2(), 20), &id("a"), 3_600)
+        .unwrap();
+    ok(&["add", ".minibeads"]);
+    ok(&["commit", "-q", "-m", "main claim"]);
+    let merged = git(&["merge", "--no-edit", "side"]);
+    assert!(!merged.status.success(), "the merge must conflict for real");
+    let conflicted: Vec<PathBuf> = fs::read_dir(f.store.root().join("records/a/events"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| fs::read_to_string(p).is_ok_and(|t| t.contains("<<<<<<<")))
+        .collect();
+    assert_eq!(conflicted.len(), 1, "{conflicted:?}");
+
+    assert_eq!(f.store.show(&id("a")).unwrap().state, State::Queued);
+    assert!(conflict_names(&f).contains(&"unreadable-event".to_owned()));
+    assert!(f.store.doctor(at(60)).unwrap().needs_attention());
+    let error = error_named(
+        f.store
+            .claim(&manual("claim-third", actor("w3", "d3"), 40), &id("a"), 60),
+        "unreadable-event",
+    );
+    assert!(error.contains("no sequence gets reused"), "{error}");
+    error_named(
+        f.store
+            .create(&manual("dispatch-b", coord(), 41), Some(id("b")), f.facts()),
+        "unreadable-event",
+    );
+    // Queued intent stays queued with the reason named.
+    f.store
+        .outbox_queue(intent(
+            "op-queued",
+            "a",
+            worker(),
+            42,
+            Some(1),
+            OfflineAction::Evidence(note("e1", "note", "x")),
+        ))
+        .unwrap();
+    let report = f.store.outbox_flush().unwrap();
+    assert!(
+        report.admitted.is_empty() && report.kept.iter().any(|k| k.contains("can't read")),
+        "{report:?}"
+    );
+    assert_eq!(f.store.outbox_list().unwrap().len(), 1);
+
+    // Resolving the file by hand is the route out, and the next sequence
+    // counts the resolved claim rather than reusing its number.
+    ok(&["checkout", "--ours", ".minibeads"]);
+    let before = f
+        .store
+        .events(None)
+        .unwrap()
+        .iter()
+        .filter_map(|e| e.sequence)
+        .max()
+        .unwrap();
+    f.store
+        .create(&manual("dispatch-b", coord(), 43), Some(id("b")), f.facts())
+        .unwrap();
+    let after = f.store.events(Some(&id("b"))).unwrap()[0].sequence.unwrap();
+    assert!(after > before);
+}
+
+#[test]
+fn unknown_kinds_and_variants_from_a_newer_binary_fence_mutations_too() {
+    // The future-binary route to the same root: an event this mb can't
+    // represent may be a claim or a resolution, so it gets the schema-2
+    // treatment whatever level the unknown thing sits at.
+    for (kind, edit) in [("evidence-added", 0), ("evidence-added", 1), ("created", 2)] {
+        let f = Fixture::new();
+        f.working("a");
+        f.evidence("a", "e1", "honest");
+        edit_event_json(&f, "a", kind, true, |raw| match edit {
+            0 => raw["event"]["kind"] = serde_json::json!("parked"),
+            1 => raw["event"]["future_tag"] = future(1),
+            _ => raw["event"]["payload"]["facts"]["retention"] = serde_json::json!("forever"),
+        });
+        assert!(
+            f.store.doctor(at(60)).unwrap().needs_attention(),
+            "edit {edit}"
+        );
+        let error = f
+            .store
+            .create(&manual("dispatch-b", coord(), 50), Some(id("b")), f.facts())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("unreadable-event") || error.contains("unknown-field"),
+            "edit {edit}: {error}"
+        );
+    }
+    // Config markers name the route out instead of a bare serde error.
+    let f = Fixture::new();
+    fs::write(
+        f.store.root().join("config.json"),
+        "<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> side\n",
+    )
+    .unwrap();
+    let error = f.store.list().unwrap_err().to_string();
+    assert!(error.contains("resolve the config by hand"), "{error}");
+}
+
+#[test]
+fn a_merge_of_disjoint_assignments_still_names_lane_and_dependency_trouble() {
+    // One lane claiming a here and b there folds cleanly per assignment,
+    // which is exactly why doctor has to look across them.
+    let f = Fixture::new();
+    f.dispatch("a");
+    f.dispatch("b");
+    let g = clone_store(&f);
+    f.store
+        .claim(&manual("claim-a", worker(), 20), &id("a"), 3_600)
+        .unwrap();
+    g.store
+        .claim(&manual("claim-b", worker(), 20), &id("b"), 3_600)
+        .unwrap();
+    merge_records(&g, &f);
+    let doctor = f.store.doctor(at(60)).unwrap();
+    assert!(doctor.needs_attention());
+    assert!(
+        doctor
+            .conflicts
+            .iter()
+            .any(|c| c.name == "lane-double-occupancy" && c.detail.contains("a, b")),
+        "{:?}",
+        doctor.conflicts
+    );
+
+    // A dependency added on the other machine under a live claim is named
+    // the same way, rather than leaving a healthy doctor over it.
+    let f = Fixture::new();
+    f.dispatch("a");
+    f.dispatch("x");
+    let g = clone_store(&f);
+    f.store
+        .claim(&manual("claim-a", worker(), 20), &id("a"), 3_600)
+        .unwrap();
+    g.store
+        .dep_add(&manual("dep-g", coord(), 20), &id("a"), &id("x"))
+        .unwrap();
+    merge_records(&g, &f);
+    let doctor = f.store.doctor(at(60)).unwrap();
+    assert!(doctor.needs_attention());
+    assert!(
+        doctor
+            .conflicts
+            .iter()
+            .any(|c| c.name == "claimed-with-unclosed-dependency"),
+        "{:?}",
+        doctor.conflicts
+    );
+
+    // A contender for a frozen assignment doesn't get to claim other work
+    // in the meantime, since the resolution may hand it the frozen one.
+    let f = Fixture::new();
+    f.dispatch("a");
+    f.dispatch("b");
+    let g = clone_store(&f);
+    f.store
+        .claim(&manual("claim-f", worker(), 20), &id("a"), 3_600)
+        .unwrap();
+    g.store
+        .claim(&manual("claim-g", worker2(), 20), &id("a"), 3_600)
+        .unwrap();
+    merge_records(&g, &f);
+    error_named(
+        f.store
+            .claim(&manual("claim-b", worker(), 30), &id("b"), 60),
+        "claim-refused",
+    );
+    // And the freeze runs in reverse: no edge or child attaches over the
+    // quarantined history.
+    error_named(
+        f.store
+            .dep_add(&manual("dep-b", coord(), 31), &id("b"), &id("a")),
+        "merge-claim-conflict",
+    );
+    let mut child = f.facts();
+    child.parent = Some(id("a"));
+    error_named(
+        f.store
+            .create(&manual("dispatch-c", coord(), 32), Some(id("c")), child),
+        "merge-claim-conflict",
+    );
+}
+
+#[test]
+fn a_scratch_root_cant_name_the_journal_the_claims_or_human_issues() {
+    for root in [
+        "assignments/records",
+        "assignments/claims",
+        "assignments/outbox",
+        "assignments",
+        "issues",
+        "comments",
+        ".",
+        "..",
+        "assignments/scratch/../records",
+    ] {
+        let f = Fixture::bare();
+        error_named(
+            f.store
+                .init(init_request("p1", 0, Some(PathBuf::from(root)), Vec::new())),
+            "scratch-root-store",
+        );
+    }
+    // A symlink spelling resolves to where it lands, not where it sits.
+    #[cfg(unix)]
+    {
+        let f = Fixture::bare();
+        f.store
+            .init(init_request("p1", 0, None, Vec::new()))
+            .unwrap();
+        std::os::unix::fs::symlink(f.store.root().join("records"), f.work_root().join("link"))
+            .unwrap();
+        error_named(
+            f.store.init(init_request(
+                "p1",
+                1,
+                Some(f.work_root().join("link")),
+                Vec::new(),
+            )),
+            "scratch-root-store",
+        );
+    }
+    // The portable root stays legal, because it overlaps none of it.
+    let f = Fixture::bare();
+    f.store
+        .init(init_request(
+            "p1",
+            0,
+            Some(PathBuf::from("assignments/scratch")),
+            vec![lane_exemption(
+                "test-registry",
+                "coord",
+                ExemptionKind::Coordinator,
+            )],
+        ))
+        .unwrap();
+    f.dispatch_allocated("a", &["scratch-a"]);
+
+    // A hand-edited config bypasses init, so prepare and the plan judge
+    // the root again: no allocation is created in the journal, and an
+    // existing one plans as a keep however its marker reads.
+    let f = Fixture::new();
+    f.dispatch_allocated("a", &["scratch-a"]);
+    f.store.claim(&f.m(worker(), 20), &id("a"), 3_600).unwrap();
+    f.completed("a", "d1");
+    let config_path = f.store.root().join("config.json");
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    raw["scratch_root"] = serde_json::json!("assignments/records");
+    fs::write(&config_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+    let mut facts = f.facts();
+    facts.allocations = vec![AllocationId::parse("victim").unwrap()];
+    error_named(
+        f.store.create(&f.m(coord(), 30), Some(id("b")), facts),
+        "scratch-root-store",
+    );
+    assert!(!f.store.root().join("records/victim").exists());
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    assert!(!plan.safe);
+    assert_eq!(plan.entries[0].action, "keep");
+    assert!(
+        plan.entries[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("overlaps")),
+        "{:?}",
+        plan.entries[0].reasons
+    );
+    let report = f.store.recycle(&f.m(coord(), 60), &id("a"), None).unwrap();
+    assert!(report.removed.is_empty());
+    assert!(f.store.show(&id("a")).is_ok(), "the record is still there");
+}
+
+#[test]
+fn long_decimals_in_unknown_fields_survive_their_own_hash() {
+    // Without float_roundtrip these sealed, wrote, and then failed their
+    // own check as altered-event-hash, with the next assignment reusing
+    // the sequence.
+    let f = Fixture::new();
+    let facts: serde_json::Value = serde_json::from_str(
+        r#"{"role":"worker","future":{"x":123456789.123456789,"y":0.1234567890123456789,"z":[987654321.987654321,1.7976931348623157e10],"big":9007199254740993}}"#,
+    )
+    .unwrap();
+    let view = f
+        .store
+        .create_from_json(&f.m(coord(), 10), Some(id("a")), facts)
+        .unwrap();
+    assert_eq!(
+        view.facts.extra["future"]["x"].to_string(),
+        "123456789.12345679"
+    );
+    assert_eq!(
+        f.store.show(&id("a")).unwrap().facts.extra["future"]["big"],
+        serde_json::json!(9007199254740993u64)
+    );
+    assert!(!conflict_names(&f).contains(&"altered-event-hash".to_owned()));
+    f.dispatch("b");
+    let sequences: Vec<u64> = f
+        .store
+        .events(None)
+        .unwrap()
+        .iter()
+        .filter_map(|e| e.sequence.map(|s| s.get()))
+        .collect();
+    assert_eq!(sequences, vec![1, 2], "no sequence gets reused");
+
+    // A correctly resealed event from another writer reads the same way,
+    // wherever the decimal sits.
+    f.store.claim(&f.m(worker(), 20), &id("a"), 3_600).unwrap();
+    f.evidence("a", "e1", "honest");
+    edit_event_json(&f, "a", "evidence-added", true, |raw| {
+        raw["event"]["payload"]["evidence"]["hint"] =
+            serde_json::from_str("123456789.123456789").unwrap();
+    });
+    assert_eq!(f.store.show(&id("a")).unwrap().evidence.len(), 1);
+    assert!(!conflict_names(&f).contains(&"altered-event-hash".to_owned()));
+
+    // Plurals and _id forms of the forbidden concepts don't sail through.
+    for key in [
+        "topic_keys",
+        "successor_id",
+        "successor_assignment_id",
+        "cache_donation",
+        "warm_pool",
+        "donated",
+        "reuse_request",
+    ] {
+        let facts = serde_json::json!({"role": "worker", "future": {key: 1}});
+        let error = f
+            .store
+            .create_from_json(&f.m(coord(), 30), Some(id("nope")), facts)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("forbidden key"), "{key}: {error}");
+    }
+}
+
+#[test]
+fn a_writable_prefix_spelled_build_output_cant_hide_its_own_failures() {
+    // The guards split violations by a string prefix, so a source prefix
+    // called `build-output/` produced failures the source guard filtered
+    // out and the build guard never owned. Typed halves end that.
+    let f = Fixture::new();
+    f.dispatch_with("a", |facts| {
+        facts.writable_set = Some(WritableSet {
+            prefixes: vec!["build-output".into()],
+            byte_bound: None,
+            lease_until: None,
+            extra: Default::default(),
+        });
+        facts.build_output = Some(BuildOutput {
+            directories: vec![BuildDirectory::new("target")],
+            byte_bound: 64 * 1024 * 1024,
+            extra: Default::default(),
+        });
+    });
+    f.claim_worker("a");
+    let check = f.check(worker(), "a", 25, &["build-output/ghost.txt"]);
+    assert!(!check.passed);
+    assert!(check
+        .source_violations
+        .as_ref()
+        .is_some_and(|v| !v.is_empty()));
+    assert_eq!(check.build_violations.as_deref(), Some(&[][..]));
+    let refused = f.finish_build("a");
+    assert!(!refused.accepted, "{}", refused.projection);
+    assert!(
+        refused
+            .refusals
+            .iter()
+            .any(|r| r.starts_with("writable-set:")),
+        "{:?}",
+        refused.refusals
+    );
+
+    #[cfg(unix)]
+    {
+        f.write_work("secret.txt", "secret");
+        fs::create_dir_all(f.work_root().join("build-output")).unwrap();
+        std::os::unix::fs::symlink(
+            f.work_root().join("secret.txt"),
+            f.work_root().join("build-output/link.txt"),
+        )
+        .unwrap();
+        assert!(
+            !f.check(worker(), "a", 26, &["build-output/link.txt"])
+                .passed
+        );
+        let refused = f.finish("a", "d1");
+        assert!(!refused.accepted, "{}", refused.projection);
+    }
+    f.write_work("build-output/real.txt", "real");
+    assert!(
+        f.check(worker(), "a", 27, &["build-output/real.txt"])
+            .passed
+    );
+    assert!(f.finish("a", "d1").accepted);
+}
+
+#[test]
+fn checking_before_building_doesnt_satisfy_the_bound() {
+    // The finish door rewalks, so the order a lane runs its commands in
+    // can't decide whether the bound holds.
+    let f = Fixture::new();
+    f.dispatch_build("a", &["target"], 100_000);
+    f.claim_worker("a");
+    assert!(f.check(worker(), "a", 25, &[]).passed);
+    f.write_bytes("target/big.bin", 1_000_000);
+    let refused = f.finish_build("a");
+    assert!(!refused.accepted, "{}", refused.projection);
+    assert!(
+        refused
+            .refusals
+            .iter()
+            .any(|r| r.contains("build-output-over-bound") && r.contains("rewalked")),
+        "{:?}",
+        refused.refusals
+    );
+    fs::remove_file(f.work_root().join("target/big.bin")).unwrap();
+    assert!(f.finish("a", "d1").accepted);
+
+    // A tree that was missing at the check and reappears over the bound
+    // fails the same way, rather than keeping its recorded zero.
+    let g = Fixture::new();
+    g.dispatch_build("a", &["target"], 100_000);
+    g.claim_worker("a");
+    fs::remove_dir_all(g.work_root().join("target")).unwrap();
+    assert!(g.check(worker(), "a", 25, &[]).passed);
+    g.write_bytes("target/big.bin", 1_000_000);
+    assert!(!g.finish_build("a").accepted);
+}
+
+#[test]
+fn a_tree_that_grows_during_the_walk_fails_the_check() {
+    // The seam between the two passes grows the tree at exactly the
+    // moment one pass would miss it: a file added after the listing, and
+    // a file grown after its stat.
+    let f = Fixture::new();
+    f.dispatch_build("a", &["target"], 64 * 1024 * 1024);
+    f.write_bytes("target/settled.bin", 10_000);
+    let root = f.work_root().canonicalize().unwrap();
+    for grow in [0, 1] {
+        let mut seen = std::collections::BTreeSet::new();
+        let work = f.work_root();
+        let walk =
+            super::build::walk_build_directory_between(&root, "target", &mut seen, &mut || {
+                if grow == 0 {
+                    fs::write(work.join("target/added.bin"), vec![7u8; 50_000]).unwrap();
+                } else {
+                    fs::write(work.join("target/settled.bin"), vec![7u8; 90_000]).unwrap();
+                }
+            });
+        assert!(
+            walk.problems
+                .iter()
+                .any(|p| p.contains("changed while it was being measured")),
+            "grow {grow}: {:?}",
+            walk.problems
+        );
+        assert!(walk.digest.is_none());
+    }
+    // The settled tree measures cleanly, and a hand-written absolute
+    // declaration never measures outside the worktree.
+    let mut seen = std::collections::BTreeSet::new();
+    assert!(
+        super::build::walk_build_directory(&root, "target", &mut seen)
+            .problems
+            .is_empty()
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    let outside = super::build::walk_build_directory(&root, "/etc", &mut seen);
+    assert!(!outside.problems.is_empty());
+    assert_eq!(outside.measurement.allocated_bytes, 0);
+}
+
+#[test]
+fn a_planted_marker_doesnt_turn_a_shared_cache_deletable() {
+    // The marker's binding hashes values that sit in the committed
+    // config, so presence alone was never ownership. The journal records
+    // what dispatch actually prepared, and recycling wants both.
+    let f = Fixture::new();
+    f.write_bytes("shared/debug/mb", 50_000);
+    f.dispatch_build("a", &["shared"], 64 * 1024 * 1024);
+    assert!(f
+        .store
+        .show(&id("a"))
+        .unwrap()
+        .prepared_build_directories
+        .is_empty());
+    f.claim_worker("a");
+    assert!(f.check(worker(), "a", 25, &[]).passed);
+    let marker = super::build::build_marker_value(&f.store.config().unwrap(), &id("a"), "shared");
+    fs::write(
+        f.work_root()
+            .join("shared/.mb-assignment-build-output.json"),
+        serde_json::to_string_pretty(&marker).unwrap(),
+    )
+    .unwrap();
+    assert!(f.finish_build("a").accepted);
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    assert_eq!(plan.build_output[0].action, "keep");
+    assert!(
+        plan.build_output[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("wasn't recorded as prepared")),
+        "{:?}",
+        plan.build_output[0].reasons
+    );
+    let report = f.store.recycle(&f.m(coord(), 60), &id("a"), None).unwrap();
+    assert!(report.build_output_removed.is_empty());
+    assert!(f.work_root().join("shared/debug/mb").is_file());
+
+    // Reopening doesn't launder the planted marker either.
+    let view = f
+        .store
+        .reopen(&f.m(coord(), 61), &id("a"), "again")
+        .unwrap();
+    assert!(view.prepared_build_directories.is_empty());
+
+    // A tree dispatch did prepare carries the record and still recycles,
+    // and .git is never a build tree in the first place.
+    let g = Fixture::new();
+    g.dispatch_build("a", &["target"], 64 * 1024 * 1024);
+    assert_eq!(
+        g.store.show(&id("a")).unwrap().prepared_build_directories,
+        ["target"]
+    );
+    let mut facts = g.facts();
+    facts.build_output = Some(BuildOutput {
+        directories: vec![BuildDirectory::new(".git/objects")],
+        byte_bound: 1_000_000,
+        extra: Default::default(),
+    });
+    error_named(
+        g.store.create(&g.m(coord(), 30), Some(id("b")), facts),
+        "build-output-store",
+    );
+}
+
+#[test]
+fn a_plan_covers_a_sparse_file_and_symlink_loops_without_chasing_either() {
+    // The real allocation that hung recycle-plan for over six minutes: a
+    // 1 TiB sparse file the digest read as zeros, beside symlink loops
+    // and a FIFO it never reached. Completing this test is the evidence;
+    // it carries no wall-clock budget.
+    let f = Fixture::new();
+    f.dispatch_allocated("a", &["scratch-a"]);
+    let dir = f.scratch.join("scratch-a");
+    let sparse = fs::File::create(dir.join("sparse")).unwrap();
+    sparse.set_len(1 << 40).unwrap();
+    drop(sparse);
+    fs::write(dir.join("honest.txt"), "work").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("loop2", dir.join("loop")).unwrap();
+        std::os::unix::fs::symlink("loop", dir.join("loop2")).unwrap();
+        std::os::unix::fs::symlink(".", dir.join("self")).unwrap();
+        std::os::unix::fs::symlink("nope", dir.join("broken")).unwrap();
+    }
+    f.store.claim(&f.m(worker(), 20), &id("a"), 3_600).unwrap();
+    f.completed("a", "d1");
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    assert!(plan.safe, "{plan:?}");
+    assert!(plan.entries[0].digest.is_some());
+
+    // Data written far into the hole moves the digest, because the plan
+    // hashes allocated extents with their offsets rather than the size.
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("sparse"))
+            .unwrap();
+        file.seek(SeekFrom::Start((1 << 39) + 4096)).unwrap();
+        file.write_all(b"far away").unwrap();
+    }
+    let moved = f.store.recycle_plan(&id("a")).unwrap();
+    assert_ne!(moved.plan_hash, plan.plan_hash);
+    let report = f
+        .store
+        .recycle(&f.m(coord(), 60), &id("a"), Some(&moved.plan_hash))
+        .unwrap();
+    assert_eq!(report.removed.len(), 1);
+    assert!(!dir.exists());
+
+    // A FIFO beside the sparse file keeps the tree promptly, because the
+    // walk classifies every entry before it reads any of them.
+    #[cfg(unix)]
+    {
+        let g = Fixture::new();
+        g.dispatch_allocated("a", &["scratch-a"]);
+        let dir = g.scratch.join("scratch-a");
+        fs::File::create(dir.join("a-sparse"))
+            .unwrap()
+            .set_len(1 << 40)
+            .unwrap();
+        let fifo =
+            std::ffi::CString::new(dir.join("z-pipe").to_string_lossy().into_owned()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        g.store.claim(&g.m(worker(), 20), &id("a"), 3_600).unwrap();
+        g.completed("a", "d1");
+        let plan = g.store.recycle_plan(&id("a")).unwrap();
+        assert_eq!(plan.entries[0].action, "keep");
+        assert!(
+            plan.entries[0].reasons.iter().any(|r| r.contains("z-pipe")),
+            "{:?}",
+            plan.entries[0].reasons
+        );
+    }
+}
+
+#[test]
+fn later_groups_only_contend_over_what_survived_the_first_resolution() {
+    // Both lineages take over to generation 2. Settling generation 1
+    // quarantines one takeover with its lineage, so the other doesn't
+    // freeze the assignment a second time over a claim that didn't stand.
+    let f = Fixture::new();
+    f.dispatch("a");
+    let g = clone_store(&f);
+    f.store
+        .claim(&manual("claim-f", worker(), 20), &id("a"), 60)
+        .unwrap();
+    g.store
+        .claim(&manual("claim-g", worker2(), 20), &id("a"), 60)
+        .unwrap();
+    f.store
+        .takeover(
+            &manual("take-f", actor("w3", "d3"), 1_000),
+            &id("a"),
+            ClaimGeneration(1),
+            3_600,
+        )
+        .unwrap();
+    g.store
+        .takeover(
+            &manual("take-g", actor("w4", "d4"), 1_000),
+            &id("a"),
+            ClaimGeneration(1),
+            3_600,
+        )
+        .unwrap();
+    f.store
+        .add_evidence(
+            &manualg("ev-f2", actor("w3", "d3"), 1_010, 2),
+            &id("a"),
+            note("e-f2", "note", "f"),
+        )
+        .unwrap();
+    g.store
+        .add_evidence(
+            &manualg("ev-g2", actor("w4", "d4"), 1_010, 2),
+            &id("a"),
+            note("e-g2", "note", "g"),
+        )
+        .unwrap();
+    merge_records(&g, &f);
+    let view = settle(&f, "resolve-a", "a", "claim-f", 1_100);
+    assert_eq!(holder_lane(&view).as_deref(), Some("w3"));
+    assert_eq!(view.claim_generation(), ClaimGeneration(3));
+    let mut evidence: Vec<&str> = view
+        .evidence
+        .iter()
+        .map(|e| e.evidence_id.as_str())
+        .collect();
+    evidence.sort();
+    assert_eq!(
+        evidence,
+        ["e-f2", "e-g2"],
+        "the loser's later evidence stays too"
+    );
+
+    // Two coordinators agreeing on one winner isn't a coin flip, and a
+    // fresh conflict after a clean resolution freezes again.
+    let f = Fixture::new();
+    f.dispatch("a");
+    let g = clone_store(&f);
+    f.store
+        .claim(&manual("claim-f", worker(), 20), &id("a"), 60)
+        .unwrap();
+    g.store
+        .claim(&manual("claim-g", worker2(), 20), &id("a"), 60)
+        .unwrap();
+    merge_records(&g, &f);
+    let h = clone_store(&f);
+    settle(&f, "resolve-f", "a", "claim-f", 50);
+    settle(&h, "resolve-h", "a", "claim-f", 50);
+    merge_records(&h, &f);
+    let view = f.store.show(&id("a")).unwrap();
+    assert_eq!(holder_lane(&view).as_deref(), Some("w1"));
+    assert!(view.merge_conflict.is_none());
+    assert!(conflict_names(&f).contains(&"duplicate-merge-resolution".to_owned()));
+    // The next mutation repairs the claim projection the merge left
+    // naming the other resolution, and then the settled merge is history.
+    f.store
+        .create(&manual("dispatch-z", coord(), 55), Some(id("z")), f.facts())
+        .unwrap();
+    assert!(
+        !f.store.doctor(at(60)).unwrap().needs_attention(),
+        "{:?}",
+        f.store.doctor(at(60)).unwrap().conflicts
+    );
+
+    let g = clone_store(&f);
+    f.store
+        .takeover(
+            &manual("take-f", worker2(), 10_000),
+            &id("a"),
+            ClaimGeneration(2),
+            3_600,
+        )
+        .unwrap();
+    g.store
+        .create(
+            &manual("unrel-g", coord(), 60),
+            Some(id("unrel")),
+            g.facts(),
+        )
+        .unwrap();
+    g.store
+        .takeover(
+            &manual("take-g", actor("w3", "d3"), 10_000),
+            &id("a"),
+            ClaimGeneration(2),
+            3_600,
+        )
+        .unwrap();
+    merge_records(&g, &f);
+    let view = f.store.show(&id("a")).unwrap();
+    assert_eq!(
+        holder_lane(&view).as_deref(),
+        Some("w1"),
+        "the second freeze holds the settled holder"
+    );
+    assert_eq!(
+        view.merge_conflict.as_ref().unwrap().claim_generation,
+        ClaimGeneration(3)
+    );
+    assert_eq!(
+        holder_lane(&settle(&f, "resolve-again", "a", "take-g", 10_100)).as_deref(),
+        Some("w3")
+    );
 }

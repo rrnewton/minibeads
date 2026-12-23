@@ -102,6 +102,62 @@ pub(super) fn walk_build_directory(
     declared: &str,
     seen: &mut BTreeSet<(u64, u64)>,
 ) -> BuildWalk {
+    walk_build_directory_between(root, declared, seen, &mut || {})
+}
+
+/// The walk, with a seam between its two passes so a test can grow the
+/// tree at exactly the moment a single pass would miss it.
+///
+/// One pass lists every directory and stats afterwards, so a file added
+/// mid-walk, or grown after its stat, passed a bound it had already
+/// broken. Two passes that must agree close that: the second listing sees
+/// the new entry and the second stat sees the new size. What they can't
+/// do is make the measurement atomic — a tree that changes after the
+/// second pass, or swaps a file for one with the same size, blocks, and
+/// timestamp, still reads as settled — and the README says so plainly
+/// instead of promising a settled tree nobody froze.
+pub(super) fn walk_build_directory_between(
+    root: &Path,
+    declared: &str,
+    seen: &mut BTreeSet<(u64, u64)>,
+    between: &mut dyn FnMut(),
+) -> BuildWalk {
+    if let Some(problem) = lexical_path_problem("build directory", declared, false) {
+        // Facts an older binary captured, or a resealed event, can name a
+        // tree the door would never have accepted. Joining an absolute
+        // path would measure outside the worktree as if it belonged here.
+        return BuildWalk {
+            measurement: measurement(declared, true),
+            problems: vec![format!("build-output: {problem}")],
+            digest: None,
+            uncoverable: Vec::new(),
+        };
+    }
+    let initial = seen.clone();
+    let mut first_seen = initial.clone();
+    let first = walk_build_directory_once(root, declared, &mut first_seen);
+    between();
+    let mut second_seen = initial;
+    let mut second = walk_build_directory_once(root, declared, &mut second_seen);
+    *seen = second_seen;
+    if first.measurement != second.measurement
+        || first.problems != second.problems
+        || first.uncoverable != second.uncoverable
+        || first.digest != second.digest
+    {
+        second.problems.push(format!(
+            "build-output: {declared} changed while it was being measured, so rerun the check on a settled tree rather than trusting either pass"
+        ));
+        second.digest = None;
+    }
+    second
+}
+
+fn walk_build_directory_once(
+    root: &Path,
+    declared: &str,
+    seen: &mut BTreeSet<(u64, u64)>,
+) -> BuildWalk {
     let dir = root.join(declared);
     let root_meta = match fs::symlink_metadata(&dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

@@ -1400,12 +1400,14 @@ enum AssignmentCommands {
     },
     /// Settle competing claims a merge brought in, as the coordinator.
     ///
-    /// Two machines claiming from one base merge into two claims at one
-    /// sequence, and neither takes hold: the assignment stays at its
-    /// pre-merge state, its later events stay quarantined, and no holder or
-    /// coordinator mutation moves it until this verb records a choice. The
-    /// chosen lineage then replays, growing records from either side stay,
-    /// and every token from before the merge is fenced at a fresh generation.
+    /// Two machines claiming from divergent lineages merge into claims
+    /// competing for one generation, and neither takes hold: the assignment
+    /// stays at its pre-merge state, its later events stay quarantined, and
+    /// no holder or coordinator mutation moves it until this verb records a
+    /// choice. Resolutions that disagree keep the freeze too, until one
+    /// resolution saw them both. The chosen lineage then replays, growing
+    /// records from either side stay, and every token from before the merge
+    /// is fenced at a fresh generation.
     /// `mb assignment conflicts` names the contenders and their operations.
     ///
     /// Example: mb assignment resolve-merge fix-parser --winner-op op-2 --op op-9 --reason 'w2 kept the work'
@@ -1789,8 +1791,8 @@ fn assignment_line(view: &assignments::AssignmentView) -> String {
     }
     if let Some(merge) = &view.merge_conflict {
         line.push_str(&format!(
-            " merge-claim-conflict=sequence-{}[{}]",
-            merge.sequence,
+            " merge-claim-conflict=generation-{}[{}]",
+            merge.claim_generation,
             merge
                 .contenders
                 .iter()

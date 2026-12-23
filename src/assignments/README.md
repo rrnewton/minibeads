@@ -72,9 +72,19 @@ resolves against the beads directory whenever an allocation is prepared,
 planned, or recycled, so it names `.minibeads/assignments/scratch` from every
 working directory and in every checkout rather than baking in one machine's
 home directory. An absolute root still means itself, and re-init treats both
-spellings the same way: a root the store lacks merges in, the same root
-spelled another way writes nothing, and a different one refuses as
-`scratch-root-conflict` with the config untouched. Markers and plan digests
+spellings the same way: a root the store lacks merges in, the same directory
+named absolutely, relatively, or through a link writes nothing, and a
+different one refuses as `scratch-root-conflict` with the config untouched.
+Nothing migrates the stored spelling itself, so moving a config from an
+absolute home path to the portable spelling still takes a hand edit.
+
+The root may not name anything the store itself owns, in either direction and
+however it's spelled. A relative root makes the dangerous names short —
+`assignments/records` put an allocation beside the journal, and recycling it
+deleted the record whole — so init, allocation preparation, and the recycle
+plan all resolve links and refuse overlap with the records, claims, outbox,
+config, human issues, comments, and the checkout's `.git`, whether the stored
+root arrived through the door or through a hand-edited config. Markers and plan digests
 only ever see the resolved path, so recycling is no weaker under a relative
 root. Allocating under the beads directory does put local work inside a
 checkout, though, so a repository store wants a `.gitignore` entry for the
@@ -112,8 +122,13 @@ fact of it. The plan digest covers the directory, its store-bound marker, and
 its contents, execution rechecks each directory just before removing it, and
 markers written before they named their store are honored only for allocations
 the journal already records — create won't adopt one. Reading contents happens
-under the store lock, so a very large scratch tree will hold claims up while
-it's hashed.
+under the store lock, so the plan's work is bounded on purpose: the walk never
+follows a link, classifies every entry before it reads any of them, hashes a
+file's allocated extents rather than its apparent size, and keeps an allocation
+by name once the entry or content budget runs out. A real allocation taught us
+that one, when a 1 TiB sparse file among honest work made a plan read zeros for
+over six minutes before it reached the FIFO that would have kept the tree
+anyway.
 
 Assignment commands never run core transaction recovery. A pending core
 journal refuses reads and mutations alike by name, which is what keeps
@@ -175,29 +190,45 @@ containment if a link appears later.
 A missing tree counts zero allocated bytes with a note that says the
 absence was recorded. It isn't a silent pass: the note rides in the journal,
 in the human check output, and in the finish guard's detail, so a finish
-over a deleted target says so. A tree that changes while it's being walked,
-or a directory the walk can't list, fails the check rather than recording a
-partial number. Over the bound, the refusal is `build-output-over-bound`
-with the measured total, each directory's bytes, and the bound, and the
-check exits 65 like any other refusal.
+over a deleted target says so. The walk runs twice and the passes must agree,
+because one pass lists every directory before it stats anything, and a file
+added mid-walk or grown after its stat passed a bound it had already broken.
+Two passes aren't an atomic snapshot: a tree that changes after the second
+one, or swaps a file for one with the same size, blocks, and timestamp, still
+reads as settled, and nothing here freezes a tree nobody locked. A directory
+the walk can't list fails the check rather than recording a partial number,
+and over the bound the refusal is `build-output-over-bound` with the measured
+total, each directory's bytes, and the bound, at exit 65.
+
+Allocated bytes alone leave holes worth naming. A sparse file passes at the
+blocks it spent, with its apparent claim beside them; a deleted file another
+process still holds open measures as nothing; and one inode declared by two
+assignments charges both in full, since hardlinks deduplicate inside one
+check rather than across assignments.
 
 The finish door requires a current-generation disk check whenever build
 trees are declared, and the `build_output` guard exists only then, so an
 older assignment finishes with exactly the guard list it always had. The
-door doesn't rewalk the tree. It rejudges the recorded measurement against
-the dispatch — same directories, same bound, a total that's the sum of its
-parts, inside the bound — the same way it reruns the lexical half of the
-source check. That makes the check a snapshot the current holder recorded,
-with the same honest limit source files already had: a tree that grows after
-the check isn't seen until somebody checks again. Walking under the store
-lock is also why the walk reads metadata only, so even a large target costs
-a listing rather than a read of its contents.
+door rejudges the recorded measurement against the dispatch and then walks
+the trees again, because a bound a lane can satisfy by checking before it
+builds isn't a bound. The recorded check proves the holder checked; the
+fresh walk proves the trees the finish leaves behind are still inside the
+bound, and its numbers are the ones the guard quotes. Violations ride as
+typed source and build lists rather than one list split by spelling, since a
+writable prefix called `build-output/` once hid its own failures from both
+guards. Walking under the store lock is still why the walk reads metadata
+only, so even a large target costs listings rather than its contents.
 
 ### Recycling, keeping, and the tree the store never owned
 
-Dispatch prepares a missing or empty build directory and marks it with this
-store's binding, and that marker is the only thing that makes a tree
-recyclable. A tree that already holds bytes when the dispatch names it —
+Dispatch prepares a missing or empty build directory, marks it with this
+store's binding, and records the preparation in the `created` event.
+Recycling wants the record and the marker together, because the marker's
+binding hashes values that sit in the committed config, and a marker planted
+into a shared cache after dispatch was enough to make it deletable while the
+decision lived nowhere. Trees prepared before the journal recorded the
+decision are kept for the same reason, and reopening records what it prepared
+afresh without laundering a planted marker. A tree that already holds bytes when the dispatch names it —
 the two-gigabyte target that motivated this — is bound and nothing more.
 Planting a marker in it would fabricate an ownership the store never had,
 and a shared cache mustn't become deletable because a dispatch mentioned
@@ -290,53 +321,122 @@ preserve_order feature off, since unification would let a future dependency
 enable it, and the sorted bytes are the ones that were already hashed, so no
 existing hash moved. String enums like a state name still refuse an unknown
 variant as an unreadable event, and an allocation marker with an extra field
-reads as somebody else's marker, which recycling keeps.
+reads as somebody else's marker, which recycling keeps. Long decimals needed
+serde_json's `float_roundtrip`, which `Cargo.toml` now pins on: without it
+`123456789.123456789` in an unknown field sealed, wrote, and then failed its
+own hash on the next read. Integers past u64 still land in f64, so 2^64 and
+2^64+1 remain one number to this format.
+
+An event this binary can't read at all fences every mutation, whatever level
+the unknown thing sits at. A newer binary's kind, state, retention, or
+wrapper field may be carrying a claim or a resolution, and git conflict
+markers certainly may be, so mutations refuse by name while reads, doctor,
+and recycle plans stay available and queued intent keeps its payload. That's
+also what keeps the sequence the unreadable event spent from being reused.
+An altered hash is different — this mb can read and quarantine that event by
+name — and it doesn't wedge honest work.
 
 ## When two machines wrote from one base
 
 The store lock serializes one machine. It can't serialize a git merge, and two
 machines that both wrote from one base arrive with duplicate sequences in
-their journal. Event files merge cleanly because each operation names its own
-file, while a claim file both machines wrote conflicts in git; keeping either
-side of that file is safe, because the journal is the authority and the next
-mutation rebuilds the projection.
+their journal. Event files don't always merge cleanly, because op ids are
+human-chosen: two machines both using `op-claim-a` write one filename with
+different contents, and git leaves conflict markers in it. The fence above is
+the answer — mutations refuse until a person resolves the file, since claiming
+beside the markers would print "final" over a claim nobody here has seen. The
+config is the other file two machines plausibly both edit, and markers there
+name the route out instead of surfacing as a bare serde error. A claim file
+both machines wrote is easier, because the journal is the authority and the
+next mutation rebuilds or removes the projection either way.
 
-The fold treats concurrent events by what they actually contend over.
-Independent assignments touch disjoint views, and growing records only add by
-id, so those fold without a person in epoch, claim-generation, and event-id
-order — work written under an earlier generation wasn't predicated on a claim
-it never saw, and it shouldn't go stale for sharing a sequence with one. What
-doesn't fold cleanly still isn't silent: concurrent dependency edges that
-close a cycle quarantine one edge as `cyclic-dependency`, divergent evidence
-under one id names `duplicate-evidence`, and an event that can't apply names
-its stale or illegal conflict. A `duplicate-sequence` line on its own is
-history rather than live trouble, so doctor doesn't fail a store forever for
-having merged.
+Sequence can't say what contends with what, because sequence is store-global.
+One unrelated dispatch offsets every later sequence on that machine, so the
+first version of this fold, which grouped competing claims by sequence, only
+froze the narrow case its tests constructed and handed authority to whichever
+machine had done less other work in the common one. Contention is a causal
+fact instead, and the journal records it at two levels. Claim generation names
+the group: a claim always takes the generation after the one its writer saw,
+so two different agents holding generation N both wrote from a state at N-1
+that neither had seen the other move, whenever their claims were sequenced.
+Each event's `causal_predecessors` name the heads of its assignment's journal
+when the serializer admitted it, which is what the writer had actually seen
+and therefore which lineage the event rides. An older binary captures that
+field as an unknown envelope field, and its hash covers it.
 
 Competing claims are the case a person has to settle, and the fold won't pick
-a winner by event id. Two different agents claiming or taking over one
-assignment at one sequence leave it at its pre-merge state with a
-`merge-claim-conflict` naming the contenders and their operations, and every
-event from the competing claims onward stays quarantined in the journal rather
-than half-applied. No holder or coordinator mutation moves that assignment
-while the conflict stands, queued intent stays queued, and independent work
-and new dispatch keep going. A coordinator then runs `mb assignment
-resolve-merge ID --winner-op OP --op OP`, which records the choice as an
-ordinary journal event. The fold replays the chosen claim and the work that
-followed it, keeps growing records from either side because evidence isn't
-authority, and fences every token from before the merge at a fresh generation,
-so the loser's generation is stale and the winner learns the new one from the
-claim. An assignment the winner already finished or released stays that way,
-since choosing a lineage isn't resurrecting a claim. A later resolution from
-another machine is named as a duplicate instead of moving the assignment
-again.
+a winner by event id, sequence, or clock. The assignment stays at its
+pre-merge state with a `merge-claim-conflict` naming the contenders and their
+operations, and every event from the competing claims onward stays quarantined
+in the journal rather than half-applied. No holder or coordinator mutation
+moves that assignment while the conflict stands, no edge or child attaches
+over the quarantined history from the other direction either, queued intent
+stays queued, and independent work and new dispatch keep going.
+
+A coordinator then runs `mb assignment resolve-merge ID --winner-op OP --op
+OP`, which records the choice as an ordinary journal event naming the winner
+and losers by event id. The fold replays one lineage: the winner's ancestors,
+the work written under the winner, and the standing resolution with everything
+written after seeing it. The loser's coordinator verbs, dependency edits,
+writable check, and recycle stay in the journal as `merge-quarantined-event`
+rather than crossing into the winner's view, so an assignment the winner
+already finished stays finished even when the other machine abandoned it.
+Growing records are the exception, because evidence isn't authority and
+deleting work a lane actually did wouldn't make the record truer. They replay
+after the settled history, which gives the winner priority under a shared id
+and keeps a superseded generation from making honest evidence stale. The
+resolution fences every token from before the merge at a fresh generation, and
+later groups only contend over what survived an earlier resolution, since the
+loser's takeover doesn't compete with the winner's.
+
+Resolutions can compete too, and they get the same answer one level up. Among
+the valid resolutions nobody later saw, agreement on one winner settles the
+group at the highest fence any of them handed out. Disagreement keeps the
+assignment frozen as `competing-merge-resolutions`, because picking between
+coordinators by op hash, or by who did less unrelated work first, is the coin
+flip the freeze exists to remove. Running `resolve-merge` again over the
+merged store ends it, since that resolution saw them both, and work written
+under either contested resolution stays quarantined beside the loser's while
+every side's evidence stays evidence. Invalid resolutions are named even
+while the freeze stands, because a coordinator whose resolution didn't count
+needs to know why.
+
+Disjoint assignments aren't independent in every way that matters. One lane
+claiming `a` here and `b` there folds cleanly per assignment, so doctor looks
+across views and names `lane-double-occupancy` and
+`claimed-with-unclosed-dependency` as live trouble where a healthy store was
+the worst part of the old behavior. A contender for a frozen assignment can't
+claim other work in the meantime either, since the resolution may hand it the
+frozen one. Concurrent dependency edges that close a cycle quarantine one
+edge as `cyclic-dependency`, while duplicate sequences, quarantined merge
+events, and duplicate resolutions are history in doctor's list rather than
+live trouble forever.
+
+A journal written before predecessors existed still freezes by generation.
+What it can't do is attribute every event to a lineage, so the fold uses what
+the old format can prove — work sequenced before every contender predates the
+divergence, and a holder verb carries its holder, because the other machine's
+door wouldn't have admitted the winner's verbs under the loser's claim — and
+quarantines the rest by name for a coordinator to reissue instead of guessing.
+The first new event over an old journal lists its old events as heads once,
+which is a one-time cost per assignment.
 
 Two limits are worth stating plainly. The fold can't check that a resolution's
 actor is a declared coordinator, because the fold doesn't see the config; the
-door checks it, as it does for the other coordinator verbs, and a hand-written
-resolution still has to name a real group, pick a contender, list exactly the
-losers, and fence past the contested generation. And concurrent transitions
-that don't establish a claim — one machine abandoning work another machine
-progressed, say — fold in the deterministic order above with the loser named
-as a stale or illegal conflict for a coordinator to read, rather than freezing
-the assignment. Claims are the authority question, so claims are what freeze.
+door checks the lane, as it does for the other coordinator verbs, but actors
+are self-asserted and re-init checks nobody, so this is protocol rather than a
+boundary. A hand-written resolution still has to name a real group, pick a
+contender, list exactly the losers, fence past the contested generation, and
+have seen every contender when its predecessors are recorded. And concurrent
+transitions that don't establish a claim — one machine abandoning work another
+machine progressed under a claim both had seen, say — fold in deterministic
+sequence, epoch, generation, and event-id order with whatever can't apply
+named as a conflict for a coordinator to read, rather than freezing the
+assignment. Claims are the authority question, so claims are what freeze.
+
+Don't run an older binary against a merged store. It captures the causal
+field, the prepared-directory record, and the typed violation halves as
+unknown fields, but it enforces none of them, and a binary from before
+`merge-conflict-resolved` existed reads a resolution as unreadable without
+the fence this one applies. There's no supported downgrade path here; the
+floor is a binary that knows all three.
