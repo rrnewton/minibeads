@@ -1220,6 +1220,26 @@ struct AssignmentMutationArgs {
     actor: AssignmentActorArgs,
 }
 
+/// The identity an observation carries. It holds no claim, so there's no
+/// generation to fence; the actor and the source are the provenance.
+#[derive(clap::Args)]
+struct AssignmentObservationArgs {
+    /// Operation id. A retry reuses it and gets the original record; a
+    /// different payload under it is refused as a spent operation.
+    #[arg(long, required = true)]
+    op: String,
+    /// Recording clock as RFC 3339 (defaults to now). A capacity sample's
+    /// instant is this clock; there's no second field claiming another.
+    #[arg(long)]
+    at: Option<String>,
+    /// Earlier observation of the same kind this one corrects. The mistake
+    /// stays in the log; counters read the correction.
+    #[arg(long)]
+    supersedes: Option<assignments::ObservationId>,
+    #[command(flatten)]
+    actor: AssignmentActorArgs,
+}
+
 #[derive(Subcommand)]
 enum AssignmentCommands {
     /// Opt this store into assignments. Works on a store that already has
@@ -1640,8 +1660,21 @@ enum AssignmentCommands {
         #[arg(long, required = true)]
         closed_before: String,
     },
-    /// Counters history can support, plus the ones it honestly can't.
-    Counters,
+    /// Record typed observations history can't derive: capacity samples,
+    /// coordinator attention, partition handoffs, and the coverage that
+    /// vouches for an absence. They append to their own collection, move
+    /// no work, and feed the D50 counters.
+    Observe {
+        #[command(subcommand)]
+        command: AssignmentObserveCommands,
+    },
+    /// Counters history and observations can support, each D50 threshold
+    /// crossed, not crossed, or insufficient data with its denominator.
+    Counters {
+        /// Clock the trailing windows end at (RFC 3339; defaults to now)
+        #[arg(long)]
+        at: Option<String>,
+    },
     /// Store health: counts, named conflicts, and the limits worth knowing.
     /// Exits 3 when live trouble needs a person; historical refused claims
     /// stay listed without failing the check.
@@ -1664,13 +1697,107 @@ impl AssignmentCommands {
             | Self::Ready
             | Self::RecyclePlan { .. }
             | Self::Prune { .. }
-            | Self::Counters
+            | Self::Counters { .. }
             | Self::Doctor { .. }
             | Self::Conflicts { .. } => true,
             Self::Outbox { command } => matches!(command, AssignmentOutboxCommands::List),
+            Self::Observe { command } => matches!(command, AssignmentObserveCommands::List),
             _ => false,
         }
     }
+}
+
+#[derive(Subcommand)]
+enum AssignmentObserveCommands {
+    /// Sample this store's ready work beside the idle lanes you observed
+    /// in one partition. The store derives the ready side under its lock;
+    /// another partition here is observed, not owned.
+    ///
+    /// Example: mb assignment observe capacity --op sample-1 --idle-partition other-team --idle-lanes 3 --total-lanes 8 --source roster-command
+    Capacity {
+        /// Partition the idle lanes were seen in (required, even for this store's own)
+        #[arg(long, required = true)]
+        idle_partition: String,
+        /// Worker lanes sitting idle there at this instant
+        #[arg(long, required = true)]
+        idle_lanes: u64,
+        /// Worker lanes that partition had in total, when you know
+        #[arg(long)]
+        total_lanes: Option<u64>,
+        /// Where the idle side came from, for example a roster command or a named self-report
+        #[arg(long, required = true)]
+        source: String,
+        /// Ready assignment a person is holding (repeatable; excluded from the bill)
+        #[arg(long = "human-hold")]
+        human_holds: Vec<assignments::AssignmentId>,
+        #[arg(long, default_value = "")]
+        note: String,
+        #[command(flatten)]
+        observation: AssignmentObservationArgs,
+    },
+    /// Record one coordinator intervention and what it cost. The reason is
+    /// required, because minutes with no causes can't argue for a shape.
+    ///
+    /// Example: mb assignment observe attention --op attn-1 --minutes 25 --reason "re-dispatched work after a host failure" --source self-report:coord
+    Attention {
+        /// Whole minutes spent, rounded up
+        #[arg(long, required = true)]
+        minutes: u64,
+        #[arg(long, required = true)]
+        reason: String,
+        #[arg(long, required = true)]
+        source: String,
+        /// When it happened (RFC 3339; defaults to the recording clock)
+        #[arg(long)]
+        occurred_at: Option<String>,
+        /// Partition the work sits in (defaults to this store's)
+        #[arg(long)]
+        partition: Option<String>,
+        #[arg(long)]
+        assignment: Option<assignments::AssignmentId>,
+        #[command(flatten)]
+        observation: AssignmentObservationArgs,
+    },
+    /// Record work crossing the partition, with what the crossing cost.
+    Handoff {
+        #[arg(long, required = true)]
+        from_partition: String,
+        #[arg(long, required = true)]
+        to_partition: String,
+        #[arg(long, required = true)]
+        assignment: assignments::AssignmentId,
+        /// Whole minutes the crossing cost
+        #[arg(long, required = true)]
+        crossing_minutes: u64,
+        #[arg(long, required = true)]
+        source: String,
+        #[arg(long)]
+        occurred_at: Option<String>,
+        #[arg(long, default_value = "")]
+        note: String,
+        #[command(flatten)]
+        observation: AssignmentObservationArgs,
+    },
+    /// Attest that your entries for one counter cover a period, including
+    /// when there weren't any. Without this, an empty log stays
+    /// insufficient data instead of reading as a quiet fortnight.
+    Coverage {
+        /// coordinator-attention or partition-handoffs
+        #[arg(long, required = true)]
+        counter: String,
+        #[arg(long = "from", required = true)]
+        covers_from: String,
+        #[arg(long = "until", required = true)]
+        covers_until: String,
+        #[arg(long, required = true)]
+        source: String,
+        #[arg(long, default_value = "")]
+        note: String,
+        #[command(flatten)]
+        observation: AssignmentObservationArgs,
+    },
+    /// Every readable observation, oldest first.
+    List,
 }
 
 #[derive(Subcommand)]
@@ -1753,6 +1880,62 @@ fn assignment_mutation(args: &AssignmentMutationArgs) -> Result<assignments::Mut
     );
     mutation.expected_claim_generation = args.claim_generation.map(assignments::ClaimGeneration);
     Ok(mutation)
+}
+
+fn assignment_observation(args: &AssignmentObservationArgs) -> Result<assignments::Mutation> {
+    Ok(assignments::Mutation::new(
+        assignments::OpId::parse(&args.op)?,
+        assignment_actor(&args.actor)?,
+        assignment_timestamp(&args.at)?,
+    ))
+}
+
+fn observation_line(record: &assignments::ObservationRecord) -> String {
+    let detail = match &record.observation {
+        assignments::Observation::Capacity(sample) => format!(
+            "{} ready ({} held) beside {} idle lane(s) in {}{}",
+            sample.ready.len(),
+            sample.ready.iter().filter(|r| r.human_hold).count(),
+            sample.idle_lanes,
+            sample.idle_partition,
+            sample
+                .total_lanes
+                .map(|total| format!(" of {total}"))
+                .unwrap_or_default()
+        ),
+        assignments::Observation::Attention(entry) => format!(
+            "{} minute(s) on {} at {}: {}",
+            entry.minutes,
+            entry.partition,
+            entry.occurred_at,
+            assignments::one_line(&entry.reason)
+        ),
+        assignments::Observation::Handoff(entry) => format!(
+            "{} {} -> {} in {} minute(s)",
+            entry.assignment_id, entry.from_partition, entry.to_partition, entry.crossing_minutes
+        ),
+        assignments::Observation::Coverage(entry) => format!(
+            "{} {} to {}",
+            entry.counter.label(),
+            entry.covers_from,
+            entry.covers_until
+        ),
+    };
+    format!(
+        "{} [{}] {} source={} observer={} ({}) {}{}",
+        record.observation_id,
+        record.observation.name(),
+        record.recorded_at,
+        assignments::one_line(record.observation.source().as_str()),
+        record.observer.label(),
+        record.actor.label(),
+        detail,
+        record
+            .supersedes
+            .as_ref()
+            .map(|earlier| format!(" (supersedes {earlier})"))
+            .unwrap_or_default()
+    )
 }
 
 fn print_assignment_json<T: serde::Serialize>(value: &T) -> Result<()> {
@@ -2577,8 +2760,127 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                 Ok(())
             }
         }
-        AssignmentCommands::Counters => {
-            let counters = store.counters()?;
+        AssignmentCommands::Observe { command } => {
+            let record = match command {
+                AssignmentObserveCommands::List => {
+                    let records = store.observations()?;
+                    if json {
+                        return print_assignment_json(&records);
+                    }
+                    if records.is_empty() {
+                        println!(
+                            "No observations. An empty log is insufficient data, not a quiet team."
+                        );
+                    }
+                    for record in &records {
+                        println!("{}", observation_line(record));
+                    }
+                    return Ok(());
+                }
+                AssignmentObserveCommands::Capacity {
+                    idle_partition,
+                    idle_lanes,
+                    total_lanes,
+                    source,
+                    human_holds,
+                    note,
+                    observation,
+                } => store.observe_capacity(
+                    &assignment_observation(&observation)?,
+                    CapacityRequest {
+                        idle_partition: PartitionId::parse(&idle_partition)?,
+                        idle_lanes: IdleLaneCount(idle_lanes),
+                        total_lanes: total_lanes.map(LaneCount),
+                        source: ObservationSource::parse(&source)?,
+                        human_holds,
+                        note,
+                        supersedes: observation.supersedes.clone(),
+                    },
+                )?,
+                AssignmentObserveCommands::Attention {
+                    minutes,
+                    reason,
+                    source,
+                    occurred_at,
+                    partition,
+                    assignment,
+                    observation,
+                } => {
+                    let m = assignment_observation(&observation)?;
+                    store.observe_attention(
+                        &m,
+                        AttentionRequest {
+                            occurred_at: occurred_at
+                                .as_deref()
+                                .map(Timestamp::parse)
+                                .transpose()?
+                                .unwrap_or(m.at),
+                            partition: partition.as_deref().map(PartitionId::parse).transpose()?,
+                            minutes: Minutes(minutes),
+                            reason,
+                            source: ObservationSource::parse(&source)?,
+                            assignment_id: assignment,
+                            supersedes: observation.supersedes.clone(),
+                        },
+                    )?
+                }
+                AssignmentObserveCommands::Handoff {
+                    from_partition,
+                    to_partition,
+                    assignment,
+                    crossing_minutes,
+                    source,
+                    occurred_at,
+                    note,
+                    observation,
+                } => {
+                    let m = assignment_observation(&observation)?;
+                    store.observe_handoff(
+                        &m,
+                        HandoffRequest {
+                            occurred_at: occurred_at
+                                .as_deref()
+                                .map(Timestamp::parse)
+                                .transpose()?
+                                .unwrap_or(m.at),
+                            from_partition: PartitionId::parse(&from_partition)?,
+                            to_partition: PartitionId::parse(&to_partition)?,
+                            assignment_id: assignment,
+                            crossing_minutes: Minutes(crossing_minutes),
+                            source: ObservationSource::parse(&source)?,
+                            note,
+                            supersedes: observation.supersedes.clone(),
+                        },
+                    )?
+                }
+                AssignmentObserveCommands::Coverage {
+                    counter,
+                    covers_from,
+                    covers_until,
+                    source,
+                    note,
+                    observation,
+                } => store.observe_coverage(
+                    &assignment_observation(&observation)?,
+                    CoverageRequest {
+                        counter: counter.parse()?,
+                        covers_from: Timestamp::parse(&covers_from)?,
+                        covers_until: Timestamp::parse(&covers_until)?,
+                        source: ObservationSource::parse(&source)?,
+                        note,
+                        supersedes: observation.supersedes.clone(),
+                    },
+                )?,
+            };
+            if json {
+                print_assignment_json(&record)
+            } else {
+                println!("{}", observation_line(&record));
+                Ok(())
+            }
+        }
+        AssignmentCommands::Counters { at } => {
+            let counters = store.counters(assignment_timestamp(&at)?)?;
             if json {
                 print_assignment_json(&counters)
             } else {
@@ -2604,6 +2906,23 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                         println!("{line}");
                     }
                 }
+                println!(
+                    "D50 ({} observation(s), {} unreadable):",
+                    counters.d50.observations,
+                    counters.d50.unreadable_observations.len()
+                );
+                for threshold in counters.d50.thresholds() {
+                    println!(
+                        "  {}: {}: {}",
+                        threshold.counter,
+                        threshold.status.label(),
+                        assignments::one_line(&threshold.detail)
+                    );
+                    println!("    threshold: {}", threshold.threshold);
+                    if threshold.status == ThresholdStatus::Crossed {
+                        println!("    graduation: {}", threshold.graduation);
+                    }
+                }
                 for missing in &counters.unavailable {
                     println!("  unavailable: {missing}");
                 }
@@ -2616,8 +2935,12 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                 print_assignment_json(&report)?;
             } else {
                 println!(
-                    "partition {}: {} assignments, {} events, {} queued",
-                    report.partition, report.assignments, report.events, report.outbox
+                    "partition {}: {} assignments, {} events, {} observations, {} queued",
+                    report.partition,
+                    report.assignments,
+                    report.events,
+                    report.observations,
+                    report.outbox
                 );
                 for conflict in &report.conflicts {
                     println!(
@@ -3249,8 +3572,24 @@ fn report_stored_body(field: &str, body: &str) {
     }
 }
 
+/// Run the CLI on a stack sized for its parser. Clap's debug frames for
+/// this many verbs — core, GitHub, and assignments together — outgrew a
+/// 2 MiB test thread and were already past a 2 MiB `ulimit -s` on the main
+/// thread, and boxing the subcommands doesn't shrink clap's own building
+/// frames. Sizing the stack we actually run on is the honest fix, and the
+/// one in-thread parser test uses this same helper.
+fn on_cli_stack<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .name("mb".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(work)
+        .expect("the CLI thread starts")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 fn main() {
-    if let Err(e) = run() {
+    if let Err(e) = on_cli_stack(run) {
         eprintln!("Error: {:#}", e);
         std::process::exit(1);
     }
@@ -5485,44 +5824,47 @@ mod body_input_tests {
 
     #[test]
     fn github_sync_parses_intersecting_selection_flags() {
-        let cli = Cli::try_parse_from([
-            "mb",
-            "github",
-            "sync",
-            "minibeads-42",
-            "minibeads-43",
-            "--label",
-            "documentation",
-            "--label",
-            "review",
-            "--since",
-            "24h",
-            "--dry-run",
-        ])
-        .unwrap();
-        assert!(cli.command.is_read_only());
-        let Commands::Github {
-            command:
-                GithubCommands::Sync {
-                    issue_ids,
-                    labels,
-                    since,
-                    dry_run,
-                    ..
-                },
-            ..
-        } = cli.command
-        else {
-            panic!("expected GitHub sync command");
-        };
-        assert_eq!(issue_ids, ["minibeads-42", "minibeads-43"]);
-        assert!(labels
-            .iter()
-            .map(github::GithubSyncLabel::as_str)
-            .eq(["documentation", "review"]));
-        assert!(since.is_some());
-        assert!(dry_run);
-        assert!(Cli::try_parse_from(["mb", "github", "sync", "--label", " "]).is_err());
+        // The stack production runs on; clap's debug frames don't fit a
+        // test thread's default any more.
+        on_cli_stack(|| {
+            let cli = Cli::try_parse_from([
+                "mb",
+                "github",
+                "sync",
+                "minibeads-42",
+                "minibeads-43",
+                "--label",
+                "documentation",
+                "--label",
+                "review",
+                "--since",
+                "24h",
+                "--dry-run",
+            ])
+            .unwrap();
+            assert!(cli.command.is_read_only());
+            let Commands::Github { command, .. } = cli.command else {
+                panic!("expected GitHub sync command");
+            };
+            let GithubCommands::Sync {
+                issue_ids,
+                labels,
+                since,
+                dry_run,
+                ..
+            } = command
+            else {
+                panic!("expected GitHub sync command");
+            };
+            assert_eq!(issue_ids, ["minibeads-42", "minibeads-43"]);
+            assert!(labels
+                .iter()
+                .map(github::GithubSyncLabel::as_str)
+                .eq(["documentation", "review"]));
+            assert!(since.is_some());
+            assert!(dry_run);
+            assert!(Cli::try_parse_from(["mb", "github", "sync", "--label", " "]).is_err());
+        })
     }
 
     /// Inline stays inline when no file is given.

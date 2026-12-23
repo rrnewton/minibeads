@@ -34,6 +34,10 @@ when it repeats what's already there.
 - `store.rs` is the door. Claims, dependency edges, sequence assignment, and
   outbox admission all run under the store's existing coarse `Lock`, which is
   what makes them safe within one partition on one machine.
+- `observations.rs` holds the sampled evidence the journal can't derive —
+  capacity samples, coordinator attention, partition handoffs, and coverage
+  attestations — plus the D50 counters that compare it against the plan's
+  thresholds.
 - `tests.rs` covers the thirteen laws plus the guards, with injected clocks
   throughout. No test has a wall-clock budget.
 
@@ -440,3 +444,50 @@ unknown fields, but it enforces none of them, and a binary from before
 `merge-conflict-resolved` existed reads a resolution as unreadable without
 the fence this one applies. There's no supported downgrade path here; the
 floor is a binary that knows all three.
+
+## Observations and the D50 counters
+
+The journal can't say whether ready work sat beside idle workers elsewhere,
+or what coordinating a partition cost a person. Those are sampled facts about
+a team, so `mb assignment observe` appends them to their own collection under
+`assignments/observations/`, one sealed record per operation, rather than
+pretending they're events that move an assignment. Operation ids are one
+namespace across the journal, the outbox, and this collection: a retry gets
+the original record back, and a different payload under a spent id refuses. Corrections supersede by pointer, the way evidence does: the mistake stays readable in the log and counters read the correction, which the first dogfood earned within minutes when a sample was taken from a list that had already gone stale.
+
+A capacity sample is the one kind the store helps write, and the split is the
+point. Under the store lock it snapshots this partition's ready work itself —
+when each one became ready, from the events that made it so — while the
+caller supplies only the idle side, which may name another partition as
+observed and never as owned. The sample instant is the recording clock — one
+caller-supplied clock on the record, with no second field claiming a
+different instant — and human holds are
+facts of the sample, checked against the ready work it found. Attention
+interventions carry whole minutes and a required reason, handoffs carry what
+the crossing cost, and everything carries a source, because sampled evidence
+without provenance can't be weighed. Entries aren't gated the way claim
+doors are, since an observation moves no work, so each record carries what
+the config declares the observer's lane to be and readers weigh the
+provenance. Coverage is the exception: it asks readers to trust an absence,
+so it needs a declared coordinator or standing lane, and a reconciler gets
+declared rather than taken at its own word.
+
+Coverage is what keeps the counters honest. An intervention log with no
+entries doesn't prove nobody intervened, so a coordinator or reconciler
+records the period its entries cover, and `mb assignment counters --at ...`
+reads each of the plan's five D50 thresholds as crossed, not crossed, or
+insufficient data, with the window and denominator in the counter itself.
+There's no healthy zero: uncrossed always needs evidence spanning the
+window — coverage for attention and handoffs, an elsewhere sample on every
+one of the fourteen days for capacity, the journal itself for claim
+refusals. Sparse evidence can still prove some crossings, since recorded
+minutes only grow and a qualifying sample happened, while a median crossing,
+a percentile, and a percentage wait for the completeness their denominator
+claims. Two thresholds name evidence this prototype doesn't have. A ready-to-
+claim p90 over an hour stays insufficient data until something records
+whether the partition explains it, and duplicate active execution isn't
+observable in a journal of claims, so the counter says so instead of
+reporting a reassuring zero. A torn, altered, or newer observation file
+doesn't wedge claims — evidence carries no authority over work — but doctor
+names it and no observation-based threshold reads as uncrossed while it
+stands.

@@ -101,6 +101,9 @@ pub struct DoctorReport {
     pub partition: PartitionId,
     pub assignments: usize,
     pub events: usize,
+    /// Readable capacity, attention, handoff, and coverage observations.
+    #[serde(default)]
+    pub observations: usize,
     pub outbox: usize,
     pub conflicts: Vec<Conflict>,
     /// Recorded build bytes per assignment, read from the journal rather
@@ -192,7 +195,11 @@ pub struct Counters {
     /// eviction. History supports this one; no tree gets rescanned.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub build_output: Vec<BuildOutputSummary>,
-    /// What history can't tell us yet, named instead of estimated.
+    /// The D50 counters with windows, denominators, and threshold
+    /// verdicts. Insufficient data is a verdict here, never a zero.
+    pub d50: D50Counters,
+    /// What history can't tell us yet, named instead of estimated: the
+    /// D50 counters whose evidence doesn't span their window.
     pub unavailable: Vec<String>,
 }
 
@@ -352,6 +359,16 @@ pub(super) struct Loaded {
     /// authority it's mutating around, and it can't reuse the sequence
     /// the unreadable event already spent.
     pub(super) unreadable: Vec<Conflict>,
+    /// Admitted capacity, attention, handoff, and coverage observations,
+    /// in the order they were recorded. They live in their own collection
+    /// because they describe a team at an instant rather than moving one
+    /// assignment, and no assignment fold reads them.
+    pub(super) observations: Vec<ObservationRecord>,
+    /// Observation files this mb couldn't read. They don't wedge claims —
+    /// an observation carries no authority over work — but counters won't
+    /// call an observation-based threshold uncrossed while one stands,
+    /// because the missing file could be the evidence.
+    pub(super) unreadable_observations: Vec<Conflict>,
 }
 
 pub struct AssignmentStore {
@@ -386,7 +403,7 @@ impl AssignmentStore {
     fn claim_path(&self, id: &AssignmentId) -> PathBuf {
         self.root().join("claims").join(format!("{id}.json"))
     }
-    fn outbox_path(&self, op: &OpId) -> PathBuf {
+    pub(super) fn outbox_path(&self, op: &OpId) -> PathBuf {
         self.root()
             .join("outbox")
             .join(format!("{}.json", sha256_hex(op.as_str().as_bytes())))
@@ -397,7 +414,7 @@ impl AssignmentStore {
     /// command — read or mutation, `--readonly` or not — ever rolls back a
     /// human issue: a pending core journal refuses by name until a core
     /// command recovers it.
-    fn lock(&self) -> Result<Lock> {
+    pub(super) fn lock(&self) -> Result<Lock> {
         if !self.is_initialized() {
             return Err(AssignmentError::NotInitialized(self.beads_dir.clone()));
         }
@@ -777,7 +794,7 @@ pub(super) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     Ok(())
 }
 
-fn json_files(dir: &Path) -> Vec<PathBuf> {
+pub(super) fn json_files(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -935,6 +952,7 @@ impl AssignmentStore {
         let mut folded = fold_events(events.clone());
         conflicts.extend(folded.conflicts);
         folded.conflicts = conflicts;
+        let (observations, unreadable_observations) = self.load_observations();
         Ok(Loaded {
             config,
             folded,
@@ -942,6 +960,8 @@ impl AssignmentStore {
             claim_files,
             newer,
             unreadable,
+            observations,
+            unreadable_observations,
         })
     }
 
@@ -981,7 +1001,7 @@ impl AssignmentStore {
     /// resolution, and claiming beside it would print "final" over
     /// authority nobody here has seen. The sequence it spent stays spent
     /// for the same reason.
-    fn load_mutable(&self) -> Result<Loaded> {
+    pub(super) fn load_mutable(&self) -> Result<Loaded> {
         let loaded = self.load_repaired()?;
         if let Some((schema, location, understood)) = &loaded.newer {
             return Err(AssignmentError::NewerSchema {
@@ -1130,6 +1150,11 @@ impl AssignmentStore {
     /// under the same operation is a spent-op conflict, and a recorded refusal
     /// replays as the same refusal.
     fn prior(loaded: &Loaded, m: &Mutation, fingerprint: &str) -> Result<Option<Event>> {
+        if loaded.observations.iter().any(|r| r.op_id == m.op_id) {
+            return Err(AssignmentError::SpentOp {
+                op_id: m.op_id.clone(),
+            });
+        }
         // Admitted events only: an altered or forged copy in the raw
         // journal can't spend somebody's operation.
         let Some(event) = loaded.folded.events.iter().find(|e| e.op_id == m.op_id) else {
@@ -1359,7 +1384,7 @@ impl AssignmentStore {
         }
     }
 
-    fn is_coordinator(config: &Config, actor: &Actor) -> bool {
+    pub(super) fn is_coordinator(config: &Config, actor: &Actor) -> bool {
         config.lane_exemptions.iter().any(|e| {
             e.kind == ExemptionKind::Coordinator
                 && e.registry == actor.registry
@@ -3732,6 +3757,11 @@ impl AssignmentStore {
                 ),
             ));
         }
+        if self.observation_path(&intent.op_id).exists() {
+            return Err(AssignmentError::SpentOp {
+                op_id: intent.op_id.clone(),
+            });
+        }
         let outbox = self.root().join("outbox");
         fs::create_dir_all(&outbox)?;
         let path = self.outbox_path(&intent.op_id);
@@ -4936,7 +4966,7 @@ impl AssignmentStore {
 }
 
 impl AssignmentStore {
-    fn observations(&self, loaded: &Loaded, at: Timestamp) -> Vec<Conflict> {
+    fn live_conflicts(&self, loaded: &Loaded, at: Timestamp) -> Vec<Conflict> {
         let mut conflicts = Vec::new();
         for view in loaded.folded.assignments.values() {
             let mut add = |mut conflict: Conflict| {
@@ -5140,7 +5170,8 @@ impl AssignmentStore {
         let _lock = self.lock()?;
         let loaded = self.load()?;
         let mut conflicts = loaded.folded.conflicts.clone();
-        conflicts.extend(self.observations(&loaded, at));
+        conflicts.extend(loaded.unreadable_observations.clone());
+        conflicts.extend(self.live_conflicts(&loaded, at));
         Ok(conflicts)
     }
 
@@ -5148,7 +5179,8 @@ impl AssignmentStore {
         let _lock = self.lock()?;
         let loaded = self.load()?;
         let mut conflicts = loaded.folded.conflicts.clone();
-        conflicts.extend(self.observations(&loaded, at));
+        conflicts.extend(loaded.unreadable_observations.clone());
+        conflicts.extend(self.live_conflicts(&loaded, at));
         let (intents, problems) = self.read_outbox();
         let outbox = intents.len() + problems.len();
         conflicts.extend(
@@ -5176,6 +5208,7 @@ impl AssignmentStore {
             partition: loaded.config.partition.clone(),
             assignments: loaded.folded.assignments.len(),
             events: loaded.raw_events.len(),
+            observations: loaded.observations.len(),
             outbox,
             conflicts,
             build_output: Self::build_output_summaries(&loaded),
@@ -5186,7 +5219,9 @@ impl AssignmentStore {
     /// What history can tell us, plus the counters it can't. Ready-to-claim
     /// durations come from recorded clocks, so they carry whatever skew those
     /// clocks had; the fold itself never uses them.
-    pub fn counters(&self) -> Result<Counters> {
+    /// The clock is injected because the D50 windows end at it; the
+    /// library doesn't read a wall clock of its own.
+    pub fn counters(&self, at: Timestamp) -> Result<Counters> {
         let _lock = self.lock()?;
         let loaded = self.load()?;
         let mut states: BTreeMap<String, usize> = BTreeMap::new();
@@ -5232,16 +5267,36 @@ impl AssignmentStore {
                 seconds: ready_at.seconds_until(claimed_at),
             });
         }
+        let d50 = super::observations::d50_counters(&loaded, at, &ready_to_claim);
+        let unavailable = d50
+            .thresholds()
+            .into_iter()
+            .filter(|t| t.status == ThresholdStatus::InsufficientData)
+            .map(|t| format!("{}: insufficient data: {}", t.counter, t.detail))
+            .collect();
+        let partition_handoffs = d50.handoffs.crossings as u64;
         Ok(Counters {
             partition: loaded.config.partition.clone(),
             states,
             ready_to_claim,
-            partition_handoffs: 0,
+            partition_handoffs,
             duplicate_claim_refusals: count(&["duplicate-claim"]),
             stale_claim_refusals: count(&["stale-claim"]),
             other_claim_refusals: count(&["claim-refused"]),
-            finish_refusals: loaded.folded.events.iter()
-                .filter(|e| matches!(&e.event, EventKind::FinishClaimed { accepted: false, .. })).count() as u64,
+            finish_refusals: loaded
+                .folded
+                .events
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        &e.event,
+                        EventKind::FinishClaimed {
+                            accepted: false,
+                            ..
+                        }
+                    )
+                })
+                .count() as u64,
             offline_conflicts: count(&["offline-conflict"]),
             merge_claim_conflicts: loaded
                 .folded
@@ -5268,11 +5323,8 @@ impl AssignmentStore {
             },
             outbox_queued: json_files(&self.root().join("outbox")).len(),
             build_output: Self::build_output_summaries(&loaded),
-            unavailable: vec![
-                "ready-beside-idle-capacity: needs capacity observations slice 1 doesn't have".into(),
-                "coordinator-attention: needs observations slice 1 doesn't have; the dogfood log records it by hand with receipts".into(),
-                "partition-handoffs: one configured partition per store, so there are none to count yet".into(),
-            ],
+            d50,
+            unavailable,
         })
     }
 }

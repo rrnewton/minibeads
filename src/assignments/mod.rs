@@ -27,6 +27,7 @@
 
 mod build;
 mod fold;
+mod observations;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -34,6 +35,13 @@ mod tests;
 pub use fold::{
     fold_events, ready_ids, AssignmentView, Conflict, ConflictCategory, FoldedStore,
     MergeClaimConflict, MergeContender, WritableCheck,
+};
+pub use observations::{
+    AttentionCounter, AttentionIntervention, AttentionRequest, CapacityCounter, CapacityRequest,
+    CapacitySample, CounterWindow, CoverageCounter, CoverageRequest, D50Counters,
+    DuplicateClaimCounter, HandoffCounter, HandoffRequest, IdleLaneCount, LaneCount, Minutes,
+    Observation, ObservationCoverage, ObservationRecord, ObserverKind, PartitionHandoff,
+    ReadyToClaimCounter, ReadyWorkSample, ThresholdReport, ThresholdStatus,
 };
 pub use store::{
     AssignmentStore, BuildDirectorySummary, BuildOutputSummary, Counters, DoctorReport,
@@ -53,6 +61,7 @@ pub const EVENT_SCHEMA: &str = "mb-assignment-event/1";
 pub const CONFIG_SCHEMA: &str = "mb-assignment-config/1";
 pub const CLAIM_SCHEMA: &str = "mb-assignment-claim/1";
 pub const OUTBOX_SCHEMA: &str = "mb-assignment-outbox/1";
+pub const OBSERVATION_SCHEMA: &str = "mb-assignment-observation/1";
 
 #[derive(Debug, thiserror::Error)]
 pub enum AssignmentError {
@@ -302,6 +311,14 @@ string_id!(
     "evidence kind",
     validate_opaque,
     "What an evidence record is, for example harvest, gate, or handoff."
+);
+string_id!(ObservationId, "observation id", validate_portable,
+    "Identity of one admitted observation, derived from the operation id alone so a retry is the same observation.");
+string_id!(
+    ObservationSource,
+    "observation source",
+    validate_opaque,
+    "Where an observation came from, for example a roster command, a reconciler, or a named self-report. Counters carry it, because sampled evidence without provenance can't be weighed."
 );
 
 impl EventId {

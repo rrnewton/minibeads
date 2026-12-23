@@ -1454,7 +1454,7 @@ fn blocked_waiting_counters_and_prune_report_only() {
         .starts_with("BLOCKED: a needs a decision"));
     assert!(f.store.claim(&f.m(worker2(), 31), &id("a"), 60).is_err());
     let _ = f.finish("a", "missing");
-    let counters = f.store.counters().unwrap();
+    let counters = f.store.counters(at(100)).unwrap();
     assert_eq!(counters.duplicate_claim_refusals, 1);
     assert_eq!(counters.finish_refusals, 1);
     assert_eq!(counters.ready_to_claim[0].seconds, 10);
@@ -3993,7 +3993,7 @@ fn competing_claims_from_one_base_freeze_the_assignment_until_a_coordinator_choo
         "{names:?}"
     );
     assert!(f.store.doctor(at(60)).unwrap().needs_attention());
-    assert_eq!(f.store.counters().unwrap().merge_claim_conflicts, 1);
+    assert_eq!(f.store.counters(at(100)).unwrap().merge_claim_conflicts, 1);
 
     // No holder or coordinator mutation moves it, and the refusals write
     // nothing. Closing work whose later history is still quarantined would
@@ -4211,7 +4211,7 @@ fn competing_claims_from_one_base_freeze_the_assignment_until_a_coordinator_choo
         .unwrap();
     assert_eq!(created.sequence, Some(Sequence(9)));
     assert!(!f.store.doctor(at(70)).unwrap().needs_attention());
-    let counters = f.store.counters().unwrap();
+    let counters = f.store.counters(at(100)).unwrap();
     assert_eq!(
         (counters.merge_claim_conflicts, counters.merge_resolutions),
         (0, 1)
@@ -5033,7 +5033,7 @@ fn keeping_build_output_records_its_cost_until_eviction() {
     f.write_bytes("shared/debug/mb", 50_000);
     f.dispatch_build("a", &["shared"], 64 * 1024 * 1024);
     // Unmeasured isn't zero, in counters or doctor.
-    let counters = f.store.counters().unwrap();
+    let counters = f.store.counters(at(100)).unwrap();
     assert_eq!(counters.build_output.len(), 1);
     assert_eq!(counters.build_output[0].allocated_bytes, None);
     assert_eq!(counters.build_output[0].directories[0].status, "unmeasured");
@@ -5071,7 +5071,7 @@ fn keeping_build_output_records_its_cost_until_eviction() {
     assert!(cost >= 50_000 && f.work_root().join("shared/debug/mb").is_file());
 
     for summary in [
-        f.store.counters().unwrap().build_output,
+        f.store.counters(at(100)).unwrap().build_output,
         f.store.doctor(at(70)).unwrap().build_output,
     ] {
         assert_eq!(summary[0].allocated_bytes, Some(cost), "{summary:?}");
@@ -5083,7 +5083,7 @@ fn keeping_build_output_records_its_cost_until_eviction() {
     let report = f.store.recycle(&f.m(coord(), 61), &id("a"), None).unwrap();
     assert!(report.build_output_removed.is_empty());
     assert_eq!(
-        f.store.counters().unwrap().build_output[0].allocated_bytes,
+        f.store.counters(at(100)).unwrap().build_output[0].allocated_bytes,
         Some(cost)
     );
 }
@@ -5095,7 +5095,7 @@ fn counters_follow_an_owned_tree_from_measured_to_recycled() {
     f.claim_worker("a");
     f.write_bytes("target/debug/mb", 50_000);
     assert!(f.check(worker(), "a", 25, &[]).passed);
-    let summary = f.store.counters().unwrap().build_output;
+    let summary = f.store.counters(at(100)).unwrap().build_output;
     assert_eq!(summary[0].directories[0].status, "present");
     assert!(summary[0].allocated_bytes.unwrap() >= 50_000);
     assert!(f.finish_build("a").accepted);
@@ -5108,12 +5108,12 @@ fn counters_follow_an_owned_tree_from_measured_to_recycled() {
         .unwrap();
     assert_eq!(report.build_output_kept.len(), 1);
     assert_eq!(
-        f.store.counters().unwrap().build_output[0].directories[0].status,
+        f.store.counters(at(100)).unwrap().build_output[0].directories[0].status,
         "kept"
     );
     let report = f.store.recycle(&f.m(coord(), 61), &id("a"), None).unwrap();
     assert_eq!(report.build_output_removed.len(), 1);
-    let summary = f.store.counters().unwrap().build_output;
+    let summary = f.store.counters(at(100)).unwrap().build_output;
     assert_eq!(summary[0].allocated_bytes, Some(0));
     assert_eq!(summary[0].directories[0].status, "recycled");
     assert!(f.store.show(&id("a")).unwrap().build_output_kept.is_empty());
@@ -5320,7 +5320,7 @@ fn records_from_before_build_output_keep_their_exact_shape() {
         .unwrap()
         .get("build_output")
         .is_none());
-    assert!(serde_json::to_value(f.store.counters().unwrap())
+    assert!(serde_json::to_value(f.store.counters(at(100)).unwrap())
         .unwrap()
         .get("build_output")
         .is_none());
@@ -6664,4 +6664,520 @@ fn later_groups_only_contend_over_what_survived_the_first_resolution() {
         holder_lane(&settle(&f, "resolve-again", "a", "take-g", 10_100)).as_deref(),
         Some("w3")
     );
+}
+
+// Capacity, attention, and handoff observations, with the D50 thresholds.
+// Every clock is injected, and sparse evidence has to say so.
+
+const OBS_DAY: i64 = 24 * 60 * 60;
+
+fn capacity_request(idle: u64, holds: Vec<AssignmentId>) -> CapacityRequest {
+    CapacityRequest {
+        idle_partition: PartitionId::parse("other").unwrap(),
+        idle_lanes: IdleLaneCount(idle),
+        total_lanes: Some(LaneCount(8)),
+        source: ObservationSource::parse("roster-command").unwrap(),
+        human_holds: holds,
+        note: String::new(),
+        supersedes: None,
+    }
+}
+
+fn coverage(f: &Fixture, op: &str, counter: CoverageCounter, until: i64) {
+    f.store
+        .observe_coverage(
+            &manual(op, coord(), until),
+            CoverageRequest {
+                counter,
+                covers_from: at(until - 14 * OBS_DAY),
+                covers_until: at(until),
+                source: ObservationSource::parse("reconciler").unwrap(),
+                note: String::new(),
+                supersedes: None,
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_capacity_sample_derives_its_ready_side_and_a_retry_gets_it_back() {
+    let f = Fixture::new();
+    f.dispatch("a");
+    f.dispatch_with("c", |facts| facts.dependencies = vec![id("a")]);
+    f.dispatch("d");
+    f.store.claim(&f.m(worker(), 20), &id("a"), 3_600).unwrap();
+    f.completed("a", "d1");
+    f.store
+        .close(&manual("close-a", coord(), 5_000), &id("a"), "accepted")
+        .unwrap();
+    let request = capacity_request(3, vec![id("d")]);
+    let record = f
+        .store
+        .observe_capacity(&manual("sample-1", coord(), 20_000), request.clone())
+        .unwrap();
+    assert_eq!(record.observer, ObserverKind::DeclaredCoordinator);
+    let Observation::Capacity(sample) = &record.observation else {
+        panic!("a capacity sample")
+    };
+    assert_eq!(sample.store_partition.as_str(), "p1");
+    assert_eq!(sample.idle_partition.as_str(), "other");
+    let ready: Vec<_> = sample
+        .ready
+        .iter()
+        .map(|r| (r.assignment_id.as_str(), r.ready_seconds, r.human_hold))
+        .collect();
+    // c became ready when its blocker closed, not when it was dispatched.
+    assert_eq!(ready, vec![("c", 15_000, false), ("d", 19_990, true)]);
+
+    // The work moves, and the retry still gets the sample that was taken.
+    f.store
+        .claim(&manual("claim-c", worker(), 21_000), &id("c"), 3_600)
+        .unwrap();
+    let retry = f
+        .store
+        .observe_capacity(&manual("sample-1", coord(), 22_000), request)
+        .unwrap();
+    assert_eq!(retry, record);
+    assert_eq!(f.store.observations().unwrap().len(), 1);
+    // A different payload, and a journal operation, are both spent under it.
+    assert!(f
+        .store
+        .observe_capacity(
+            &manual("sample-1", coord(), 22_000),
+            capacity_request(2, vec![])
+        )
+        .is_err());
+    assert!(f
+        .store
+        .create(
+            &manual("sample-1", coord(), 22_000),
+            Some(id("z")),
+            f.facts()
+        )
+        .is_err());
+
+    // Holds name ready work, and a roster can't hold more idle than total.
+    assert!(f
+        .store
+        .observe_capacity(
+            &manual("sample-2", coord(), 23_000),
+            capacity_request(3, vec![id("a")])
+        )
+        .is_err());
+    let mut impossible = capacity_request(9, vec![]);
+    impossible.total_lanes = Some(LaneCount(8));
+    assert!(f
+        .store
+        .observe_capacity(&manual("sample-3", coord(), 23_000), impossible)
+        .is_err());
+}
+
+#[test]
+fn observation_doors_refuse_what_counters_couldnt_weigh() {
+    let f = Fixture::new();
+    let attention = |minutes: u64, reason: &str, occurred: i64| AttentionRequest {
+        occurred_at: at(occurred),
+        partition: None,
+        minutes: Minutes(minutes),
+        reason: reason.into(),
+        source: ObservationSource::parse("self-report:coord").unwrap(),
+        assignment_id: None,
+        supersedes: None,
+    };
+    assert!(f
+        .store
+        .observe_attention(&manual("t1", coord(), 100), attention(0, "x", 90))
+        .is_err());
+    assert!(f
+        .store
+        .observe_attention(&manual("t2", coord(), 100), attention(5, " ", 90))
+        .is_err());
+    assert!(f
+        .store
+        .observe_attention(&manual("t3", coord(), 100), attention(5, "x", 200))
+        .is_err());
+    let entry = f
+        .store
+        .observe_attention(
+            &manual("t4", worker(), 100),
+            attention(5, "re-dispatched", 90),
+        )
+        .unwrap();
+    assert_eq!(
+        entry.observer,
+        ObserverKind::OtherLane,
+        "provenance travels"
+    );
+    assert!(f
+        .store
+        .observe_handoff(
+            &manual("h1", coord(), 100),
+            HandoffRequest {
+                occurred_at: at(90),
+                from_partition: PartitionId::parse("p1").unwrap(),
+                to_partition: PartitionId::parse("p1").unwrap(),
+                assignment_id: id("a"),
+                crossing_minutes: Minutes(10),
+                source: ObservationSource::parse("self-report:coord").unwrap(),
+                note: String::new(),
+                supersedes: None,
+            },
+        )
+        .is_err());
+    assert!(
+        f.store
+            .observe_coverage(
+                &manual("v1", coord(), 100),
+                CoverageRequest {
+                    counter: CoverageCounter::CoordinatorAttention,
+                    covers_from: at(0),
+                    covers_until: at(200),
+                    source: ObservationSource::parse("reconciler").unwrap(),
+                    note: String::new(),
+                    supersedes: None,
+                },
+            )
+            .is_err(),
+        "coverage can't vouch for the future"
+    );
+    // An undeclared lane may report what it saw, but it can't vouch for
+    // an absence.
+    assert!(f
+        .store
+        .observe_coverage(
+            &manual("v2", worker(), 100),
+            CoverageRequest {
+                counter: CoverageCounter::CoordinatorAttention,
+                covers_from: at(0),
+                covers_until: at(100),
+                source: ObservationSource::parse("self-report:w1").unwrap(),
+                note: String::new(),
+                supersedes: None,
+            },
+        )
+        .is_err());
+}
+
+#[test]
+fn a_correction_supersedes_the_mistake_counters_would_have_read() {
+    let f = Fixture::new();
+    f.dispatch("a");
+    // A sample from a stale roster: three idle lanes that weren't there.
+    let stale = f
+        .store
+        .observe_capacity(&manual("s1", coord(), 20_000), capacity_request(3, vec![]))
+        .unwrap();
+    let mut correction = capacity_request(0, vec![]);
+    correction.supersedes = Some(stale.observation_id.clone());
+    f.store
+        .observe_capacity(&manual("s2", coord(), 21_000), correction)
+        .unwrap();
+    assert_eq!(
+        f.store.observations().unwrap().len(),
+        2,
+        "the log keeps both"
+    );
+    let counters = f.store.counters(at(14 * OBS_DAY)).unwrap();
+    assert_eq!(counters.d50.observations, 1);
+    assert_eq!(counters.d50.superseded_observations, 1);
+    assert_eq!(counters.d50.capacity.samples, 1);
+    assert_eq!(counters.d50.capacity.qualifying_days_by_week, vec![0, 0]);
+    // A correction names a readable record of its own kind.
+    let mut wrong = capacity_request(0, vec![]);
+    wrong.supersedes = Some(ObservationId::parse("obs-missing").unwrap());
+    assert!(f
+        .store
+        .observe_capacity(&manual("s3", coord(), 22_000), wrong)
+        .is_err());
+}
+
+#[test]
+fn an_empty_log_is_insufficient_data_never_a_healthy_zero() {
+    let f = Fixture::new();
+    let counters = f.store.counters(at(14 * OBS_DAY)).unwrap();
+    assert_eq!(counters.d50.thresholds().len(), 5);
+    for threshold in counters.d50.thresholds() {
+        assert_eq!(
+            threshold.status,
+            ThresholdStatus::InsufficientData,
+            "{}: {}",
+            threshold.counter,
+            threshold.detail
+        );
+    }
+    assert_eq!(counters.unavailable.len(), 5);
+    // Coverage is what turns a quiet attention log into evidence.
+    coverage(
+        &f,
+        "cover-attention",
+        CoverageCounter::CoordinatorAttention,
+        14 * OBS_DAY,
+    );
+    let counters = f.store.counters(at(14 * OBS_DAY)).unwrap();
+    assert_eq!(
+        counters.d50.attention.threshold.status,
+        ThresholdStatus::NotCrossed
+    );
+    assert_eq!(counters.d50.attention.interventions, 0);
+    assert_eq!(
+        counters.d50.capacity.threshold.status,
+        ThresholdStatus::InsufficientData
+    );
+}
+
+#[test]
+fn ready_beside_idle_crosses_on_receipts_and_holds_stay_excluded() {
+    let sample_days = |f: &Fixture, holds: Vec<AssignmentId>, idle: u64, days: &[i64]| {
+        for (index, day) in days.iter().enumerate() {
+            f.store
+                .observe_capacity(
+                    &manual(&format!("sample-{index}"), coord(), day * OBS_DAY + 20_000),
+                    capacity_request(idle, holds.clone()),
+                )
+                .unwrap();
+        }
+    };
+    let f = Fixture::new();
+    f.dispatch("a");
+    sample_days(&f, vec![], 3, &[0, 1, 2, 7, 8, 9]);
+    let counters = f.store.counters(at(14 * OBS_DAY)).unwrap();
+    assert_eq!(counters.d50.capacity.qualifying_days_by_week, vec![3, 3]);
+    assert_eq!(counters.d50.capacity.sampled_days, 6);
+    assert_eq!(
+        counters.d50.capacity.threshold.status,
+        ThresholdStatus::Crossed
+    );
+    assert!(counters
+        .d50
+        .capacity
+        .threshold
+        .detail
+        .contains("6 elsewhere sample(s) over 6 of 14 days"));
+
+    // The same samples with the work held qualify on no day, and six
+    // sampled days can't call the fortnight uncrossed either.
+    let f = Fixture::new();
+    f.dispatch("a");
+    sample_days(&f, vec![id("a")], 3, &[0, 1, 2, 7, 8, 9]);
+    let counters = f.store.counters(at(14 * OBS_DAY)).unwrap();
+    assert_eq!(counters.d50.capacity.qualifying_days_by_week, vec![0, 0]);
+    assert_eq!(counters.d50.capacity.human_holds_excluded, 6);
+    assert_eq!(
+        counters.d50.capacity.threshold.status,
+        ThresholdStatus::InsufficientData
+    );
+
+    // A sample on every day, none qualifying, is what uncrossed takes.
+    let f = Fixture::new();
+    f.dispatch("a");
+    sample_days(&f, vec![], 1, &(0..14).collect::<Vec<_>>());
+    let counters = f.store.counters(at(14 * OBS_DAY)).unwrap();
+    assert_eq!(counters.d50.capacity.sampled_days, 14);
+    assert_eq!(
+        counters.d50.capacity.threshold.status,
+        ThresholdStatus::NotCrossed
+    );
+}
+
+fn handoff(f: &Fixture, op: &str, assignment: &str, minutes: u64, occurred: i64) {
+    f.store
+        .observe_handoff(
+            &manual(op, coord(), occurred),
+            HandoffRequest {
+                occurred_at: at(occurred),
+                from_partition: PartitionId::parse("p1").unwrap(),
+                to_partition: PartitionId::parse("other").unwrap(),
+                assignment_id: id(assignment),
+                crossing_minutes: Minutes(minutes),
+                source: ObservationSource::parse("self-report:coord").unwrap(),
+                note: String::new(),
+                supersedes: None,
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn attention_and_handoff_shares_cross_sparse_while_a_median_waits_for_coverage() {
+    let f = Fixture::new();
+    for name in ["a", "b", "c", "d"] {
+        f.dispatch(name);
+    }
+    f.store
+        .observe_attention(
+            &manual("attn-1", coord(), 1_000),
+            AttentionRequest {
+                occurred_at: at(1_000),
+                partition: None,
+                minutes: Minutes(421),
+                reason: "a host failure took the day".into(),
+                source: ObservationSource::parse("self-report:coord").unwrap(),
+                assignment_id: None,
+                supersedes: None,
+            },
+        )
+        .unwrap();
+    handoff(&f, "cross-1", "a", 10, 1_000);
+    let counters = f.store.counters(at(14 * OBS_DAY)).unwrap();
+    assert_eq!(
+        counters.d50.attention.threshold.status,
+        ThresholdStatus::Crossed
+    );
+    assert_eq!(counters.d50.attention.total_minutes, 421);
+    assert_eq!(counters.d50.handoffs.dispatches, 4);
+    assert_eq!(
+        counters.d50.handoffs.threshold.status,
+        ThresholdStatus::Crossed,
+        "one of four dispatches crossing is already over 20%"
+    );
+    assert_eq!(counters.partition_handoffs, 1);
+
+    // One slow crossing of ten: the share is fine, and the median means
+    // nothing until somebody vouches for the whole window.
+    let f = Fixture::new();
+    for index in 0..10 {
+        f.dispatch(&format!("w{index}"));
+    }
+    handoff(&f, "cross-1", "w0", 31, 1_000);
+    let counters = f.store.counters(at(14 * OBS_DAY)).unwrap();
+    assert_eq!(counters.d50.handoffs.median_crossing_seconds, Some(31 * 60));
+    assert_eq!(
+        counters.d50.handoffs.threshold.status,
+        ThresholdStatus::InsufficientData
+    );
+    coverage(
+        &f,
+        "cover-handoffs",
+        CoverageCounter::PartitionHandoffs,
+        14 * OBS_DAY,
+    );
+    let counters = f.store.counters(at(14 * OBS_DAY)).unwrap();
+    assert_eq!(
+        counters.d50.handoffs.threshold.status,
+        ThresholdStatus::Crossed
+    );
+}
+
+#[test]
+fn ready_to_claim_needs_fifty_dispatches_and_names_missing_attribution() {
+    let build = |slow: usize| {
+        let f = Fixture::new();
+        for index in 0..50 {
+            let name = format!("w{index}");
+            f.dispatch(&name);
+            let claimed = if index < slow { 3_710 } else { 110 };
+            f.store
+                .claim(
+                    &manual(
+                        &format!("claim-{index}"),
+                        actor(&format!("lane{index}"), "d"),
+                        claimed,
+                    ),
+                    &id(&name),
+                    3_600,
+                )
+                .unwrap();
+        }
+        f
+    };
+    let counters = build(0).store.counters(at(14 * OBS_DAY)).unwrap();
+    assert_eq!(counters.d50.ready_to_claim.claimed_dispatches, 50);
+    assert_eq!(counters.d50.ready_to_claim.p90_seconds, Some(100));
+    assert_eq!(
+        counters.d50.ready_to_claim.threshold.status,
+        ThresholdStatus::NotCrossed
+    );
+
+    // Six slow claims put the nearest-rank p90 over an hour, and the
+    // counter won't claim the partition explained what nobody attributed.
+    let counters = build(6).store.counters(at(14 * OBS_DAY)).unwrap();
+    assert_eq!(counters.d50.ready_to_claim.p90_seconds, Some(3_700));
+    assert_eq!(
+        counters.d50.ready_to_claim.threshold.status,
+        ThresholdStatus::InsufficientData
+    );
+    assert!(counters
+        .d50
+        .ready_to_claim
+        .threshold
+        .detail
+        .contains("whether the partition explains it"));
+}
+
+#[test]
+fn duplicate_claims_read_the_journals_refusals_with_their_denominator() {
+    let f = Fixture::new();
+    f.working("a");
+    assert!(f.store.claim(&f.m(worker2(), 30), &id("a"), 60).is_err());
+    let counters = f.store.counters(at(14 * OBS_DAY)).unwrap();
+    assert_eq!(counters.d50.duplicate_claims.rejected_tentative_claims, 1);
+    assert_eq!(counters.d50.duplicate_claims.claim_attempts, 2);
+    assert_eq!(
+        counters.d50.duplicate_claims.threshold.status,
+        ThresholdStatus::Crossed
+    );
+    assert!(counters
+        .d50
+        .duplicate_claims
+        .duplicate_active_execution
+        .contains("not observable"));
+
+    let f = Fixture::new();
+    f.working("a");
+    let counters = f.store.counters(at(14 * OBS_DAY)).unwrap();
+    assert_eq!(
+        counters.d50.duplicate_claims.threshold.status,
+        ThresholdStatus::NotCrossed
+    );
+    // A young store hasn't spanned the window, whatever its journal says.
+    let counters = f.store.counters(at(OBS_DAY)).unwrap();
+    assert_eq!(
+        counters.d50.duplicate_claims.threshold.status,
+        ThresholdStatus::InsufficientData
+    );
+}
+
+#[test]
+fn a_torn_or_altered_observation_blocks_uncrossed_without_wedging_claims() {
+    let f = Fixture::new();
+    coverage(
+        &f,
+        "cover-attention",
+        CoverageCounter::CoordinatorAttention,
+        14 * OBS_DAY,
+    );
+    assert_eq!(
+        f.store
+            .counters(at(14 * OBS_DAY))
+            .unwrap()
+            .d50
+            .attention
+            .threshold
+            .status,
+        ThresholdStatus::NotCrossed
+    );
+    let dir = f.store.root().join("observations");
+    fs::write(dir.join("obs-torn.json"), "{").unwrap();
+    let counters = f.store.counters(at(14 * OBS_DAY)).unwrap();
+    assert_eq!(
+        counters.d50.attention.threshold.status,
+        ThresholdStatus::InsufficientData
+    );
+    assert_eq!(counters.d50.unreadable_observations.len(), 1);
+    assert!(conflict_names(&f).contains(&"unreadable-observation".to_owned()));
+    // Evidence carries no authority over work, so dispatch and claim move.
+    f.dispatch("a");
+    f.store.claim(&f.m(worker(), 20), &id("a"), 3_600).unwrap();
+
+    // Editing a sealed file is the same story, unknown fields included.
+    fs::remove_file(dir.join("obs-torn.json")).unwrap();
+    let sealed = fs::read_dir(&dir).unwrap().flatten().next().unwrap().path();
+    let text = fs::read_to_string(&sealed)
+        .unwrap()
+        .replace("reconciler", "somebody-else");
+    fs::write(&sealed, text).unwrap();
+    let counters = f.store.counters(at(14 * OBS_DAY)).unwrap();
+    assert_eq!(counters.d50.observations, 0);
+    assert_eq!(counters.d50.unreadable_observations.len(), 1);
+    assert_eq!(f.store.doctor(at(14 * OBS_DAY)).unwrap().observations, 0);
 }

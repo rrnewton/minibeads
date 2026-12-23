@@ -778,7 +778,10 @@ fn resolve_merge_settles_two_machines_claiming_from_one_base() {
         text(&doctor)
     );
     let shown = run(dir, None, &["assignment", "show", "a1"]);
-    assert!(shown.contains("merge-claim-conflict=generation-1"), "{shown}");
+    assert!(
+        shown.contains("merge-claim-conflict=generation-1"),
+        "{shown}"
+    );
     assert!(!shown.contains("holder="), "{shown}");
     let blocked = mb(
         dir,
@@ -1087,5 +1090,169 @@ fn build_output_bounds_a_tree_and_recycles_it_through_the_cli() {
     assert_eq!(
         counters["build_output"][0]["directories"][0]["status"],
         "recycled"
+    );
+}
+
+#[test]
+fn observations_and_d50_counters_run_through_the_real_binary() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    run(dir, None, &["init", "--prefix", "human"]);
+    run(
+        dir,
+        None,
+        &[
+            "assignment",
+            "init",
+            "--partition",
+            "p1",
+            "--coordinator-lane",
+            "reg/coord",
+            "--at",
+            "2026-01-01T00:00:00Z",
+        ],
+    );
+    run(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "create",
+            "a1",
+            "--op",
+            "c1",
+            "--at",
+            "2026-01-01T00:00:10Z",
+        ],
+    );
+    // An empty log says insufficient data, in words a person will read.
+    let counters = run(
+        dir,
+        None,
+        &["assignment", "counters", "--at", "2026-01-15T00:00:00Z"],
+    );
+    assert!(
+        counters.contains("ready-beside-idle-capacity: insufficient-data"),
+        "{counters}"
+    );
+    assert!(
+        counters.contains("coordinator-attention: insufficient-data"),
+        "{counters}"
+    );
+
+    let sample = run(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "observe",
+            "capacity",
+            "--op",
+            "s1",
+            "--idle-partition",
+            "other",
+            "--idle-lanes",
+            "3",
+            "--total-lanes",
+            "8",
+            "--source",
+            "roster-command",
+            "--at",
+            "2026-01-01T06:00:00Z",
+        ],
+    );
+    assert!(
+        sample.contains("1 ready (0 held) beside 3 idle lane(s) in other of 8"),
+        "{sample}"
+    );
+    // The retry is the same record, not a second sample.
+    let retry = run(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "observe",
+            "capacity",
+            "--op",
+            "s1",
+            "--idle-partition",
+            "other",
+            "--idle-lanes",
+            "3",
+            "--total-lanes",
+            "8",
+            "--source",
+            "roster-command",
+            "--at",
+            "2026-01-02T06:00:00Z",
+        ],
+    );
+    assert_eq!(retry, sample);
+    run(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "observe",
+            "attention",
+            "--op",
+            "t1",
+            "--minutes",
+            "25",
+            "--reason",
+            "re-dispatched work after a host failure",
+            "--source",
+            "self-report:coord",
+            "--at",
+            "2026-01-02T00:00:00Z",
+        ],
+    );
+    run(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "observe",
+            "coverage",
+            "--op",
+            "v1",
+            "--counter",
+            "coordinator-attention",
+            "--from",
+            "2026-01-01T00:00:00Z",
+            "--until",
+            "2026-01-15T00:00:00Z",
+            "--source",
+            "reconciler",
+            "--at",
+            "2026-01-15T00:00:00Z",
+        ],
+    );
+    let listing = run(dir, None, &["assignment", "observe", "list"]);
+    assert_eq!(listing.lines().count(), 3, "{listing}");
+
+    let counters: serde_json::Value = serde_json::from_str(&run(
+        dir,
+        None,
+        &[
+            "--json",
+            "assignment",
+            "counters",
+            "--at",
+            "2026-01-15T00:00:00Z",
+        ],
+    ))
+    .unwrap();
+    let d50 = &counters["d50"];
+    assert_eq!(d50["observations"], 3, "{counters}");
+    assert_eq!(d50["capacity"]["samples"], 1);
+    assert_eq!(d50["capacity"]["sampled_days"], 1);
+    assert_eq!(d50["capacity"]["threshold"]["status"], "insufficient-data");
+    assert_eq!(d50["capacity"]["window"]["days"], 14);
+    assert_eq!(d50["attention"]["total_minutes"], 25);
+    assert_eq!(d50["attention"]["threshold"]["status"], "not-crossed");
+    assert_eq!(
+        d50["ready_to_claim"]["threshold"]["status"],
+        "insufficient-data"
     );
 }
