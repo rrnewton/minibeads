@@ -1225,7 +1225,7 @@ enum AssignmentCommands {
     /// Opt this store into assignments. Works on a store that already has
     /// human issues and doesn't touch them.
     ///
-    /// Example: mb assignment init --partition devbig030 --scratch-root ~/agent_scratch/allocations --coordinator-lane reg/coord
+    /// Example: mb assignment init --partition team-a --scratch-root ~/agent_scratch/allocations --coordinator-lane reg/coord
     Init {
         /// The one partition that owns dispatch in this store (required)
         #[arg(long, required = true)]
