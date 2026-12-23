@@ -505,6 +505,7 @@ impl AssignmentStore {
         Ok(Some(event.clone()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn admit(
         &self,
         loaded: &Loaded,
@@ -563,6 +564,7 @@ impl AssignmentStore {
         Ok(view)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_refusal(
         &self,
         loaded: &Loaded,
@@ -1828,6 +1830,7 @@ impl AssignmentStore {
 
     /// Blocked and waiting aren't finished, and a waiting manager keeps its
     /// reports, so neither runs the finish guards.
+    #[allow(clippy::too_many_arguments)]
     fn holder_report(
         &self,
         m: &Mutation,
