@@ -43,6 +43,10 @@ fn atomic_write_with_mtime(
     file.as_file().sync_all()?;
     file.persist(path)
         .with_context(|| format!("Failed to replace {}", path.display()))?;
+    // Sync the directory too, or a crash can lose the rename itself and a
+    // claim that was final when we said so wasn't.
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
 
