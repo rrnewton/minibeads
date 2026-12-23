@@ -7181,3 +7181,200 @@ fn a_torn_or_altered_observation_blocks_uncrossed_without_wedging_claims() {
     assert_eq!(counters.d50.unreadable_observations.len(), 1);
     assert_eq!(f.store.doctor(at(14 * OBS_DAY)).unwrap().observations, 0);
 }
+
+// Absolute local references, refused at the door and kept in old history.
+
+fn evidence_ref(evidence_id: &str, reference: &str) -> Evidence {
+    Evidence {
+        evidence_id: EvidenceId::parse(evidence_id).unwrap(),
+        kind: EvidenceKind::parse("log").unwrap(),
+        reference: reference.to_owned(),
+        text: String::new(),
+        supersedes: None,
+        extra: Default::default(),
+    }
+}
+
+#[test]
+fn absolute_references_are_refused_in_every_spelling_a_command_hides() {
+    for value in [
+        "/home/someone/scratch/eval.log",
+        "log: /home/someone/scratch/eval.log",
+        "cargo test --log=/tmp/eval.log",
+        "pytest (/tmp/eval.log)",
+        "~/scratch/eval.log",
+        "~someone/scratch/eval.log",
+        "C:\\scratch\\eval.log",
+        "c:/scratch/eval.log",
+        "\\\\server\\share\\eval.log",
+        "file:///home/someone/eval.log",
+        "FILE:/home/someone/eval.log",
+    ] {
+        assert!(carries_absolute_path(value), "{value:?} slipped through");
+    }
+    for value in [
+        "",
+        "handoffs/fix.md",
+        ".minibeads/assignments/scratch/lane/handoff.md",
+        "cargo test -p minibeads --lib",
+        "pytest py/tests/test_x.py -q (~5 minutes)",
+        "https://example.com/a/b?log=/tmp/x",
+        "see https://example.com/a/b for the run",
+        "git:refs/heads/main",
+        "abc123def456",
+        "self-report:coord",
+    ] {
+        assert!(!carries_absolute_path(value), "{value:?} was refused");
+    }
+}
+
+#[test]
+fn every_typed_reference_refuses_an_absolute_path_and_stores_nothing() {
+    let f = Fixture::new();
+    f.working("a");
+    let before = snapshot(&f.beads.join("assignments"));
+    let absolute = "/home/someone/scratch/outside-the-worktree/eval.log";
+
+    let error = error_named(
+        f.store.add_evidence(
+            &f.held("a", worker(), 30),
+            &id("a"),
+            evidence_ref("e1", absolute),
+        ),
+        "evidence reference",
+    );
+    assert!(
+        error.contains("refuses rather than relativizing"),
+        "{error}"
+    );
+
+    let mut deliverable = deliverable_record("d1");
+    deliverable.heads = vec![DeliverableHead {
+        head: absolute.into(),
+        note: String::new(),
+        extra: Default::default(),
+    }];
+    error_named(
+        f.store
+            .add_deliverable(&f.held("a", worker(), 31), &id("a"), deliverable),
+        "deliverable head",
+    );
+    f.deliverable("a", "d1");
+    error_named(
+        f.store.add_deliverable_head(
+            &f.held("a", worker(), 32),
+            &id("a"),
+            &DeliverableId::parse("d1").unwrap(),
+            DeliverableHead {
+                head: absolute.into(),
+                note: String::new(),
+                extra: Default::default(),
+            },
+        ),
+        "deliverable head",
+    );
+
+    // A finish is the important one. An ordinary refused finish stays
+    // in history with its guards, and those guards copy the validation
+    // pointers, so this refusal has to store nothing at all.
+    let mut request = finish_request("d1");
+    request.handoff_ref = absolute.into();
+    error_named(
+        f.store
+            .report_finished(&f.held("a", worker(), 40), &id("a"), request),
+        "handoff_ref",
+    );
+    let mut request = finish_request("d1");
+    request.validation_refs = vec![format!("cargo test (log {absolute})")];
+    error_named(
+        f.store
+            .report_finished(&f.held("a", worker(), 41), &id("a"), request),
+        "validation_ref",
+    );
+    let mut request = finish_request("d1");
+    request.deliverables = Vec::new();
+    request.non_code_output = Some(absolute.into());
+    error_named(
+        f.store
+            .report_finished(&f.held("a", worker(), 42), &id("a"), request),
+        "non_code_output",
+    );
+
+    // The outbox stores bytes before flush admits anything, so it's a
+    // door of its own rather than a waiting room for a bad reference.
+    error_named(
+        f.store.outbox_queue(intent(
+            "queued-absolute",
+            "a",
+            worker(),
+            43,
+            Some(1),
+            OfflineAction::Evidence(evidence_ref("e2", absolute)),
+        )),
+        "evidence reference",
+    );
+
+    let view = f.store.show(&id("a")).unwrap();
+    assert_eq!(view.state, State::Working);
+    assert!(view.evidence.is_empty());
+    assert_eq!(view.finish_refusals, 0, "a refused path entered history");
+    // Only the deliverable the test itself recorded may differ.
+    let after = snapshot(&f.beads.join("assignments"));
+    let added: Vec<_> = after.keys().filter(|k| !before.contains_key(*k)).collect();
+    assert_eq!(added.len(), 1, "{added:?}");
+    assert!(!after
+        .values()
+        .any(|bytes| String::from_utf8_lossy(bytes).contains(absolute)));
+}
+
+#[test]
+fn a_record_written_before_the_reference_rule_stays_readable() {
+    let f = Fixture::new();
+    let view = f.working("a");
+    let base = f.store.events(None).unwrap().pop().unwrap();
+    let mut event = f.craft(&base, "before-the-rule");
+    event.actor = worker();
+    event.claim_generation = view.claim_generation();
+    event.event = EventKind::EvidenceAdded {
+        evidence: evidence_ref("old", "/home/someone/scratch/eval.log"),
+        extra: Default::default(),
+    };
+    event.seal().unwrap();
+    f.hand_write(&event);
+    let shown = f.store.show(&id("a")).unwrap();
+    assert_eq!(shown.evidence.len(), 1);
+    assert_eq!(
+        shown.evidence[0].reference, "/home/someone/scratch/eval.log",
+        "history was rewritten or quarantined on read"
+    );
+    assert!(conflict_names(&f).is_empty(), "{:?}", conflict_names(&f));
+    // New work beside it still moves, with a portable reference.
+    f.store
+        .add_evidence(
+            &f.held("a", worker(), 50),
+            &id("a"),
+            evidence_ref("new", "assignments/scratch/lane/eval.log"),
+        )
+        .unwrap();
+    assert_eq!(f.store.show(&id("a")).unwrap().evidence.len(), 2);
+}
+
+#[test]
+fn an_observation_source_is_a_reference_too() {
+    let f = Fixture::new();
+    error_named(
+        f.store.observe_coverage(
+            &manual("cover-absolute", coord(), 100),
+            CoverageRequest {
+                counter: CoverageCounter::CoordinatorAttention,
+                covers_from: at(0),
+                covers_until: at(100),
+                source: ObservationSource::parse("/home/someone/roster.log").unwrap(),
+                note: String::new(),
+                supersedes: None,
+            },
+        ),
+        "observation source",
+    );
+    assert_eq!(f.store.counters(at(100)).unwrap().d50.observations, 0);
+}

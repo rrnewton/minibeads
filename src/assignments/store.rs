@@ -1194,6 +1194,12 @@ impl AssignmentStore {
         generation: ClaimGeneration,
         kind: EventKind,
     ) -> Result<Event> {
+        // References are judged here, at the one admission door, and
+        // nowhere in reading. Callers settle a prior operation first,
+        // so a retry of a record written before this rule still answers,
+        // and a refused finish carrying an absolute pointer stores
+        // nothing at all rather than keeping the path in its guards.
+        kind.check_refs()?;
         // Admitted events only, checked: a quarantined hand edit at
         // u64::MAX used to panic the next mutation, and a valid event
         // there refuses by name instead of wrapping.
@@ -3756,6 +3762,18 @@ impl AssignmentStore {
                     intent.assignment_id
                 ),
             ));
+        }
+        // The outbox is a door too: an intent queued here is stored
+        // bytes long before flush admits it, so its references are
+        // judged now rather than after a reconnect.
+        match &intent.action {
+            OfflineAction::Evidence(evidence) => evidence.check_refs()?,
+            OfflineAction::Deliverable(deliverable) => deliverable.check_refs()?,
+            OfflineAction::DeliverableHead { head, .. } => {
+                check_portable_ref("deliverable head", &head.head)?
+            }
+            OfflineAction::ReportFinished(request) => request.check_refs()?,
+            _ => {}
         }
         if self.observation_path(&intent.op_id).exists() {
             return Err(AssignmentError::SpentOp {

@@ -1256,3 +1256,63 @@ fn observations_and_d50_counters_run_through_the_real_binary() {
         "insufficient-data"
     );
 }
+
+#[test]
+fn the_cli_refuses_absolute_references_and_says_what_to_name_instead() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    setup(dir);
+    create(dir, "a", "c0", &[]);
+    run(dir, Some("w1"), &["assignment", "claim", "a", "--op", "k0"]);
+    let absolute = "/home/someone/scratch/eval.log";
+    let refused = mb(
+        dir,
+        Some("w1"),
+        &[
+            "assignment",
+            "evidence",
+            "a",
+            "--op",
+            "e0",
+            "--claim-generation",
+            "1",
+            "--kind",
+            "log",
+            "--ref",
+            absolute,
+        ],
+    );
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(
+        text(&refused).contains("name a path relative to the repository or the store"),
+        "{}",
+        text(&refused)
+    );
+    // The same evidence with a portable spelling lands, and the store
+    // never held the absolute one.
+    run(
+        dir,
+        Some("w1"),
+        &[
+            "assignment",
+            "evidence",
+            "a",
+            "--op",
+            "e1",
+            "--claim-generation",
+            "1",
+            "--kind",
+            "log",
+            "--ref",
+            "assignments/scratch/lane/eval.log",
+        ],
+    );
+    let shown = run(dir, None, &["--json", "assignment", "show", "a"]);
+    assert!(
+        shown.contains("assignments/scratch/lane/eval.log"),
+        "{shown}"
+    );
+    assert!(!shown.contains(absolute), "{shown}");
+    let help = run(dir, None, &["assignment", "evidence", "--help"]);
+    assert!(help.contains("absolute local path is refused"), "{help}");
+}

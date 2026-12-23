@@ -1458,7 +1458,7 @@ enum AssignmentCommands {
         /// What this evidence is, for example harvest, gate, or handoff
         #[arg(long, default_value = "note")]
         kind: String,
-        /// Pointer to the evidence
+        /// Pointer to the evidence: a path relative to the repository or the store, a URL, or a stable id. An absolute local path is refused, since references travel between checkouts
         #[arg(long = "ref", default_value = "")]
         reference: String,
         #[arg(long, default_value = "")]
@@ -1478,7 +1478,7 @@ enum AssignmentCommands {
         kind: String,
         #[arg(long, default_value = "")]
         description: String,
-        /// First head, for example a commit or a branch
+        /// First head, for example a commit or a branch; an absolute local path is refused
         #[arg(long)]
         head: Option<String>,
         #[command(flatten)]
@@ -1541,10 +1541,10 @@ enum AssignmentCommands {
         /// What the output is, when it isn't code
         #[arg(long)]
         non_code_output: Option<String>,
-        /// Handoff pointer (required to finish)
+        /// Handoff pointer (required to finish): relative to the repository or the store, or a URL. An absolute local path is refused and stores nothing
         #[arg(long, default_value = "")]
         handoff_ref: String,
-        /// Validation pointer (repeatable; pointers, not outcomes)
+        /// Validation pointer (repeatable; pointers, not outcomes). Commands are fine, but a local absolute path inside one is refused
         #[arg(long = "validation-ref")]
         validation_refs: Vec<String>,
         /// The declared outputs have been collected

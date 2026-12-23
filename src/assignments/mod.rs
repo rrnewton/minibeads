@@ -792,6 +792,148 @@ pub(crate) fn lexical_path_problem(
     None
 }
 
+/// Whether a typed reference carries an absolute local path, on its own or
+/// inside a command.
+///
+/// References travel between checkouts and machines, so the door refuses
+/// an absolute one instead of relativizing it. Relativizing only works for
+/// a path under the worktree, and the first real cases weren't: a seam
+/// handoff sat in a scratch tree outside the checkout entirely, which has
+/// no portable spelling relative to the store, since `../../..` encodes
+/// where one machine keeps its directories. A silent rewrite would also
+/// change what the caller named, while a refusal lets them choose the
+/// portable fact they mean — a path relative to the repository or store, a
+/// URL, a stable id, or a command that doesn't embed a local path.
+///
+/// This runs at admission, never during deserialization or the fold, so a
+/// record written before the rule stays readable byte for byte. URLs keep
+/// working, `file://` excepted, because that scheme is an absolute local
+/// path wearing a URL's clothes.
+pub(crate) fn carries_absolute_path(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let boundary = |index: usize| {
+        index == 0
+            || matches!(
+                bytes[index - 1],
+                b' ' | b'\t'
+                    | b'\r'
+                    | b'\n'
+                    | b'"'
+                    | b'\''
+                    | b'`'
+                    | b'('
+                    | b'['
+                    | b'{'
+                    | b'='
+                    | b':'
+                    | b','
+                    | b';'
+                    | b'<'
+                    | b'>'
+                    | b'|'
+            )
+    };
+    let mut index = 0;
+    while index < bytes.len() {
+        if !boundary(index) {
+            index += 1;
+            continue;
+        }
+        let rest = &value[index..];
+        // A URL token is one portable reference; its slashes aren't a
+        // local root. `file:` is the exception, in every spelling.
+        if let Some(colon) = rest.find("://") {
+            let scheme = &rest[..colon];
+            if scheme
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            {
+                if scheme.eq_ignore_ascii_case("file") {
+                    return true;
+                }
+                let end = rest
+                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>'))
+                    .unwrap_or(rest.len());
+                index += end.max(1);
+                continue;
+            }
+        }
+        if rest.starts_with("file:") || rest.starts_with("FILE:") {
+            return true;
+        }
+        if rest.starts_with('/') || rest.starts_with("\\\\") {
+            return true;
+        }
+        if let Some(after) = rest.strip_prefix('~') {
+            // `~`, `~/x` and `~user/x` name a home directory; `~5` is
+            // an approximation in a command and stays legal.
+            let user: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                .collect();
+            if after.is_empty()
+                || after.starts_with('/')
+                || (after.starts_with([' ', '\t', ',', ';', ')', ']', '}']) && user.is_empty())
+                || (!user.is_empty() && after[user.len()..].starts_with('/'))
+            {
+                return true;
+            }
+        }
+        let raw = rest.as_bytes();
+        if raw.len() >= 3
+            && raw[0].is_ascii_alphabetic()
+            && raw[1] == b':'
+            && matches!(raw[2], b'/' | b'\\')
+        {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// One typed reference, judged at the door that would store it.
+pub(crate) fn check_portable_ref(field: &str, value: &str) -> Result<()> {
+    if carries_absolute_path(value) {
+        return Err(invalid(format!(
+            "{field} {value:?} carries an absolute local path, and assignment references travel between checkouts, so it won't be stored; name a path relative to the repository or the store, a URL, a stable id, or a command without a local path in it. The door refuses rather than relativizing, because a path outside the worktree has no portable relative spelling and a silent rewrite would change what you named"
+        )));
+    }
+    Ok(())
+}
+
+impl Evidence {
+    pub(crate) fn check_refs(&self) -> Result<()> {
+        check_portable_ref("evidence reference", &self.reference)
+    }
+}
+
+impl Deliverable {
+    pub(crate) fn check_refs(&self) -> Result<()> {
+        for head in &self.heads {
+            check_portable_ref("deliverable head", &head.head)?;
+        }
+        Ok(())
+    }
+}
+
+impl FinishRequest {
+    pub(crate) fn check_refs(&self) -> Result<()> {
+        check_portable_ref("handoff_ref", &self.handoff_ref)?;
+        for reference in &self.validation_refs {
+            check_portable_ref("validation_ref", reference)?;
+        }
+        if let Some(output) = &self.non_code_output {
+            check_portable_ref("non_code_output", output)?;
+        }
+        Ok(())
+    }
+}
+
 impl WritableSet {
     pub(crate) fn validate(&self) -> Result<()> {
         if self.prefixes.is_empty() {
@@ -1583,6 +1725,21 @@ pub enum EventKind {
 }
 
 impl EventKind {
+    /// Typed references this event would store. Prose isn't judged here,
+    /// and neither is a writable-set violation, since recording the path
+    /// a check refused is that event's whole job.
+    pub(crate) fn check_refs(&self) -> Result<()> {
+        match self {
+            Self::EvidenceAdded { evidence, .. } => evidence.check_refs(),
+            Self::DeliverableAdded { deliverable, .. } => deliverable.check_refs(),
+            Self::DeliverableHeadAdded { head, .. } => {
+                check_portable_ref("deliverable head", &head.head)
+            }
+            Self::FinishClaimed { request, .. } => request.check_refs(),
+            _ => Ok(()),
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             Self::Created { .. } => "created",

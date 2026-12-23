@@ -750,6 +750,7 @@ impl AssignmentStore {
                 )));
             }
         }
+        check_portable_ref("observation source", observation.source().as_str())?;
         let mut record = ObservationRecord {
             schema: OBSERVATION_SCHEMA.into(),
             observation_id: observation_id(&m.op_id),
