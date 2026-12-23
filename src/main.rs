@@ -1243,8 +1243,10 @@ enum AssignmentCommands {
         /// it, allocations are declarations only and recycling refuses them.
         #[arg(long)]
         scratch_root: Option<PathBuf>,
-        /// Coordinator lane allowed several active assignments, as
-        /// REGISTRY/LANE (repeatable). Exemptions are declared, never guessed.
+        /// Coordinator lane, as REGISTRY/LANE (repeatable). It may hold
+        /// several active assignments, and it's the lane that closes,
+        /// abandons, reopens, edits dependencies, and recycles. Declared
+        /// here, never guessed from a name.
         #[arg(long = "coordinator-lane")]
         coordinator_lanes: Vec<String>,
         /// Standing lane allowed several active assignments, as REGISTRY/LANE
@@ -1459,9 +1461,9 @@ enum AssignmentCommands {
     /// stays in history with the missing fact named and exits 75.
     ///
     /// Examples:
-    ///   mb assignment report fix-parser --kind finished --op op-9 --deliverable parser-fix --handoff-ref handoffs/fix.md --validation-ref 'cargo test' --declared-outputs-collected
-    ///   mb assignment report fix-parser --kind blocked --op op-8 --actor-needed coordinator --need 'a decision' --reachability alive
-    ///   mb assignment report fix-parser --kind waiting --op op-7 --event-id gate-1234
+    ///   mb assignment report fix-parser --kind finished --op op-9 --claim-generation 1 --deliverable parser-fix --handoff-ref handoffs/fix.md --validation-ref 'cargo test' --declared-outputs-collected
+    ///   mb assignment report fix-parser --kind blocked --op op-8 --claim-generation 1 --actor-needed coordinator --need 'a decision' --reachability alive
+    ///   mb assignment report fix-parser --kind waiting --op op-7 --claim-generation 1 --event-id gate-1234
     Report {
         id: assignments::AssignmentId,
         /// finished, blocked, or waiting
@@ -1540,7 +1542,12 @@ enum AssignmentCommands {
     /// --json verdict still on stdout for scripts; slice 1 enforces by
     /// checking and refusing the finish door, not by sandboxing processes.
     ///
-    /// Example: git diff --name-only > paths.txt && mb assignment check-writable fix-parser --op op-5 --paths-file paths.txt
+    /// The list names declared outputs that exist as plain files, not
+    /// every touched path, so deletions don't belong in it. The store
+    /// measures the files itself, which means there's no flag for handing
+    /// it a byte total instead.
+    ///
+    /// Example: mb assignment check-writable fix-parser --op op-5 --claim-generation 1 --root . src/parser.rs tests/parser.rs
     CheckWritable {
         id: assignments::AssignmentId,
         /// Paths to check (or use --paths-file)
@@ -1548,10 +1555,6 @@ enum AssignmentCommands {
         /// File with one path per line, for example `git diff --name-only` output
         #[arg(long)]
         paths_file: Option<PathBuf>,
-        /// Total bytes of the declared outputs (defaults to the sizes of the
-        /// listed files that exist under --root)
-        #[arg(long)]
-        total_bytes: Option<u64>,
         /// Root listed paths are relative to (defaults to the current directory)
         #[arg(long)]
         root: Option<PathBuf>,
@@ -1578,6 +1581,8 @@ enum AssignmentCommands {
     /// Counters history can support, plus the ones it honestly can't.
     Counters,
     /// Store health: counts, named conflicts, and the limits worth knowing.
+    /// Exits 3 when live trouble needs a person; historical refused claims
+    /// stay listed without failing the check.
     Doctor {
         #[arg(long)]
         at: Option<String>,
@@ -1716,7 +1721,7 @@ fn assignment_line(view: &assignments::AssignmentView) -> String {
         view.assignment_id,
         view.state,
         view.epoch,
-        view.facts.role,
+        assignments::one_line(&view.facts.role),
         view.claim_generation()
     );
     if let Some(holder) = view.active_claim().and_then(|c| c.holder.as_ref()) {
@@ -1739,7 +1744,7 @@ fn assignment_line(view: &assignments::AssignmentView) -> String {
         line.push_str(&format!(" {task}"));
     }
     if !view.facts.summary.is_empty() {
-        line.push_str(&format!(" {}", view.facts.summary));
+        line.push_str(&format!(" {}", assignments::one_line(&view.facts.summary)));
     }
     line
 }
@@ -2227,7 +2232,7 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
             AssignmentOutboxCommands::Flush => {
                 let report = store.outbox_flush()?;
                 if json {
-                    print_assignment_json(&report)
+                    print_assignment_json(&report)?;
                 } else {
                     for line in report
                         .admitted
@@ -2243,15 +2248,20 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                     {
                         println!("The outbox is empty.");
                     }
-                    Ok(())
                 }
+                // Exit 3 says the flush ran and something still needs a
+                // person, which a coordinator script shouldn't have to
+                // parse prose to learn. I/O failure stays exit 1.
+                if !report.conflicts.is_empty() || !report.kept.is_empty() {
+                    std::process::exit(3);
+                }
+                Ok(())
             }
         },
         AssignmentCommands::CheckWritable {
             id,
             mut paths,
             paths_file,
-            total_bytes,
             root,
             mutation,
         } => {
@@ -2265,27 +2275,9 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                         .map(str::to_owned),
                 );
             }
-            let total = total_bytes.or_else(|| {
-                let root = root.unwrap_or_else(|| PathBuf::from("."));
-                let mut sum = 0u64;
-                let mut any = false;
-                for path in &paths {
-                    let candidate = if Path::new(path).is_absolute() {
-                        PathBuf::from(path)
-                    } else {
-                        root.join(path)
-                    };
-                    if let Ok(meta) = std::fs::metadata(&candidate) {
-                        if meta.is_file() {
-                            sum += meta.len();
-                            any = true;
-                        }
-                    }
-                }
-                any.then_some(sum)
-            });
+            let root = root.unwrap_or_else(|| PathBuf::from("."));
             let check =
-                store.check_writable(&assignment_mutation(&mutation)?, &id, paths, total)?;
+                store.check_writable(&assignment_mutation(&mutation)?, &id, &root, paths)?;
             // A refusal is an error, so the human line belongs on stderr
             // beside exit 65. The JSON verdict stays on stdout, because a
             // script reading --json shouldn't have to merge two streams to
@@ -2342,7 +2334,7 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
             let report =
                 store.recycle(&assignment_mutation(&mutation)?, &id, plan_hash.as_deref())?;
             if json {
-                print_assignment_json(&report)
+                print_assignment_json(&report)?;
             } else {
                 for removed in &report.removed {
                     println!("removed {removed}");
@@ -2351,8 +2343,11 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                     println!("kept {kept}");
                 }
                 println!("{}", assignment_line(&report.assignment));
-                Ok(())
             }
+            if !report.kept.is_empty() {
+                std::process::exit(3);
+            }
+            Ok(())
         }
         AssignmentCommands::Prune { closed_before } => {
             let report = store.prune(Timestamp::parse(&closed_before)?)?;
@@ -2401,20 +2396,29 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
         AssignmentCommands::Doctor { at } => {
             let report = store.doctor(assignment_timestamp(&at)?)?;
             if json {
-                print_assignment_json(&report)
+                print_assignment_json(&report)?;
             } else {
                 println!(
                     "partition {}: {} assignments, {} events, {} queued",
                     report.partition, report.assignments, report.events, report.outbox
                 );
                 for conflict in &report.conflicts {
-                    println!("  {}: {}", conflict.name, conflict.detail);
+                    println!(
+                        "  {}: {}",
+                        conflict.name,
+                        assignments::one_line(&conflict.detail)
+                    );
                 }
                 for note in &report.notes {
                     println!("  note: {note}");
                 }
-                Ok(())
             }
+            // Exit 3 for live trouble only; refused claims stay in the
+            // record without making a healthy store look broken forever.
+            if report.needs_attention() {
+                std::process::exit(3);
+            }
+            Ok(())
         }
         AssignmentCommands::Conflicts { at } => {
             let conflicts = store.conflicts(assignment_timestamp(&at)?)?;
@@ -2425,7 +2429,7 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                     println!(
                         "{}: {}{}",
                         conflict.name,
-                        conflict.detail,
+                        assignments::one_line(&conflict.detail),
                         conflict
                             .holder
                             .as_ref()

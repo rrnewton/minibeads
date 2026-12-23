@@ -1,4 +1,5 @@
-//! The thirteen laws, plus separation, partition, lane, and guard tests.
+//! The thirteen laws, plus separation, partition, lane, guard, and
+//! must-fix regression tests.
 //! Every clock reading is injected, so nothing here can flake on a hot machine.
 
 use super::*;
@@ -32,6 +33,10 @@ fn worker() -> Actor {
 }
 fn worker2() -> Actor {
     actor("w2", "digest-w2")
+}
+/// A lane the config declares nothing for, and no claim names either.
+fn stranger() -> Actor {
+    actor("stranger", "digest-stranger")
 }
 fn id(value: &str) -> AssignmentId {
     AssignmentId::parse(value).unwrap()
@@ -87,6 +92,28 @@ impl Fixture {
             at(seconds),
         )
     }
+    /// A mutation naming the generation the caller believes it holds,
+    /// which holder verbs now require instead of stamping the current one.
+    fn mg(&self, actor: Actor, seconds: i64, generation: u64) -> Mutation {
+        self.m(actor, seconds)
+            .expecting(ClaimGeneration(generation))
+    }
+    /// A mutation as a real holder writes it: it learned the generation
+    /// from the claim, and here `show` is where the test reads it back.
+    fn held(&self, name: &str, actor: Actor, seconds: i64) -> Mutation {
+        let generation = self.store.show(&id(name)).unwrap().claim_generation();
+        self.m(actor, seconds).expecting(generation)
+    }
+    /// The temp directory around the store, standing in for a worktree.
+    fn work_root(&self) -> PathBuf {
+        self.beads.parent().unwrap().to_path_buf()
+    }
+    fn write_work(&self, relative: &str, contents: &str) -> PathBuf {
+        let path = self.work_root().join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, contents).unwrap();
+        path
+    }
     fn facts(&self) -> DispatchFacts {
         DispatchFacts::new(PartitionId::parse("p1").unwrap(), "worker")
     }
@@ -109,13 +136,34 @@ impl Fixture {
             .unwrap()
     }
     fn evidence(&self, name: &str, evidence_id: &str, text: &str) -> AssignmentView {
+        self.evidence_with(
+            self.held(name, worker(), 30),
+            name,
+            evidence_id,
+            "note",
+            text,
+        )
+    }
+    /// Evidence around a claim, or on work nobody holds yet, is the
+    /// coordinator's side of the growing-record door.
+    fn coord_evidence(&self, name: &str, evidence_id: &str, text: &str) -> AssignmentView {
+        self.evidence_with(self.m(coord(), 30), name, evidence_id, "note", text)
+    }
+    fn evidence_with(
+        &self,
+        mutation: Mutation,
+        name: &str,
+        evidence_id: &str,
+        kind: &str,
+        text: &str,
+    ) -> AssignmentView {
         self.store
             .add_evidence(
-                &self.m(worker(), 30),
+                &mutation,
                 &id(name),
                 Evidence {
                     evidence_id: EvidenceId::parse(evidence_id).unwrap(),
-                    kind: EvidenceKind::parse("note").unwrap(),
+                    kind: EvidenceKind::parse(kind).unwrap(),
                     reference: String::new(),
                     text: text.to_owned(),
                     supersedes: None,
@@ -126,7 +174,7 @@ impl Fixture {
     fn deliverable(&self, name: &str, deliverable: &str) -> AssignmentView {
         self.store
             .add_deliverable(
-                &self.m(worker(), 30),
+                &self.held(name, worker(), 30),
                 &id(name),
                 Deliverable {
                     deliverable_id: DeliverableId::parse(deliverable).unwrap(),
@@ -143,7 +191,7 @@ impl Fixture {
     fn finish(&self, name: &str, deliverable: &str) -> ReportOutcome {
         self.store
             .report_finished(
-                &self.m(worker(), 40),
+                &self.held(name, worker(), 40),
                 &id(name),
                 finish_request(deliverable),
             )
@@ -284,8 +332,9 @@ fn law02_newer_schema_refuses_by_name_and_unknown_fields_survive() {
     event.seal().unwrap();
     f.hand_write(&event);
     // A later mutation doesn't rewrite the event, and the unknown field is
-    // still there after a deserialize/serialize round trip.
-    f.evidence("a", "e1", "hello");
+    // still there after a deserialize/serialize round trip. Nobody holds
+    // the assignment yet, so the coordinator writes the note.
+    f.coord_evidence("a", "e1", "hello");
     let stored = f
         .store
         .events(None)
@@ -304,7 +353,7 @@ fn law02_newer_schema_refuses_by_name_and_unknown_fields_survive() {
     let error = f
         .store
         .add_evidence(
-            &f.m(worker(), 30),
+            &f.m(coord(), 30),
             &id("a"),
             Evidence {
                 evidence_id: EvidenceId::parse("e2").unwrap(),
@@ -372,7 +421,8 @@ fn law04_idempotent_append_spent_op_and_duplicate_finish() {
     let f = Fixture::new();
     f.working("a");
     f.deliverable("a", "d1");
-    let m = Mutation::new(OpId::parse("finish-a").unwrap(), worker(), at(40));
+    let m = Mutation::new(OpId::parse("finish-a").unwrap(), worker(), at(40))
+        .expecting(ClaimGeneration(1));
     let outcome = f
         .store
         .report_finished(&m, &id("a"), finish_request("d1"))
@@ -380,7 +430,10 @@ fn law04_idempotent_append_spent_op_and_duplicate_finish() {
     assert!(outcome.accepted);
     assert!(outcome.projection.starts_with("DONE: a"));
     let before = snapshot(&f.store.root());
-    let retry = Mutation::new(OpId::parse("finish-a").unwrap(), worker(), at(9_999));
+    // The retry is the same operation, generation included; only its
+    // clock moved, and the fingerprint excludes the clock.
+    let retry = Mutation::new(OpId::parse("finish-a").unwrap(), worker(), at(9_999))
+        .expecting(ClaimGeneration(1));
     assert!(
         f.store
             .report_finished(&retry, &id("a"), finish_request("d1"))
@@ -401,7 +454,7 @@ fn law04_idempotent_append_spent_op_and_duplicate_finish() {
     // conflict with a holder.
     let second = f
         .store
-        .report_finished(&f.m(worker(), 60), &id("a"), finish_request("d1"))
+        .report_finished(&f.mg(worker(), 60, 1), &id("a"), finish_request("d1"))
         .unwrap();
     assert!(!second.accepted);
     let conflicts = f.store.conflicts(at(100)).unwrap();
@@ -419,7 +472,7 @@ fn law05_evidence_and_deliverables_only_grow_across_a_reopen() {
     f.evidence("a", "e1", "first");
     f.store
         .add_evidence(
-            &f.m(worker(), 31),
+            &f.mg(worker(), 31, 1),
             &id("a"),
             Evidence {
                 evidence_id: EvidenceId::parse("e2").unwrap(),
@@ -433,7 +486,7 @@ fn law05_evidence_and_deliverables_only_grow_across_a_reopen() {
     f.deliverable("a", "d1");
     f.store
         .add_deliverable_head(
-            &f.m(worker(), 32),
+            &f.mg(worker(), 32, 1),
             &id("a"),
             &DeliverableId::parse("d1").unwrap(),
             DeliverableHead {
@@ -456,10 +509,11 @@ fn law05_evidence_and_deliverables_only_grow_across_a_reopen() {
     assert_eq!(reopened.deliverables[0].heads.len(), 2);
     assert!(reopened.finish.is_none());
     // The new epoch finishes on its own claim, over the same deliverable.
+    // The fence stayed up across the reopen, so that claim is generation 2.
     f.store.claim(&f.m(worker2(), 70), &id("a"), 3_600).unwrap();
     let outcome = f
         .store
-        .report_finished(&f.m(worker2(), 80), &id("a"), finish_request("d1"))
+        .report_finished(&f.mg(worker2(), 80, 2), &id("a"), finish_request("d1"))
         .unwrap();
     assert!(outcome.accepted, "{}", outcome.projection);
 }
@@ -541,7 +595,9 @@ fn law08_conflicts_are_named_and_timestamps_settle_nothing() {
     let f = Fixture::new();
     f.dispatch("a");
     f.dispatch_with("b", |facts| facts.dependencies = vec![id("a")]);
-    f.evidence("b", "e0", "honest evidence");
+    // b waits on an unclosed blocker, so nobody can claim it and the
+    // honest evidence is the coordinator's to write.
+    f.coord_evidence("b", "e0", "honest evidence");
     let events = f.store.events(None).unwrap();
     // Cyclic, hand-edited with a far-future clock.
     let mut cycle = f.craft(&events[0], "hand-cycle");
@@ -673,7 +729,7 @@ fn law10_exact_round_trip_of_awkward_text_and_numeric_ids() {
         .unwrap();
     f.store
         .add_evidence(
-            &f.m(worker(), 30),
+            &f.mg(worker(), 30, 1),
             &id("123"),
             Evidence {
                 evidence_id: EvidenceId::parse("0042").unwrap(),
@@ -686,7 +742,7 @@ fn law10_exact_round_trip_of_awkward_text_and_numeric_ids() {
         .unwrap();
     f.store
         .add_deliverable(
-            &f.m(worker(), 31),
+            &f.mg(worker(), 31, 1),
             &id("123"),
             Deliverable {
                 deliverable_id: DeliverableId::parse("7").unwrap(),
@@ -756,14 +812,19 @@ fn law11_human_prose_untouched_and_init_on_a_store_with_issues() {
         });
     });
     f.store.claim(&f.m(worker(), 20), &id("a"), 3_600).unwrap();
-    f.store
+    // The check measures a real file now, so the declared output exists
+    // under the work root before the holder names it.
+    f.write_work("ext/minibeads/src/lib.rs", "pub fn thing() {}\n");
+    let check = f
+        .store
         .check_writable(
-            &f.m(worker(), 25),
+            &f.mg(worker(), 25, 1),
             &id("a"),
+            &f.work_root(),
             vec!["ext/minibeads/src/lib.rs".into()],
-            None,
         )
         .unwrap();
+    assert!(check.passed, "{check:?}");
     f.completed("a", "d1");
     f.store
         .close(&f.m(coord(), 50), &id("a"), "accepted")
@@ -791,7 +852,7 @@ fn law12_unchanged_facts_write_nothing() {
     f.store
         .dep_add(&f.m(coord(), 20), &id("b"), &id("a"))
         .unwrap();
-    f.evidence("a", "e1", "same");
+    f.coord_evidence("a", "e1", "same");
     f.store
         .link_message(
             &f.m(coord(), 21),
@@ -814,7 +875,7 @@ fn law12_unchanged_facts_write_nothing() {
     f.store
         .dep_remove(&f.m(coord(), 30), &id("a"), &id("b"))
         .unwrap();
-    f.evidence("a", "e1", "same");
+    f.coord_evidence("a", "e1", "same");
     f.store
         .link_message(
             &f.m(coord(), 30),
@@ -868,15 +929,18 @@ fn law13_partial_failure_leaves_a_readable_store_and_the_outbox_survives() {
     assert!(f.store.claim(&f.m(worker2(), 30), &id("a"), 60).is_err());
     assert!(f.store.root().join("claims/a.json").is_file());
 
-    // An outbox entry survives until a read-back acknowledges it.
+    // An outbox entry survives until a read-back acknowledges it. The
+    // intent names generation 1, because a holder's offline work has to
+    // carry the fence it expects to land under; w2 can take that claim
+    // later, while w1 still holds a.
     f.store
         .outbox_queue(OfflineIntent {
             schema: OUTBOX_SCHEMA.into(),
             op_id: OpId::parse("queued-1").unwrap(),
             assignment_id: id("ghost"),
-            actor: worker(),
+            actor: worker2(),
             recorded_at: at(30),
-            expected_claim_generation: None,
+            expected_claim_generation: Some(ClaimGeneration(1)),
             action: OfflineAction::Evidence(Evidence {
                 evidence_id: EvidenceId::parse("e1").unwrap(),
                 kind: EvidenceKind::parse("note").unwrap(),
@@ -891,6 +955,9 @@ fn law13_partial_failure_leaves_a_readable_store_and_the_outbox_survives() {
     assert_eq!(report.kept.len(), 1);
     assert_eq!(f.store.outbox_list().unwrap().len(), 1);
     f.dispatch("ghost");
+    f.store
+        .claim(&f.m(worker2(), 31), &id("ghost"), 3_600)
+        .unwrap();
     f.store.outbox_flush().unwrap();
     assert!(f.store.outbox_list().unwrap().is_empty());
     assert_eq!(f.store.show(&id("ghost")).unwrap().evidence.len(), 1);
@@ -998,7 +1065,7 @@ fn finish_guards_children_writable_set_and_unverified_pointers() {
     // A waiting manager keeps its reports instead.
     f.store
         .report_waiting(
-            &f.m(worker(), 41),
+            &f.mg(worker(), 41, 1),
             &id("manager"),
             WaitingClaim {
                 event_id: WaitEventId::parse("child-done-1").unwrap(),
@@ -1009,7 +1076,7 @@ fn finish_guards_children_writable_set_and_unverified_pointers() {
     assert_eq!(
         f.store
             .set_state(
-                &f.m(worker(), 42),
+                &f.mg(worker(), 42, 1),
                 &id("manager"),
                 State::Working,
                 "event arrived"
@@ -1018,17 +1085,38 @@ fn finish_guards_children_writable_set_and_unverified_pointers() {
             .state,
         State::Working
     );
-    // Out of set and over the byte bound are both named.
+    // Out of set, a `..` path, and over the byte bound are all named. The
+    // store measures the real files itself now, so the total it reports
+    // is the 500 bytes inside the set and nothing the caller claimed.
+    f.write_work("ext/other/x.rs", "pub fn other() {}\n");
+    f.write_work("ext/secret", "not an output\n");
+    f.write_work("ext/minibeads/src/big.rs", &"x".repeat(500));
     let check = f
         .store
         .check_writable(
-            &f.m(worker(), 43),
+            &f.mg(worker(), 43, 1),
             &id("manager"),
-            vec!["ext/other/x.rs".into(), "ext/minibeads/../secret".into()],
-            Some(500),
+            &f.work_root(),
+            vec![
+                "ext/other/x.rs".into(),
+                "ext/minibeads/../secret".into(),
+                "ext/minibeads/src/big.rs".into(),
+            ],
         )
         .unwrap();
-    assert!(!check.passed && check.violations.len() == 3, "{check:?}");
+    assert!(!check.passed, "{check:?}");
+    assert_eq!(check.byte_total, Some(500));
+    for expected in [
+        "ext/other/x.rs is outside the declared writable set",
+        "ext/minibeads/../secret",
+        "500 bytes, over the 100 byte bound",
+    ] {
+        assert!(
+            check.violations.iter().any(|v| v.contains(expected)),
+            "{expected:?} isn't named in {:?}",
+            check.violations
+        );
+    }
     f.store
         .claim(&f.m(worker2(), 44), &id("child"), 3_600)
         .unwrap();
@@ -1037,30 +1125,33 @@ fn finish_guards_children_writable_set_and_unverified_pointers() {
     request.non_code_output = Some("a report".into());
     assert!(
         f.store
-            .report_finished(&f.m(worker2(), 45), &id("child"), request)
+            .report_finished(&f.mg(worker2(), 45, 1), &id("child"), request)
             .unwrap()
             .accepted
     );
-    f.store
+    f.write_work("ext/minibeads/src/lib.rs", &"y".repeat(50));
+    let check = f
+        .store
         .check_writable(
-            &f.m(worker(), 46),
+            &f.mg(worker(), 46, 1),
             &id("manager"),
+            &f.work_root(),
             vec!["ext/minibeads/src/lib.rs".into()],
-            Some(50),
         )
         .unwrap();
+    assert!(check.passed && check.byte_total == Some(50), "{check:?}");
     // A missing fact is named, and the refused claim stays in history.
     let mut incomplete = finish_request("d1");
     incomplete.handoff_ref = String::new();
     assert!(
         !f.store
-            .report_finished(&f.m(worker(), 47), &id("manager"), incomplete)
+            .report_finished(&f.mg(worker(), 47, 1), &id("manager"), incomplete)
             .unwrap()
             .accepted
     );
     f.store
         .report_blocked(
-            &f.m(worker(), 48),
+            &f.mg(worker(), 48, 1),
             &id("manager"),
             BlockedClaim {
                 actor_needed: "coordinator".into(),
@@ -1072,11 +1163,33 @@ fn finish_guards_children_writable_set_and_unverified_pointers() {
         )
         .unwrap();
     f.store
-        .release_claim(&f.m(worker(), 49), &id("manager"), "handing back")
+        .release_claim(&f.mg(worker(), 49, 1), &id("manager"), "handing back")
         .unwrap();
     f.store
         .claim(&f.m(worker(), 50), &id("manager"), 3_600)
         .unwrap();
+    // The passing check belonged to generation 1. This test used to finish
+    // at generation 2 over it anyway, which was the hole itself; the door
+    // now names both generations until this holder rechecks its outputs.
+    let stale = f.finish("manager", "d1");
+    assert!(!stale.accepted, "{}", stale.projection);
+    assert!(
+        stale.refusals.iter().any(|r| r.starts_with("writable-set")
+            && r.contains("claim generation 1")
+            && r.contains("generation 2")),
+        "{:?}",
+        stale.refusals
+    );
+    let check = f
+        .store
+        .check_writable(
+            &f.mg(worker(), 51, 2),
+            &id("manager"),
+            &f.work_root(),
+            vec!["ext/minibeads/src/lib.rs".into()],
+        )
+        .unwrap();
+    assert!(check.passed, "{check:?}");
     let outcome = f.finish("manager", "d1");
     assert!(outcome.accepted, "{}", outcome.projection);
     let guards = outcome.assignment.finish.unwrap().guards;
@@ -1139,7 +1252,7 @@ fn recycle_plan_safety_and_recheck() {
         .unwrap();
     f.store
         .add_deliverable(
-            &f.m(worker2(), 63),
+            &f.mg(worker2(), 63, 1),
             &id("pinned"),
             Deliverable {
                 deliverable_id: DeliverableId::parse("d2").unwrap(),
@@ -1151,7 +1264,7 @@ fn recycle_plan_safety_and_recheck() {
         .unwrap();
     assert!(
         f.store
-            .report_finished(&f.m(worker2(), 64), &id("pinned"), finish_request("d2"))
+            .report_finished(&f.mg(worker2(), 64, 1), &id("pinned"), finish_request("d2"))
             .unwrap()
             .accepted
     );
@@ -1224,7 +1337,7 @@ fn human_close_reopen_and_delete_are_observations() {
     assert!(conflict_names(&f).contains(&"task-ref-deleted".to_owned()));
     // Nothing recreates the task.
     f.store.list().unwrap();
-    f.evidence("a", "e1", "still working");
+    f.coord_evidence("a", "e1", "still working");
     assert!(storage
         .list_issues(None, None, None, None, None)
         .unwrap()
@@ -1236,12 +1349,21 @@ fn claims_renew_release_and_generation_fence() {
     let f = Fixture::new();
     let view = f.working("a");
     assert_eq!(view.claim_generation(), ClaimGeneration(1));
-    assert!(f.store.renew(&f.m(worker2(), 30), &id("a"), 60).is_err());
-    let renewed = f.store.renew(&f.m(worker(), 30), &id("a"), 7_200).unwrap();
+    // Naming the right generation doesn't make w2 the holder.
+    let error = f
+        .store
+        .renew(&f.mg(worker2(), 30, 1), &id("a"), 60)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not-the-holder"), "{error}");
+    let renewed = f
+        .store
+        .renew(&f.mg(worker(), 30, 1), &id("a"), 7_200)
+        .unwrap();
     assert_eq!(renewed.active_claim().unwrap().until, Some(at(30 + 7_200)));
     let released = f
         .store
-        .release_claim(&f.m(worker(), 40), &id("a"), "done for now")
+        .release_claim(&f.mg(worker(), 40, 1), &id("a"), "done for now")
         .unwrap();
     assert_eq!(released.state, State::Queued);
     assert_eq!(
@@ -1269,7 +1391,7 @@ fn blocked_waiting_counters_and_prune_report_only() {
     let blocked = f
         .store
         .report_blocked(
-            &f.m(worker(), 30),
+            &f.mg(worker(), 30, 1),
             &id("a"),
             BlockedClaim {
                 actor_needed: "coordinator".into(),
@@ -1302,7 +1424,7 @@ fn blocked_waiting_counters_and_prune_report_only() {
         .any(|u| u.contains("coordinator-attention")));
 
     f.store
-        .set_state(&f.m(worker(), 40), &id("a"), State::Working, "answered")
+        .set_state(&f.mg(worker(), 40, 1), &id("a"), State::Working, "answered")
         .unwrap();
     f.completed("a", "d1");
     f.store
@@ -1591,4 +1713,1435 @@ fn path_counts_read_as_english() {
     assert_eq!(path_count_label(0), "0 paths");
     assert_eq!(path_count_label(1), "1 path");
     assert_eq!(path_count_label(2), "2 paths");
+}
+
+// Must-fix regressions. The concurrent-process lock race, readonly, and
+// exit codes belong to the CLI tests; everything below stays in the store,
+// with injected clocks throughout.
+
+fn note(evidence_id: &str, kind: &str, text: &str) -> Evidence {
+    Evidence {
+        evidence_id: EvidenceId::parse(evidence_id).unwrap(),
+        kind: EvidenceKind::parse(kind).unwrap(),
+        reference: String::new(),
+        text: text.to_owned(),
+        supersedes: None,
+    }
+}
+
+fn deliverable_record(deliverable: &str) -> Deliverable {
+    Deliverable {
+        deliverable_id: DeliverableId::parse(deliverable).unwrap(),
+        kind: "code".into(),
+        description: "the thing".into(),
+        heads: Vec::new(),
+    }
+}
+
+fn intent(
+    op: &str,
+    name: &str,
+    actor: Actor,
+    seconds: i64,
+    generation: Option<u64>,
+    action: OfflineAction,
+) -> OfflineIntent {
+    OfflineIntent {
+        schema: OUTBOX_SCHEMA.into(),
+        op_id: OpId::parse(op).unwrap(),
+        assignment_id: id(name),
+        actor,
+        recorded_at: at(seconds),
+        expected_claim_generation: generation.map(ClaimGeneration),
+        action,
+        extra: Default::default(),
+    }
+}
+
+/// The refusal, checked to carry the name a caller would branch on.
+fn error_named<T: std::fmt::Debug>(result: Result<T>, expected: &str) -> String {
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains(expected), "{expected:?} isn't in {error:?}");
+    error
+}
+
+impl Fixture {
+    fn dispatch_writable(&self, name: &str, prefixes: &[&str], byte_bound: Option<u64>) {
+        self.dispatch_with(name, |facts| {
+            facts.writable_set = Some(WritableSet {
+                prefixes: prefixes.iter().map(|p| (*p).to_owned()).collect(),
+                byte_bound,
+                lease_until: None,
+            })
+        });
+    }
+    fn dispatch_allocated(&self, name: &str, allocations: &[&str]) {
+        self.dispatch_with(name, |facts| {
+            facts.allocations = allocations
+                .iter()
+                .map(|a| AllocationId::parse(a).unwrap())
+                .collect()
+        });
+    }
+    fn check(&self, actor: Actor, name: &str, seconds: i64, paths: &[&str]) -> WritableCheck {
+        self.store
+            .check_writable(
+                &self.held(name, actor, seconds),
+                &id(name),
+                &self.work_root(),
+                paths.iter().map(|p| (*p).to_owned()).collect(),
+            )
+            .unwrap()
+    }
+    fn close(&self, name: &str) {
+        self.store
+            .close(&self.m(coord(), 50), &id(name), "accepted")
+            .unwrap();
+    }
+}
+
+#[test]
+fn superseded_session_omitting_the_generation_cant_write_or_abandon() {
+    // M2/M3. The same session loses the claim and wins a later one, so its
+    // digest can't tell its old intent from its current work.
+    let f = Fixture::new();
+    f.working("a");
+    f.store
+        .takeover(&f.m(worker2(), 10_000), &id("a"), ClaimGeneration(1), 3_600)
+        .unwrap();
+    f.store
+        .release_claim(&f.mg(worker2(), 10_001, 2), &id("a"), "handing back")
+        .unwrap();
+    let claimed = f
+        .store
+        .claim(&f.m(worker(), 10_002), &id("a"), 3_600)
+        .unwrap();
+    assert_eq!(claimed.claim_generation(), ClaimGeneration(3));
+
+    error_named(
+        f.store
+            .add_evidence(&f.m(worker(), 10_003), &id("a"), note("e1", "note", "old")),
+        "missing-claim-generation",
+    );
+    error_named(
+        f.store.add_evidence(
+            &f.mg(worker(), 10_004, 1),
+            &id("a"),
+            note("e1", "note", "old"),
+        ),
+        "stale-generation",
+    );
+    error_named(
+        f.store
+            .abandon(&f.m(worker(), 10_005), &id("a"), "giving up"),
+        "not-the-coordinator",
+    );
+    let view = f.store.show(&id("a")).unwrap();
+    assert_eq!(view.state, State::Working);
+    assert!(view.evidence.is_empty());
+    // The current generation still writes, because the fence asks who
+    // holds the work now rather than shutting the holder out.
+    f.store
+        .add_evidence(
+            &f.mg(worker(), 10_006, 3),
+            &id("a"),
+            note("e1", "note", "current"),
+        )
+        .unwrap();
+    assert_eq!(f.store.show(&id("a")).unwrap().evidence.len(), 1);
+}
+
+#[test]
+fn stranger_cant_run_the_coordinator_verbs() {
+    // M3. Actors are self-asserted, so this is the protocol checking
+    // somebody rather than a security boundary, but the declared lane is
+    // still the only one that makes terminal and dependency decisions.
+    let f = Fixture::new();
+    f.dispatch("blocker");
+    f.dispatch_with("waiting", |facts| facts.dependencies = vec![id("blocker")]);
+    error_named(
+        f.store
+            .dep_remove(&f.m(stranger(), 20), &id("waiting"), &id("blocker")),
+        "not-the-coordinator",
+    );
+    error_named(
+        f.store
+            .dep_add(&f.m(stranger(), 21), &id("blocker"), &id("waiting")),
+        "not-the-coordinator",
+    );
+    error_named(
+        f.store.set_state(
+            &f.m(stranger(), 22),
+            &id("waiting"),
+            State::Released,
+            "mine now",
+        ),
+        "not-the-coordinator",
+    );
+    error_named(
+        f.store
+            .abandon(&f.m(stranger(), 23), &id("waiting"), "mine now"),
+        "not-the-coordinator",
+    );
+    let waiting = f.store.show(&id("waiting")).unwrap();
+    assert_eq!(waiting.state, State::Queued);
+    assert_eq!(waiting.dependencies, vec![id("blocker")]);
+
+    // The holder's own finish still works. Closing it doesn't, because
+    // accepting the work stays with the coordinator.
+    f.dispatch_allocated("done", &["scratch-done"]);
+    f.store
+        .claim(&f.m(worker(), 24), &id("done"), 3_600)
+        .unwrap();
+    fs::write(f.scratch.join("scratch-done/output.txt"), "work").unwrap();
+    f.completed("done", "d1");
+    error_named(
+        f.store
+            .close(&f.m(worker(), 51), &id("done"), "I accept my own work"),
+        "not-the-coordinator",
+    );
+    error_named(
+        f.store.close(&f.m(stranger(), 52), &id("done"), "accepted"),
+        "not-the-coordinator",
+    );
+    f.close("done");
+    error_named(
+        f.store.reopen(&f.m(stranger(), 53), &id("done"), "again"),
+        "not-the-coordinator",
+    );
+    error_named(
+        f.store.recycle(&f.m(stranger(), 54), &id("done"), None),
+        "not-the-coordinator",
+    );
+    assert!(f.scratch.join("scratch-done/output.txt").exists());
+    let recycled = f
+        .store
+        .recycle(&f.m(coord(), 55), &id("done"), None)
+        .unwrap();
+    assert_eq!(
+        recycled.removed,
+        vec![AllocationId::parse("scratch-done").unwrap()]
+    );
+}
+
+#[test]
+fn stranger_chain_leaves_the_scratch_file_in_place() {
+    // The review's chain end to end: release the work, write harvest
+    // evidence over it, plan a recycle, and run it. Every step used to
+    // accept a stranger, so the file at the end is the assertion.
+    let f = Fixture::new();
+    f.dispatch_allocated("victim", &["scratch-victim"]);
+    f.store
+        .claim(&f.m(worker(), 20), &id("victim"), 3_600)
+        .unwrap();
+    let keep = f.scratch.join("scratch-victim/keep.txt");
+    fs::write(&keep, "precious").unwrap();
+
+    // A stranger's child would block the manager's finish too, so the
+    // parent edge needs the coordinator or the parent's own holder.
+    let mut child = f.facts();
+    child.parent = Some(id("victim"));
+    error_named(
+        f.store
+            .create(&f.mg(stranger(), 21, 1), Some(id("child")), child),
+        "not-the-holder",
+    );
+    error_named(
+        f.store.set_state(
+            &f.m(stranger(), 22),
+            &id("victim"),
+            State::Released,
+            "done here",
+        ),
+        "not-the-coordinator",
+    );
+    error_named(
+        f.store.add_evidence(
+            &f.mg(stranger(), 23, 1),
+            &id("victim"),
+            note("h1", "harvest", "outputs collected"),
+        ),
+        "not-the-holder",
+    );
+    let plan = f.store.recycle_plan(&id("victim")).unwrap();
+    assert!(!plan.safe, "{plan:?}");
+    assert_eq!(plan.entries[0].action, "keep");
+    error_named(
+        f.store
+            .recycle(&f.m(stranger(), 24), &id("victim"), Some(&plan.plan_hash)),
+        "not-the-coordinator",
+    );
+    assert_eq!(fs::read_to_string(&keep).unwrap(), "precious");
+    let view = f.store.show(&id("victim")).unwrap();
+    assert_eq!(view.state, State::Working);
+    assert!(view.evidence.is_empty());
+    assert_eq!(f.store.list().unwrap().len(), 1);
+}
+
+#[test]
+fn harvest_evidence_alone_doesnt_make_released_or_abandoned_recyclable() {
+    // Even the coordinator's honest harvest note is a note about
+    // collection. Only finished or closed work whose accepted finish
+    // collected the outputs recycles.
+    let f = Fixture::new();
+    f.dispatch_allocated("rel", &["scratch-rel"]);
+    f.dispatch_allocated("abn", &["scratch-abn"]);
+    for name in ["rel", "abn"] {
+        fs::write(f.scratch.join(format!("scratch-{name}/data.txt")), name).unwrap();
+        f.evidence_with(f.m(coord(), 30), name, "h1", "harvest", "outputs collected");
+    }
+    f.store
+        .set_state(&f.m(coord(), 31), &id("rel"), State::Released, "not needed")
+        .unwrap();
+    f.store
+        .abandon(&f.m(coord(), 32), &id("abn"), "not needed")
+        .unwrap();
+
+    for name in ["rel", "abn"] {
+        let plan = f.store.recycle_plan(&id(name)).unwrap();
+        assert!(!plan.safe, "{plan:?}");
+        assert_eq!(plan.entries[0].action, "keep");
+        assert!(
+            plan.entries[0]
+                .reasons
+                .iter()
+                .any(|r| r.contains("harvest evidence alone doesn't prove collection")),
+            "{plan:?}"
+        );
+        let report = f.store.recycle(&f.m(coord(), 40), &id(name), None).unwrap();
+        assert!(report.removed.is_empty(), "{report:?}");
+        assert!(f.scratch.join(format!("scratch-{name}/data.txt")).exists());
+    }
+}
+
+#[test]
+fn empty_writable_check_is_recorded_failed_and_the_finish_stays_shut() {
+    // M4. An empty list used to record a passing verdict, because no path
+    // in it violated anything.
+    let f = Fixture::new();
+    f.dispatch_writable("a", &["out"], Some(100));
+    f.store.claim(&f.m(worker(), 20), &id("a"), 3_600).unwrap();
+    f.write_work("out/file.txt", "real output");
+    let check = f.check(worker(), "a", 25, &[]);
+    assert!(!check.passed, "{check:?}");
+    assert!(
+        check
+            .violations
+            .iter()
+            .any(|v| v.contains("no paths were listed")),
+        "{check:?}"
+    );
+    assert!(
+        !f.store
+            .show(&id("a"))
+            .unwrap()
+            .writable_check
+            .unwrap()
+            .passed
+    );
+
+    f.deliverable("a", "d1");
+    let refused = f.finish("a", "d1");
+    assert!(!refused.accepted, "{}", refused.projection);
+    assert!(
+        refused
+            .refusals
+            .iter()
+            .any(|r| r.starts_with("writable-set")),
+        "{:?}",
+        refused.refusals
+    );
+    // A real check opens the disk guard, and the other facts still have to
+    // be real: whitespace isn't a non-code output, and a blank validation
+    // pointer doesn't hide beside an honest one.
+    assert!(f.check(worker(), "a", 41, &["out/file.txt"]).passed);
+    let mut whitespace = finish_request("d1");
+    whitespace.deliverables = Vec::new();
+    whitespace.non_code_output = Some(" \t ".into());
+    let refused = f
+        .store
+        .report_finished(&f.mg(worker(), 42, 1), &id("a"), whitespace)
+        .unwrap();
+    assert!(!refused.accepted, "{}", refused.projection);
+    assert!(
+        refused
+            .refusals
+            .iter()
+            .any(|r| r.starts_with("deliverables:")),
+        "{:?}",
+        refused.refusals
+    );
+    let mut blank = finish_request("d1");
+    blank.validation_refs = vec!["cargo test assignments".into(), "  ".into()];
+    let refused = f
+        .store
+        .report_finished(&f.mg(worker(), 43, 1), &id("a"), blank)
+        .unwrap();
+    assert!(!refused.accepted, "{}", refused.projection);
+    assert!(
+        refused
+            .refusals
+            .iter()
+            .any(|r| r.starts_with("validation-refs:")),
+        "{:?}",
+        refused.refusals
+    );
+    let outcome = f.finish("a", "d1");
+    assert!(outcome.accepted, "{}", outcome.projection);
+}
+
+#[test]
+fn writable_check_measures_real_files_itself() {
+    let f = Fixture::new();
+    f.dispatch_writable("a", &["out"], Some(100));
+    f.store.claim(&f.m(worker(), 20), &id("a"), 3_600).unwrap();
+    f.write_work("out/real.txt", &"r".repeat(10));
+    f.write_work("out/big.bin", &"b".repeat(500));
+
+    let ghost = f.check(worker(), "a", 25, &["out/ghost.txt"]);
+    assert!(!ghost.passed && ghost.byte_total == Some(0), "{ghost:?}");
+    assert!(
+        ghost.violations.iter().any(|v| v.contains("doesn't exist")),
+        "{ghost:?}"
+    );
+    // The prefix directory itself is lexically inside the set, and listing
+    // it verifies nothing about the outputs under it.
+    let directory = f.check(worker(), "a", 26, &["out"]);
+    assert!(!directory.passed, "{directory:?}");
+    assert!(
+        directory
+            .violations
+            .iter()
+            .any(|v| v.contains("isn't a regular file")),
+        "{directory:?}"
+    );
+    // There's no byte_total argument to lie with. The store weighs the
+    // file, so 500 real bytes break the 100 byte bound however they're
+    // described.
+    let big = f.check(worker(), "a", 27, &["out/big.bin"]);
+    assert!(!big.passed && big.byte_total == Some(500), "{big:?}");
+    assert!(
+        big.violations
+            .iter()
+            .any(|v| v.contains("500 bytes, over the 100 byte bound")),
+        "{big:?}"
+    );
+    let real = f.check(worker(), "a", 28, &["out/real.txt"]);
+    assert!(real.passed && real.byte_total == Some(10), "{real:?}");
+}
+
+#[test]
+fn empty_and_absolute_writable_prefixes_are_refused_at_dispatch() {
+    // An empty prefix would admit every path, which is how the lexical
+    // guard used to open for anything at all.
+    let f = Fixture::new();
+    for (name, prefixes, expected) in [
+        ("empty-prefix", vec!["".to_owned()], "is empty"),
+        (
+            "absolute",
+            vec!["/etc".to_owned()],
+            "isn't a plain relative path",
+        ),
+        ("no-prefixes", Vec::new(), "needs at least one path prefix"),
+        ("dotdot", vec!["out/../etc".to_owned()], "`..` segment"),
+    ] {
+        let mut facts = f.facts();
+        facts.writable_set = Some(WritableSet {
+            prefixes,
+            byte_bound: Some(100),
+            lease_until: None,
+        });
+        error_named(
+            f.store.create(&f.m(coord(), 10), Some(id(name)), facts),
+            expected,
+        );
+    }
+    assert!(f.store.list().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn writable_check_sees_through_symlinks() {
+    // Lexical prefixes don't see links, so containment is judged again on
+    // the canonical path relative to the canonical root.
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    f.dispatch_writable("a", &["out"], None);
+    f.dispatch_writable("b", &["linked"], None);
+    f.store.claim(&f.m(worker(), 20), &id("a"), 3_600).unwrap();
+    f.store.claim(&f.m(worker2(), 21), &id("b"), 3_600).unwrap();
+    f.write_work("out/real.txt", "real");
+    f.write_work("outside/secret.txt", "secret");
+    f.write_work("elsewhere/file.txt", "elsewhere");
+    symlink(
+        f.work_root().join("outside"),
+        f.work_root().join("out/escape"),
+    )
+    .unwrap();
+    symlink(
+        f.work_root().join("out/real.txt"),
+        f.work_root().join("out/link.txt"),
+    )
+    .unwrap();
+    symlink(
+        f.work_root().join("elsewhere"),
+        f.work_root().join("linked"),
+    )
+    .unwrap();
+
+    // A directory link carries a lexically-inside path outside the set.
+    let escape = f.check(worker(), "a", 25, &["out/escape/secret.txt"]);
+    assert!(!escape.passed, "{escape:?}");
+    assert!(
+        escape
+            .violations
+            .iter()
+            .any(|v| v.contains("resolves to outside/secret.txt")),
+        "{escape:?}"
+    );
+    // Declared outputs are plain files, even when the link points inside.
+    let linked_file = f.check(worker(), "a", 26, &["out/link.txt"]);
+    assert!(!linked_file.passed, "{linked_file:?}");
+    assert!(
+        linked_file
+            .violations
+            .iter()
+            .any(|v| v.contains("is a symlink")),
+        "{linked_file:?}"
+    );
+    // A prefix that's itself a link elsewhere can't smuggle its target in.
+    let linked_prefix = f.check(worker2(), "b", 27, &["linked/file.txt"]);
+    assert!(!linked_prefix.passed, "{linked_prefix:?}");
+    assert!(
+        linked_prefix
+            .violations
+            .iter()
+            .any(|v| v.contains("resolves to elsewhere/file.txt")),
+        "{linked_prefix:?}"
+    );
+    assert!(f.check(worker(), "a", 28, &["out/real.txt"]).passed);
+}
+
+fn fold_names(folded: &FoldedStore) -> Vec<String> {
+    folded.conflicts.iter().map(|c| c.name.clone()).collect()
+}
+
+fn rewrite_evidence(event: &mut Event, evidence_id: &str, text: &str) {
+    let EventKind::EvidenceAdded { evidence } = &mut event.event else {
+        panic!("expected an evidence event");
+    };
+    evidence.evidence_id = EvidenceId::parse(evidence_id).unwrap();
+    evidence.text = text.to_owned();
+}
+
+#[test]
+fn fold_verifies_copies_before_choosing_whatever_order_they_arrive_in() {
+    // M5. A tampered copy can keep the genuine hash field, sequence, and
+    // id, so sorting on those fields alone left the winner to directory
+    // order. Both input orders go through fold_events directly here,
+    // because the store's own directory order is only one of them.
+    let f = Fixture::new();
+    f.working("a");
+    f.evidence("a", "e1", "genuine");
+    let events = f.store.events(None).unwrap();
+    let genuine = events
+        .iter()
+        .find(|e| matches!(e.event, EventKind::EvidenceAdded { .. }))
+        .unwrap()
+        .clone();
+    let same_fold = |left: Vec<Event>, extra: Event| {
+        let mut forward = left.clone();
+        forward.push(extra.clone());
+        let mut backward = vec![extra];
+        backward.extend(left.iter().rev().cloned());
+        let forward = fold_events(forward);
+        let backward = fold_events(backward);
+        assert_eq!(forward.assignments, backward.assignments);
+        assert_eq!(forward.conflicts, backward.conflicts);
+        assert_eq!(forward.events, backward.events);
+        forward
+    };
+
+    let mut tampered = genuine.clone();
+    rewrite_evidence(&mut tampered, "e1", "tampered");
+    assert_eq!(tampered.hash, genuine.hash, "the copy keeps the hash field");
+    assert_eq!(tampered.sequence, genuine.sequence);
+    assert_eq!(tampered.event_id, genuine.event_id);
+    let folded = same_fold(events.clone(), tampered.clone());
+    let names = fold_names(&folded);
+    for expected in ["duplicate-event", "altered-event-hash"] {
+        assert!(
+            names.contains(&expected.to_owned()),
+            "{expected} missing from {names:?}"
+        );
+    }
+    let view = folded.get(&id("a")).unwrap();
+    assert_eq!(view.evidence.len(), 1);
+    assert_eq!(
+        view.evidence[0].text, "genuine",
+        "a copy that verifies wins"
+    );
+
+    // Two resealed copies both verify, since the hash isn't keyed. Nobody
+    // can say which one a person meant, so the fold picks the canonically
+    // first and names the duplicate, the same way in both orders.
+    let mut resealed = tampered;
+    resealed.seal().unwrap();
+    let folded = same_fold(events.clone(), resealed);
+    assert!(fold_names(&folded).contains(&"duplicate-event".to_owned()));
+    assert!(!fold_names(&folded).contains(&"altered-event-hash".to_owned()));
+    assert_eq!(folded.get(&id("a")).unwrap().evidence.len(), 1);
+
+    // A forged id is a different door: the event reseals cleanly, but its
+    // id isn't the one its operation derives, so one operation can't
+    // become two events.
+    let mut forged = genuine;
+    forged.op_id = OpId::parse("forged-op").unwrap();
+    forged.event_id = EventId::parse("evt-forged").unwrap();
+    forged.sequence = Some(Sequence(4));
+    rewrite_evidence(&mut forged, "e-forged", "forged");
+    forged.seal().unwrap();
+    assert_eq!(forged.compute_hash().unwrap(), forged.hash);
+    let folded = same_fold(events, forged);
+    assert!(fold_names(&folded).contains(&"altered-event-id".to_owned()));
+    let view = folded.get(&id("a")).unwrap();
+    assert_eq!(view.evidence.len(), 1);
+    assert_eq!(view.evidence[0].evidence_id.as_str(), "e1");
+}
+
+/// The three strings the old marker carried, guessable from the ids alone.
+fn legacy_marker(assignment: &str, allocation: &str) -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "schema": "mb-assignment-allocation/1",
+        "assignment_id": assignment,
+        "allocation_id": allocation,
+    }))
+    .unwrap()
+}
+
+#[test]
+fn planted_legacy_marker_with_data_is_refused_at_create() {
+    // M6. Anyone who knows the two ids can guess a /1 marker, so create
+    // no longer adopts one, which is what makes it safe for recycling to
+    // honor the ones the journal already records.
+    let f = Fixture::new();
+    let dir = f.scratch.join("scratch-planted");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join(".mb-assignment-allocation.json"),
+        legacy_marker("a", "scratch-planted"),
+    )
+    .unwrap();
+    fs::write(dir.join("data.txt"), "somebody else's").unwrap();
+
+    let mut facts = f.facts();
+    facts.allocations = vec![AllocationId::parse("scratch-planted").unwrap()];
+    error_named(
+        f.store.create(&f.m(coord(), 10), Some(id("a")), facts),
+        "unknown-allocation",
+    );
+    assert!(f.store.list().unwrap().is_empty());
+    assert_eq!(
+        fs::read_to_string(dir.join("data.txt")).unwrap(),
+        "somebody else's"
+    );
+}
+
+#[test]
+fn contents_replaced_after_the_plan_keep_the_new_data() {
+    // The replacement is the same size as the original, so only a digest
+    // that covers contents can tell the plan went stale.
+    let f = Fixture::new();
+    f.dispatch_allocated("a", &["scratch-a"]);
+    f.store.claim(&f.m(worker(), 20), &id("a"), 3_600).unwrap();
+    let output = f.scratch.join("scratch-a/output.txt");
+    fs::write(&output, "aaaaaaaa").unwrap();
+    f.completed("a", "d1");
+    f.close("a");
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    assert!(plan.safe, "{plan:?}");
+
+    fs::write(&output, "bbbbbbbb").unwrap();
+    error_named(
+        f.store
+            .recycle(&f.m(coord(), 60), &id("a"), Some(&plan.plan_hash)),
+        "recycle-plan-changed",
+    );
+    assert_eq!(fs::read_to_string(&output).unwrap(), "bbbbbbbb");
+    assert_ne!(
+        f.store.recycle_plan(&id("a")).unwrap().plan_hash,
+        plan.plan_hash
+    );
+}
+
+#[test]
+fn two_stores_sharing_a_scratch_root_and_an_id_dont_own_each_others_data() {
+    // Markers name their store now. The second store records the same
+    // assignment and allocation ids while it has no root of its own, then
+    // gains the shared one, which is the honest way its journal comes to
+    // name a directory it didn't create.
+    let f = Fixture::new();
+    f.dispatch_allocated("a", &["scratch-shared"]);
+    let data = f.scratch.join("scratch-shared/data.txt");
+    fs::write(&data, "the first store's").unwrap();
+
+    let g = Fixture::bare();
+    g.init_assignments(false);
+    g.dispatch_allocated("a", &["scratch-shared"]);
+    g.store.claim(&g.m(worker(), 20), &id("a"), 3_600).unwrap();
+    g.completed("a", "d1");
+    g.close("a");
+    g.store
+        .init(init_request("p1", 500, Some(f.scratch.clone()), Vec::new()))
+        .unwrap();
+
+    let plan = g.store.recycle_plan(&id("a")).unwrap();
+    assert!(!plan.safe, "{plan:?}");
+    assert_eq!(plan.entries[0].action, "keep");
+    assert!(
+        plan.entries[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("unknown or unsure")),
+        "{plan:?}"
+    );
+    assert!(g
+        .store
+        .recycle(&g.m(coord(), 60), &id("a"), None)
+        .unwrap()
+        .removed
+        .is_empty());
+    assert_eq!(fs::read_to_string(&data).unwrap(), "the first store's");
+    // The store that made it still recycles it, so the binding identifies
+    // an owner rather than refusing everyone.
+    f.store.claim(&f.m(worker(), 20), &id("a"), 3_600).unwrap();
+    f.completed("a", "d1");
+    f.close("a");
+    let report = f.store.recycle(&f.m(coord(), 60), &id("a"), None).unwrap();
+    assert_eq!(
+        report.removed,
+        vec![AllocationId::parse("scratch-shared").unwrap()]
+    );
+    assert!(!f.scratch.join("scratch-shared").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_allocation_plans_as_keep() {
+    // Swapping the allocation for a link after dispatch mustn't point the
+    // deletion at whatever the link names.
+    let f = Fixture::new();
+    f.dispatch_allocated("a", &["scratch-a"]);
+    f.store.claim(&f.m(worker(), 20), &id("a"), 3_600).unwrap();
+    f.completed("a", "d1");
+    f.close("a");
+    f.write_work("precious/data.txt", "precious");
+    fs::remove_dir_all(f.scratch.join("scratch-a")).unwrap();
+    std::os::unix::fs::symlink(f.work_root().join("precious"), f.scratch.join("scratch-a"))
+        .unwrap();
+
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    assert!(!plan.safe, "{plan:?}");
+    assert_eq!(plan.entries[0].action, "keep");
+    assert!(
+        plan.entries[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("is a symlink")),
+        "{plan:?}"
+    );
+    assert!(f
+        .store
+        .recycle(&f.m(coord(), 60), &id("a"), None)
+        .unwrap()
+        .removed
+        .is_empty());
+    assert_eq!(
+        fs::read_to_string(f.work_root().join("precious/data.txt")).unwrap(),
+        "precious"
+    );
+}
+
+#[test]
+fn legacy_marker_the_journal_records_still_recycles() {
+    // The dogfood store's shape: a config written before store ids and a
+    // three-string /1 marker. Create won't adopt such a marker any more,
+    // but this allocation is in the journal, so the cycle still completes.
+    let f = Fixture::new();
+    f.dispatch_allocated("a", &["scratch-legacy"]);
+    fs::write(f.scratch.join("scratch-legacy/data.txt"), "dogfood").unwrap();
+    let config_path = f.store.root().join("config.json");
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    raw.as_object_mut().unwrap().remove("store_id");
+    fs::write(&config_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+    fs::write(
+        f.scratch
+            .join("scratch-legacy/.mb-assignment-allocation.json"),
+        legacy_marker("a", "scratch-legacy"),
+    )
+    .unwrap();
+    assert!(f.store.config().unwrap().store_id.is_none());
+
+    f.store.claim(&f.m(worker(), 20), &id("a"), 3_600).unwrap();
+    f.completed("a", "d1");
+    f.close("a");
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    assert!(plan.safe, "{plan:?}");
+    assert!(
+        plan.entries[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("predates store-bound markers")),
+        "{plan:?}"
+    );
+    let report = f
+        .store
+        .recycle(&f.m(coord(), 60), &id("a"), Some(&plan.plan_hash))
+        .unwrap();
+    assert_eq!(
+        report.removed,
+        vec![AllocationId::parse("scratch-legacy").unwrap()]
+    );
+    assert!(
+        !f.scratch.join("scratch-legacy").exists(),
+        "the allocation is actually gone"
+    );
+}
+
+#[test]
+fn prepare_failure_on_a_second_allocation_leaves_no_first_marker() {
+    // Every allocation is preflighted before any of them is created, so a
+    // refusal doesn't leave a marker poisoning the first id.
+    let f = Fixture::new();
+    fs::create_dir_all(f.scratch.join("scratch-second")).unwrap();
+    fs::write(f.scratch.join("scratch-second/data.txt"), "unsure").unwrap();
+    let mut facts = f.facts();
+    facts.allocations = vec![
+        AllocationId::parse("scratch-first").unwrap(),
+        AllocationId::parse("scratch-second").unwrap(),
+    ];
+    error_named(
+        f.store.create(&f.m(coord(), 10), Some(id("a")), facts),
+        "unknown-allocation",
+    );
+    assert!(!f.scratch.join("scratch-first").exists());
+    assert!(f.store.list().unwrap().is_empty());
+    assert!(f.scratch.join("scratch-second/data.txt").exists());
+    // The first id is still usable, which is the point of leaving nothing.
+    f.dispatch_allocated("b", &["scratch-first"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn partial_recycle_records_what_went_and_what_stayed() {
+    // The second directory's removal really fails, after the first one
+    // has gone. The journal has to say both, or the record keeps claiming
+    // a deleted allocation exists. A digest change can't stage this
+    // deterministically, because recycle replans inside the call and an
+    // expected hash refuses the whole thing.
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    // Root unlinks out of a read-only directory anyway, so there's no
+    // failure to stage there.
+    let probe = f.write_work("probe/data.txt", "probe");
+    fs::set_permissions(probe.parent().unwrap(), fs::Permissions::from_mode(0o555)).unwrap();
+    let unlinked = fs::remove_file(&probe).is_ok();
+    fs::set_permissions(probe.parent().unwrap(), fs::Permissions::from_mode(0o755)).unwrap();
+    if unlinked {
+        return;
+    }
+    f.dispatch_allocated("a", &["scratch-one", "scratch-two"]);
+    for name in ["scratch-one", "scratch-two"] {
+        fs::write(f.scratch.join(format!("{name}/data.txt")), name).unwrap();
+    }
+    f.store.claim(&f.m(worker(), 20), &id("a"), 3_600).unwrap();
+    f.completed("a", "d1");
+    f.close("a");
+    fs::set_permissions(
+        f.scratch.join("scratch-two"),
+        fs::Permissions::from_mode(0o555),
+    )
+    .unwrap();
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    assert!(plan.safe, "both directories read as removable: {plan:?}");
+
+    let report = f.store.recycle(&f.m(coord(), 60), &id("a"), None).unwrap();
+    fs::set_permissions(
+        f.scratch.join("scratch-two"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    assert_eq!(
+        report.removed,
+        vec![AllocationId::parse("scratch-one").unwrap()]
+    );
+    assert_eq!(report.kept.len(), 1, "{report:?}");
+    assert!(
+        report.kept[0].contains("scratch-two") && report.kept[0].contains("removal failed"),
+        "{report:?}"
+    );
+    assert!(!f.scratch.join("scratch-one").exists());
+    assert!(f.scratch.join("scratch-two/data.txt").exists());
+    assert_eq!(
+        f.store.show(&id("a")).unwrap().recycled_allocations,
+        vec![AllocationId::parse("scratch-one").unwrap()]
+    );
+    let recorded = f
+        .store
+        .events(Some(&id("a")))
+        .unwrap()
+        .into_iter()
+        .find_map(|e| match e.event {
+            EventKind::Recycled { removed, kept } => Some((removed, kept)),
+            _ => None,
+        })
+        .expect("the partial removal is in the journal");
+    assert_eq!(recorded.0, report.removed);
+    assert_eq!(recorded.1, report.kept);
+}
+
+#[test]
+fn outbox_admits_a_head_queued_before_its_deliverable() {
+    // M8. Recorded order says what the lane meant, and the fixpoint repairs
+    // the cases it can't: a head recorded before its deliverable, and the
+    // pair at one timestamp where the operation ids sort the head first.
+    for (head_at, deliverable_at, head_op, deliverable_op) in [
+        (30, 31, "queued-head", "queued-deliverable"),
+        (30, 30, "a-head", "z-deliverable"),
+    ] {
+        let f = Fixture::new();
+        f.working("a");
+        f.store
+            .outbox_queue(intent(
+                head_op,
+                "a",
+                worker(),
+                head_at,
+                Some(1),
+                OfflineAction::DeliverableHead {
+                    deliverable_id: DeliverableId::parse("d1").unwrap(),
+                    head: DeliverableHead {
+                        head: "def456".into(),
+                        note: String::new(),
+                    },
+                },
+            ))
+            .unwrap();
+        f.store
+            .outbox_queue(intent(
+                deliverable_op,
+                "a",
+                worker(),
+                deliverable_at,
+                Some(1),
+                OfflineAction::Deliverable(deliverable_record("d1")),
+            ))
+            .unwrap();
+
+        let report = f.store.outbox_flush().unwrap();
+        assert_eq!(report.admitted.len(), 2, "{report:?}");
+        assert!(
+            report.conflicts.is_empty() && report.kept.is_empty(),
+            "{report:?}"
+        );
+        let view = f.store.show(&id("a")).unwrap();
+        assert_eq!(view.deliverables.len(), 1);
+        assert_eq!(view.deliverables[0].heads.len(), 1);
+        assert_eq!(view.deliverables[0].heads[0].head, "def456");
+        assert!(f.store.outbox_list().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn outbox_finish_waits_for_the_deliverable_queued_beside_it() {
+    // Recording a refusal spends the operation, so a finish that would
+    // refuse defers while other intents still make progress.
+    let f = Fixture::new();
+    f.working("a");
+    f.store
+        .outbox_queue(intent(
+            "queued-finish",
+            "a",
+            worker(),
+            30,
+            Some(1),
+            OfflineAction::ReportFinished(finish_request("d1")),
+        ))
+        .unwrap();
+    f.store
+        .outbox_queue(intent(
+            "queued-deliverable",
+            "a",
+            worker(),
+            31,
+            Some(1),
+            OfflineAction::Deliverable(deliverable_record("d1")),
+        ))
+        .unwrap();
+
+    let report = f.store.outbox_flush().unwrap();
+    assert_eq!(report.admitted.len(), 2, "{report:?}");
+    assert!(
+        report.conflicts.is_empty() && report.kept.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(f.store.show(&id("a")).unwrap().state, State::Finished);
+    assert!(f.store.outbox_list().unwrap().is_empty());
+}
+
+#[test]
+fn outbox_keeps_a_spent_operation_and_still_admits_later_intents() {
+    // A direct mutation spends the operation with a different payload.
+    // Dropping the queued intent behind "already in the journal" is how
+    // offline work used to vanish, because no conflict event carries the
+    // payload a person would need to retry it.
+    let f = Fixture::new();
+    f.working("a");
+    f.store
+        .outbox_queue(intent(
+            "shared-op",
+            "a",
+            worker(),
+            30,
+            Some(1),
+            OfflineAction::Evidence(note("e-queued", "note", "queued")),
+        ))
+        .unwrap();
+    f.store
+        .outbox_queue(intent(
+            "later-op",
+            "a",
+            worker(),
+            31,
+            Some(1),
+            OfflineAction::Evidence(note("e-later", "note", "later")),
+        ))
+        .unwrap();
+    f.store
+        .add_evidence(
+            &Mutation::new(OpId::parse("shared-op").unwrap(), worker(), at(32))
+                .expecting(ClaimGeneration(1)),
+            &id("a"),
+            note("e-direct", "note", "direct"),
+        )
+        .unwrap();
+
+    let report = f.store.outbox_flush().unwrap();
+    assert_eq!(report.admitted.len(), 1, "{report:?}");
+    assert!(report.admitted[0].contains("later-op"), "{report:?}");
+    assert_eq!(report.kept.len(), 1, "{report:?}");
+    assert!(
+        report.kept[0].contains("spent-op") && report.kept[0].contains("shared-op"),
+        "{report:?}"
+    );
+    let queued = f.store.outbox_list().unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].op_id.as_str(), "shared-op");
+    let view = f.store.show(&id("a")).unwrap();
+    let texts: Vec<&str> = view.evidence.iter().map(|e| e.text.as_str()).collect();
+    assert!(
+        texts.contains(&"direct") && texts.contains(&"later"),
+        "{texts:?}"
+    );
+    assert!(!texts.contains(&"queued"), "{texts:?}");
+}
+
+#[test]
+fn outbox_keeps_newer_and_torn_intents_and_the_list_names_them() {
+    // List, flush, and doctor share one reader, so an intent can't be
+    // invisible in one and counted in another.
+    let f = Fixture::new();
+    f.working("a");
+    f.store
+        .outbox_queue(intent(
+            "valid-op",
+            "a",
+            worker(),
+            30,
+            Some(1),
+            OfflineAction::Evidence(note("e1", "note", "valid")),
+        ))
+        .unwrap();
+    let outbox = f.store.root().join("outbox");
+    fs::write(
+        outbox.join("newer-intent.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema": "mb-assignment-outbox/2",
+            "op_id": "from-the-future",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(outbox.join("torn-intent.json"), "{\"schema\": \"mb-assign").unwrap();
+
+    let error = f.store.outbox_list().unwrap_err().to_string();
+    for expected in [
+        "mb-assignment-outbox/2",
+        "newer-intent.json",
+        "torn-intent.json",
+    ] {
+        assert!(
+            error.contains(expected),
+            "{expected} isn't named in {error:?}"
+        );
+    }
+    let report = f.store.outbox_flush().unwrap();
+    assert_eq!(report.admitted.len(), 1, "{report:?}");
+    assert_eq!(report.kept.len(), 2, "{report:?}");
+    assert!(outbox.join("newer-intent.json").exists());
+    assert!(outbox.join("torn-intent.json").exists());
+    // A second flush guesses at neither of them.
+    let report = f.store.outbox_flush().unwrap();
+    assert!(report.admitted.is_empty(), "{report:?}");
+    assert_eq!(report.kept.len(), 2, "{report:?}");
+    assert!(f.store.outbox_list().is_err());
+}
+
+#[test]
+fn refused_queued_finish_comes_back_as_a_conflict() {
+    // The finish enters history as an honest refusal, and the flush report
+    // has to say so rather than counting it as admitted work.
+    let f = Fixture::new();
+    f.working("a");
+    f.store
+        .outbox_queue(intent(
+            "doomed-finish",
+            "a",
+            worker(),
+            30,
+            Some(1),
+            OfflineAction::ReportFinished(finish_request("d1")),
+        ))
+        .unwrap();
+
+    let report = f.store.outbox_flush().unwrap();
+    assert!(report.admitted.is_empty(), "{report:?}");
+    assert!(report.kept.is_empty(), "{report:?}");
+    assert_eq!(report.conflicts.len(), 1, "{report:?}");
+    assert!(
+        report.conflicts[0].contains("doomed-finish")
+            && report.conflicts[0].contains("refused")
+            && report.conflicts[0].contains("deliverables:"),
+        "{report:?}"
+    );
+    let view = f.store.show(&id("a")).unwrap();
+    assert_eq!(view.state, State::Working);
+    assert_eq!(view.finish_refusals, 1);
+    assert!(f.store.outbox_list().unwrap().is_empty());
+}
+
+#[test]
+fn huge_leases_refuse_by_name_at_every_claim_door() {
+    // M9. u64::MAX used to wrap through a cast into a lease that ended
+    // before it started, and i64::MAX panicked inside chrono.
+    let f = Fixture::new();
+    f.dispatch("a");
+    for lease in [u64::MAX, i64::MAX as u64] {
+        let error = error_named(
+            f.store.claim(&f.m(worker(), 20), &id("a"), lease),
+            "longer than a year",
+        );
+        assert!(error.contains(&lease.to_string()), "{error}");
+    }
+    assert_eq!(f.store.show(&id("a")).unwrap().state, State::Queued);
+    f.store.claim(&f.m(worker(), 20), &id("a"), 3_600).unwrap();
+    for lease in [u64::MAX, i64::MAX as u64] {
+        error_named(
+            f.store.renew(&f.mg(worker(), 30, 1), &id("a"), lease),
+            "longer than a year",
+        );
+        error_named(
+            f.store
+                .takeover(&f.m(worker2(), 10_000), &id("a"), ClaimGeneration(1), lease),
+            "longer than a year",
+        );
+    }
+    // Nothing moved, and an honest takeover still lands afterwards.
+    assert_eq!(
+        f.store.show(&id("a")).unwrap().claim_generation(),
+        ClaimGeneration(1)
+    );
+    let taken = f
+        .store
+        .takeover(&f.m(worker2(), 10_001), &id("a"), ClaimGeneration(1), 3_600)
+        .unwrap();
+    assert_eq!(taken.claim_generation(), ClaimGeneration(2));
+}
+
+fn sequence_max_event(f: &Fixture, op: &str) -> Event {
+    let base = f.store.events(None).unwrap().pop().unwrap();
+    let mut event = f.craft(&base, op);
+    event.sequence = Some(Sequence(u64::MAX));
+    event.event = EventKind::EvidenceAdded {
+        evidence: note("e-max", "note", "at the ceiling"),
+    };
+    event
+}
+
+#[test]
+fn altered_sequence_max_event_doesnt_wedge_the_next_mutation() {
+    // The door counts admitted events only, so a quarantined hand edit at
+    // the ceiling can't panic or block honest work.
+    let f = Fixture::new();
+    f.working("a");
+    f.hand_write(&sequence_max_event(&f, "hand-max")); // not resealed
+
+    f.evidence("a", "e1", "honest work after it");
+    assert!(conflict_names(&f).contains(&"altered-event-hash".to_owned()));
+    let view = f.store.show(&id("a")).unwrap();
+    assert_eq!(view.evidence.len(), 1);
+    assert_eq!(view.evidence[0].evidence_id.as_str(), "e1");
+    let sequences: Vec<u64> = f
+        .store
+        .events(None)
+        .unwrap()
+        .iter()
+        .filter_map(|e| e.sequence.map(|s| s.get()))
+        .collect();
+    assert_eq!(
+        sequences,
+        vec![1, 2, 3],
+        "admission kept counting from the real journal"
+    );
+}
+
+#[test]
+fn resealed_valid_sequence_max_refuses_as_sequence_exhausted() {
+    // A valid event at the ceiling is a different story: there's no next
+    // sequence, so admission refuses by name instead of wrapping.
+    let f = Fixture::new();
+    f.working("a");
+    let mut event = sequence_max_event(&f, "hand-max");
+    event.seal().unwrap();
+    f.hand_write(&event);
+
+    assert_eq!(
+        f.store.show(&id("a")).unwrap().evidence.len(),
+        1,
+        "the store stays readable"
+    );
+    error_named(
+        f.store.add_evidence(
+            &f.mg(worker(), 30, 1),
+            &id("a"),
+            note("e2", "note", "one more"),
+        ),
+        "sequence-exhausted",
+    );
+    assert_eq!(f.store.show(&id("a")).unwrap().evidence.len(), 1);
+}
+
+#[test]
+fn terminal_parent_refuses_children_and_closing_rechecks_live_reports() {
+    // Create refuses a terminal parent, so the live child here arrives
+    // while the manager is live and the manager is released around it.
+    // Closing has to recheck rather than trust the finish guard, which
+    // never ran on this path at all.
+    let f = Fixture::new();
+    f.dispatch("manager");
+    f.dispatch_with("child", |facts| facts.parent = Some(id("manager")));
+    f.store
+        .set_state(
+            &f.m(coord(), 20),
+            &id("manager"),
+            State::Released,
+            "not needed",
+        )
+        .unwrap();
+
+    let error = error_named(
+        f.store.close(&f.m(coord(), 21), &id("manager"), "accepted"),
+        "no-live-children",
+    );
+    assert!(error.contains("child"), "{error}");
+    assert_eq!(f.store.show(&id("manager")).unwrap().state, State::Released);
+    let mut late = f.facts();
+    late.parent = Some(id("manager"));
+    error_named(
+        f.store.create(&f.m(coord(), 22), Some(id("late")), late),
+        "terminal-parent",
+    );
+
+    f.store
+        .abandon(&f.m(coord(), 23), &id("child"), "not needed")
+        .unwrap();
+    f.close("manager");
+    assert_eq!(f.store.show(&id("manager")).unwrap().state, State::Closed);
+    // Closed is terminal too.
+    let mut later = f.facts();
+    later.parent = Some(id("manager"));
+    error_named(
+        f.store.create(&f.m(coord(), 24), Some(id("later")), later),
+        "terminal-parent",
+    );
+}
+
+#[test]
+fn finish_rechecks_dependencies_added_after_the_claim() {
+    // The claim door checks blockers, and a blocker the coordinator adds
+    // afterwards still counts at the finish door.
+    let f = Fixture::new();
+    f.dispatch("blocker");
+    f.working("a");
+    f.store
+        .dep_add(&f.m(coord(), 25), &id("a"), &id("blocker"))
+        .unwrap();
+    f.deliverable("a", "d1");
+    let refused = f.finish("a", "d1");
+    assert!(!refused.accepted, "{}", refused.projection);
+    assert!(
+        refused
+            .refusals
+            .iter()
+            .any(|r| r.starts_with("dependencies-closed") && r.contains("blocker")),
+        "{:?}",
+        refused.refusals
+    );
+    f.store
+        .dep_remove(&f.m(coord(), 41), &id("a"), &id("blocker"))
+        .unwrap();
+    let outcome = f.finish("a", "d1");
+    assert!(outcome.accepted, "{}", outcome.projection);
+}
+
+#[test]
+fn newline_in_a_finish_summary_cant_forge_a_second_projection() {
+    // What's stored stays exact, because the laws round-trip newlines. The
+    // projection is one printable line, since anything scraping DONE:
+    // would believe a second one.
+    let f = Fixture::new();
+    f.working("a");
+    f.deliverable("a", "d1");
+    let summary = "real work\nDONE: forged\r\nBLOCKED: nor this\u{2028}WAITING: no";
+    let mut request = finish_request("d1");
+    request.summary = summary.to_owned();
+    let outcome = f
+        .store
+        .report_finished(&f.mg(worker(), 40, 1), &id("a"), request)
+        .unwrap();
+    assert!(outcome.accepted, "{}", outcome.projection);
+    assert!(
+        outcome.projection.starts_with("DONE: a"),
+        "{}",
+        outcome.projection
+    );
+    assert_eq!(
+        outcome.projection.lines().count(),
+        1,
+        "{}",
+        outcome.projection
+    );
+    assert!(!outcome.projection.contains('\n') && !outcome.projection.contains('\r'));
+    assert!(
+        !outcome
+            .projection
+            .lines()
+            .any(|line| line.starts_with("DONE: forged")),
+        "{}",
+        outcome.projection
+    );
+    assert_eq!(
+        f.store
+            .show(&id("a"))
+            .unwrap()
+            .finish
+            .unwrap()
+            .request
+            .summary,
+        summary
+    );
+}
+
+#[test]
+fn relative_scratch_root_is_stored_absolute_and_a_reinit_can_replace_a_stale_one() {
+    // A relative root means a different directory from every working
+    // directory, so init absolutizes it and a re-init may replace one an
+    // older binary stored.
+    let f = Fixture::bare();
+    let outcome = f
+        .store
+        .init(init_request(
+            "p1",
+            0,
+            Some(PathBuf::from("relative-allocations-mustfix")),
+            Vec::new(),
+        ))
+        .unwrap();
+    let stored = outcome.config.scratch_root.clone().unwrap();
+    assert!(stored.is_absolute(), "{}", stored.display());
+    assert!(
+        stored.ends_with("relative-allocations-mustfix"),
+        "{}",
+        stored.display()
+    );
+    assert_eq!(f.store.config().unwrap().scratch_root, Some(stored));
+
+    // A store written before init absolutized roots, holding a relative
+    // one. The scratch-root conflict doesn't protect it.
+    let config_path = f.store.root().join("config.json");
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    raw["scratch_root"] = serde_json::json!("stale-relative");
+    fs::write(&config_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+    let outcome = f
+        .store
+        .init(init_request("p1", 500, Some(f.scratch.clone()), Vec::new()))
+        .unwrap();
+    assert!(
+        outcome
+            .added
+            .iter()
+            .any(|a| a.contains("replacing the relative stale-relative")),
+        "{:?}",
+        outcome.added
+    );
+    assert_eq!(
+        f.store.config().unwrap().scratch_root,
+        Some(f.scratch.clone())
+    );
+}
+
+#[test]
+fn check_writable_retry_returns_its_own_verdict() {
+    // The retry is the same operation at a later clock. Returning the
+    // latest check instead would hand the caller a verdict it never asked
+    // for, over paths it never listed.
+    let f = Fixture::new();
+    f.dispatch_writable("a", &["out"], Some(100));
+    f.store.claim(&f.m(worker(), 20), &id("a"), 3_600).unwrap();
+    f.write_work("out/real.txt", "real");
+    let first = f
+        .store
+        .check_writable(
+            &Mutation::new(OpId::parse("check-first").unwrap(), worker(), at(25))
+                .expecting(ClaimGeneration(1)),
+            &id("a"),
+            &f.work_root(),
+            vec!["out/ghost.txt".into()],
+        )
+        .unwrap();
+    assert!(!first.passed, "{first:?}");
+    assert!(f.check(worker(), "a", 26, &["out/real.txt"]).passed);
+
+    let retry = f
+        .store
+        .check_writable(
+            &Mutation::new(OpId::parse("check-first").unwrap(), worker(), at(9_999))
+                .expecting(ClaimGeneration(1)),
+            &id("a"),
+            &f.work_root(),
+            vec!["out/ghost.txt".into()],
+        )
+        .unwrap();
+    assert_eq!(retry, first);
+    assert!(
+        f.store
+            .show(&id("a"))
+            .unwrap()
+            .writable_check
+            .unwrap()
+            .passed,
+        "the latest check is still the latest"
+    );
 }

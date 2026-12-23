@@ -59,3 +59,44 @@ Storage lives under `.minibeads/assignments/`: `config.json`, append-only
 events in `records/<id>/events/`, the mutable claim in `claims/`, and queued
 intent in `outbox/`. Human issue files are never written by this code, and a
 test proves they stay byte-identical across a full lifecycle.
+
+## Who may take which door
+
+Actors are self-asserted environment variables, so this is protocol rather
+than security. The protocol still checks somebody, though, because a door
+that checks nobody lets a stray lane delete working scratch.
+
+Holder work — evidence about your own progress, deliverables, checks,
+reports, intermediate states, renewals — needs the active holder and the
+claim generation the claim handed out. Omitting `--claim-generation` refuses
+by name instead of stamping the current generation for the caller, since the
+same session can lose a claim and win a later one and only the generation
+tells its old intent apart. Dependency edits, closing, reopening, abandoning,
+releasing work outright, and recycling belong to a lane the config declares
+with `--coordinator-lane`; standing isn't coordinating, and creating an
+assignment doesn't make its creator the coordinator. Growing records take
+either side, because a coordinator legitimately links a brief before a claim
+and records a landed head after the finish. A parent edge needs the
+coordinator or the parent's holder, and a terminal parent accepts no new
+children.
+
+Two consequences are worth knowing before they surprise anyone. A store that
+declares no coordinator can't close anything until a re-init adds one, and
+the refusal says so. And an assignment dispatched with an invalid writable
+prefix before prefixes were validated can't pass a new check, because there's
+no verb to edit dispatch facts; abandoning and redispatching is the route.
+
+Recycling needs an accepted finish that collected the declared outputs.
+Evidence whose kind says "harvest" is a note about collection rather than the
+fact of it. The plan digest covers the directory, its store-bound marker, and
+its contents, execution rechecks each directory just before removing it, and
+markers written before they named their store are honored only for allocations
+the journal already records — create won't adopt one. Reading contents happens
+under the store lock, so a very large scratch tree will hold claims up while
+it's hashed.
+
+Assignment commands never run core transaction recovery. A pending core
+journal refuses reads and mutations alike by name, which is what keeps
+`--readonly` honest and human issues untouched; a core command recovers it.
+Flush, recycle, and doctor exit 3 when live trouble needs a person, while
+historical refused claims stay in doctor's list without failing it.

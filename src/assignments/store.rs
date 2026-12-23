@@ -98,6 +98,20 @@ pub struct DoctorReport {
     pub notes: Vec<String>,
 }
 
+impl DoctorReport {
+    /// Live trouble, as opposed to history. A duplicate claim the door
+    /// refused last week stays in the conflict list, because that's the
+    /// record, but it shouldn't make the store unhealthy forever.
+    pub fn needs_attention(&self) -> bool {
+        self.conflicts.iter().any(|c| {
+            !matches!(
+                c.name.as_str(),
+                "duplicate-claim" | "stale-claim" | "claim-refused" | "offline-conflict"
+            )
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ReadyDuration {
     pub assignment_id: AssignmentId,
@@ -144,6 +158,11 @@ pub struct RecycleEntry {
     pub path: Option<PathBuf>,
     pub action: String,
     pub reasons: Vec<String>,
+    /// Digest of the directory itself — identity, marker bytes, and every
+    /// entry's contents — so a plan hash can't outlive the data it planned
+    /// over. Absent when there was nothing readable to digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -261,11 +280,16 @@ impl AssignmentStore {
             .join(format!("{}.json", sha256_hex(op.as_str().as_bytes())))
     }
 
+    /// The store lock, without core transaction recovery. Reads get a
+    /// consistent snapshot of many small files this way, and no assignment
+    /// command — read or mutation, `--readonly` or not — ever rolls back a
+    /// human issue: a pending core journal refuses by name until a core
+    /// command recovers it.
     fn lock(&self) -> Result<Lock> {
         if !self.is_initialized() {
             return Err(AssignmentError::NotInitialized(self.beads_dir.clone()));
         }
-        Ok(Lock::acquire(&self.beads_dir)?)
+        Ok(Lock::acquire_without_recovery(&self.beads_dir)?)
     }
 
     /// Opt this store in, or add the config an opted-in store still lacks.
@@ -285,7 +309,9 @@ impl AssignmentStore {
                 self.beads_dir.display()
             )));
         }
-        let _lock = Lock::acquire(&self.beads_dir)?;
+        let mut request = request;
+        request.scratch_root = request.scratch_root.map(|root| absolute_path(&root));
+        let _lock = Lock::acquire_without_recovery(&self.beads_dir)?;
         if self.is_initialized() {
             return self.reinit(request);
         }
@@ -302,6 +328,12 @@ impl AssignmentStore {
             transition_table_hash: transition_table_hash(),
             lane_exemptions,
             scratch_root: request.scratch_root,
+            store_id: Some(
+                rand::random::<[u8; 16]>()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect(),
+            ),
             extra: Map::new(),
         };
         write_json(&self.config_path(), &config)?;
@@ -337,6 +369,17 @@ impl AssignmentStore {
                 // Path equality normalizes separators, so a trailing slash
                 // is the same root rather than a contradiction.
                 Some(existing) if *existing == root => {}
+                // A relative root written before init absolutized them means
+                // a different directory from every working directory, so a
+                // re-init may replace it with the absolute one it names.
+                Some(existing) if existing.is_relative() => {
+                    added.push(format!(
+                        "scratch root {} (replacing the relative {})",
+                        root.display(),
+                        existing.display()
+                    ));
+                    config.scratch_root = Some(root);
+                }
                 Some(existing) => {
                     return Err(conflict(
                         "scratch-root-conflict",
@@ -393,6 +436,29 @@ impl AssignmentStore {
         let value: Value = serde_json::from_str(&text)?;
         refuse_forbidden_keys(&value)?;
         Ok(serde_json::from_value(value)?)
+    }
+}
+
+/// A scratch root as an absolute path, without canonicalizing: the root
+/// usually doesn't exist yet, and a symlink in it is the owner's choice.
+/// `.` and `..` fold away lexically so the same root compares equal however
+/// it's spelled.
+fn absolute_path(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if absolute.is_absolute() && !out.is_absolute() {
+        Path::new("/").join(out)
+    } else {
+        out
     }
 }
 
@@ -560,6 +626,16 @@ impl AssignmentStore {
     }
 }
 
+/// Who may take one door. Holder work needs the active holder and its
+/// generation; coordinator work needs a lane the config declares; growing
+/// records take either, because both sides legitimately write them.
+#[derive(Clone, Copy)]
+enum Authority {
+    Holder,
+    Coordinator,
+    HolderOrCoordinator,
+}
+
 fn fp(action: &str, m: &Mutation, id: &AssignmentId, payload: Value) -> String {
     fingerprint(&json!({
         "action": action,
@@ -572,6 +648,59 @@ fn fp(action: &str, m: &Mutation, id: &AssignmentId, payload: Value) -> String {
 
 fn value<T: Serialize>(item: &T) -> Value {
     serde_json::to_value(item).unwrap_or(Value::Null)
+}
+
+/// The fingerprint one queueable action admits under, shared by the direct
+/// doors and the outbox so flush can't drift from the doors it's replaying.
+/// That sharing is what lets flush tell its own acknowledged intent from a
+/// different mutation that already spent the operation.
+fn action_fingerprint(m: &Mutation, id: &AssignmentId, action: &OfflineAction) -> String {
+    match action {
+        OfflineAction::Evidence(e) => fp("evidence", m, id, value(e)),
+        OfflineAction::Deliverable(d) => fp("deliverable", m, id, value(d)),
+        OfflineAction::DeliverableHead {
+            deliverable_id,
+            head,
+        } => fp(
+            "deliverable-head",
+            m,
+            id,
+            json!({ "deliverable_id": deliverable_id.as_str(), "head": value(head) }),
+        ),
+        OfflineAction::Message(message) => fp("link-message", m, id, value(message)),
+        OfflineAction::State { to, reason } => fp(
+            "state",
+            m,
+            id,
+            json!({ "to": to.as_str(), "reason": reason }),
+        ),
+        OfflineAction::DependencyAdded { blocker } => {
+            fp("dep-add", m, id, json!({ "blocker": blocker.as_str() }))
+        }
+        OfflineAction::DependencyRemoved { blocker } => {
+            fp("dep-remove", m, id, json!({ "blocker": blocker.as_str() }))
+        }
+        OfflineAction::ReportFinished(request) => fp("report-finished", m, id, value(request)),
+        OfflineAction::ReportBlocked(claim) => fp("report-blocked", m, id, value(claim)),
+        OfflineAction::ReportWaiting(claim) => fp("report-waiting", m, id, value(claim)),
+        OfflineAction::Claim { lease_seconds } => {
+            fp("claim", m, id, json!({ "lease_seconds": lease_seconds }))
+        }
+    }
+}
+
+/// A lease end the calendar can hold. Four hours is the default and a year
+/// is generous; `u64::MAX` used to wrap through a cast into a lease that
+/// ended before it started, and `i64::MAX` panicked inside chrono.
+fn lease_until(m: &Mutation, lease_seconds: u64) -> Result<Timestamp> {
+    const MAX_LEASE_SECONDS: u64 = 366 * 24 * 60 * 60;
+    if lease_seconds > MAX_LEASE_SECONDS {
+        return Err(invalid(format!(
+            "a lease of {lease_seconds} seconds is longer than a year, and claims are meant to become contestable; ask for at most {MAX_LEASE_SECONDS}"
+        )));
+    }
+    m.at.checked_add_seconds(lease_seconds as i64)
+        .ok_or_else(|| invalid("the lease ends outside the calendar this mb can record"))
 }
 
 impl AssignmentStore {
@@ -587,7 +716,9 @@ impl AssignmentStore {
     /// under the same operation is a spent-op conflict, and a recorded refusal
     /// replays as the same refusal.
     fn prior(loaded: &Loaded, m: &Mutation, fingerprint: &str) -> Result<Option<Event>> {
-        let Some(event) = loaded.raw_events.iter().find(|e| e.op_id == m.op_id) else {
+        // Admitted events only: an altered or forged copy in the raw
+        // journal can't spend somebody's operation.
+        let Some(event) = loaded.folded.events.iter().find(|e| e.op_id == m.op_id) else {
             return Ok(None);
         };
         if event.op_fingerprint != fingerprint {
@@ -612,13 +743,23 @@ impl AssignmentStore {
         generation: ClaimGeneration,
         kind: EventKind,
     ) -> Result<Event> {
+        // Admitted events only, checked: a quarantined hand edit at
+        // u64::MAX used to panic the next mutation, and a valid event
+        // there refuses by name instead of wrapping.
         let sequence = loaded
-            .raw_events
+            .folded
+            .events
             .iter()
             .filter_map(|e| e.sequence.map(|s| s.get()))
             .max()
             .unwrap_or(0)
-            + 1;
+            .checked_add(1)
+            .ok_or_else(|| {
+                conflict(
+                    "sequence-exhausted",
+                    "the journal already carries the largest sequence there is, so nothing else can be admitted",
+                )
+            })?;
         let mut event = Event {
             schema: EVENT_SCHEMA.into(),
             event_id: EventId::from_op(&m.op_id),
@@ -701,8 +842,25 @@ impl AssignmentStore {
         }
     }
 
+    /// The current holder, saying which generation it holds. Both halves
+    /// matter: the digest names one session, but the same session can lose
+    /// a claim and win a later one, and only the generation tells its old
+    /// intent from its current work. Omitting it used to stamp the current
+    /// generation for the caller, which made the fence opt-in.
     fn expect_holder(view: &AssignmentView, m: &Mutation) -> Result<()> {
-        Self::expect_generation(view, m)?;
+        match m.expected_claim_generation {
+            None => {
+                return Err(conflict(
+                    "missing-claim-generation",
+                    format!(
+                        "moving {} as its holder needs --claim-generation {}, the generation the claim handed out, so a superseded session can't just leave the fence off",
+                        view.assignment_id,
+                        view.claim_generation()
+                    ),
+                ))
+            }
+            Some(_) => Self::expect_generation(view, m)?,
+        }
         match view.active_claim().and_then(|c| c.holder.as_ref()) {
             Some(holder) if holder.same_agent(&m.actor) => Ok(()),
             Some(holder) => Err(conflict(
@@ -721,6 +879,69 @@ impl AssignmentStore {
                     view.assignment_id
                 ),
             )),
+        }
+    }
+
+    fn is_coordinator(config: &Config, actor: &Actor) -> bool {
+        config.lane_exemptions.iter().any(|e| {
+            e.kind == ExemptionKind::Coordinator
+                && e.registry == actor.registry
+                && e.lane == actor.lane
+        })
+    }
+
+    /// A lane the config declares as coordinator. Standing isn't
+    /// coordinating, names aren't evidence, and creating an assignment
+    /// doesn't make its creator the coordinator. Actors are self-asserted,
+    /// so this is the protocol checking somebody, not a security boundary.
+    fn expect_coordinator(loaded: &Loaded, view: &AssignmentView, m: &Mutation) -> Result<()> {
+        Self::expect_generation(view, m)?;
+        if Self::is_coordinator(&loaded.config, &m.actor) {
+            return Ok(());
+        }
+        let declared: Vec<String> = loaded
+            .config
+            .lane_exemptions
+            .iter()
+            .filter(|e| e.kind == ExemptionKind::Coordinator)
+            .map(|e| e.lane_label())
+            .collect();
+        Err(conflict(
+            "not-the-coordinator",
+            if declared.is_empty() {
+                format!(
+                    "{} isn't a declared coordinator for {}, and this store declares none yet; re-init with --coordinator-lane REGISTRY/LANE to add one, because terminal and dependency decisions need a named lane",
+                    m.actor.label(),
+                    view.assignment_id
+                )
+            } else {
+                format!(
+                    "{} isn't a declared coordinator for {}, and the config declares {}; a worker finishes its own work, while closing, abandoning, reopening, dependency edits, and recycling stay with the coordinator",
+                    m.actor.label(),
+                    view.assignment_id,
+                    declared.join(", ")
+                )
+            },
+        ))
+    }
+
+    fn authorize(
+        loaded: &Loaded,
+        view: &AssignmentView,
+        m: &Mutation,
+        authority: Authority,
+    ) -> Result<()> {
+        match authority {
+            Authority::Holder => Self::expect_holder(view, m),
+            Authority::Coordinator => Self::expect_coordinator(loaded, view, m),
+            // The coordinator records harvest notes, landed heads, and
+            // brief links around a claim, so growing records take either
+            // side. A coordinator who also holds the claim takes this branch
+            // here, while holder-only verbs still demand the generation.
+            Authority::HolderOrCoordinator if Self::is_coordinator(&loaded.config, &m.actor) => {
+                Self::expect_generation(view, m)
+            }
+            Authority::HolderOrCoordinator => Self::expect_holder(view, m),
         }
     }
 
@@ -801,29 +1022,73 @@ impl AssignmentStore {
         let Some(root) = &config.scratch_root else {
             return Ok(());
         };
+        // Preflight every allocation before creating any of them, so a
+        // refusal on the second doesn't leave the first one's marker
+        // poisoning that id for every other assignment.
+        let mut wanted = Vec::new();
         for allocation in &facts.allocations {
             let dir = root.join(allocation.as_str());
-            if dir.exists() {
-                if marker_matches(&dir, id, allocation) {
-                    continue;
+            match fs::symlink_metadata(&dir) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    wanted.push((dir, allocation.clone()))
                 }
-                return Err(conflict(
-                    "unknown-allocation",
-                    format!(
-                        "{} already exists without this prototype's marker for {id}/{allocation}, so unsure data is kept and the dispatch won't claim it",
-                        dir.display()
-                    ),
-                ));
+                Err(error) => return Err(error.into()),
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                    return Err(conflict(
+                        "unknown-allocation",
+                        format!(
+                            "{} already exists and isn't a plain directory this prototype made, so unsure data is kept and the dispatch won't claim it",
+                            dir.display()
+                        ),
+                    ))
+                }
+                Ok(_) => {
+                    // The one adoption that's legitimate: a crash between
+                    // preparing and admitting leaves a directory holding
+                    // only this store's marker for this dispatch, and a
+                    // retry claims it. Data beside the marker, a legacy
+                    // marker, or another store's marker all mean somebody
+                    // else's directory.
+                    let only_marker = fs::read_dir(&dir).is_ok_and(|entries| {
+                        let names: Vec<_> = entries
+                            .flatten()
+                            .map(|e| e.file_name().to_string_lossy().into_owned())
+                            .collect();
+                        names == [".mb-assignment-allocation.json"]
+                    });
+                    if marker_state(&dir, config, id, allocation) == MarkerState::Own
+                        && only_marker
+                    {
+                        continue;
+                    }
+                    return Err(conflict(
+                        "unknown-allocation",
+                        format!(
+                            "{} already exists without this store's lone marker for {id}/{allocation}, so unsure data is kept and the dispatch won't claim it",
+                            dir.display()
+                        ),
+                    ));
+                }
             }
-            fs::create_dir_all(&dir)?;
-            write_json(
-                &dir.join(".mb-assignment-allocation.json"),
-                &json!({
-                    "schema": "mb-assignment-allocation/1",
-                    "assignment_id": id.as_str(),
-                    "allocation_id": allocation.as_str(),
-                }),
-            )?;
+        }
+        fs::create_dir_all(root)?;
+        let mut created: Vec<PathBuf> = Vec::new();
+        for (dir, allocation) in wanted {
+            let outcome = fs::create_dir(&dir)
+                .map_err(AssignmentError::from)
+                .and_then(|()| {
+                    created.push(dir.clone());
+                    write_json(
+                        &dir.join(".mb-assignment-allocation.json"),
+                        &marker_value(config, id, &allocation),
+                    )
+                });
+            if let Err(error) = outcome {
+                for dir in created {
+                    let _ = fs::remove_dir_all(dir);
+                }
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -906,6 +1171,33 @@ impl AssignmentStore {
                 ));
             }
         }
+        if let Some(parent_id) = &facts.parent {
+            let parent = Self::view_of(&loaded, parent_id)?;
+            if parent.state.is_terminal() {
+                return Err(conflict(
+                    "terminal-parent",
+                    format!("{parent_id} is {}, so a new live child can't attach to it after the finish door already judged its reports", parent.state),
+                ));
+            }
+            // A stranger's child would block the manager's finish, so the
+            // parent edge needs the coordinator or the parent's own holder
+            // at the generation it holds.
+            if !Self::is_coordinator(&loaded.config, &m.actor) {
+                Self::expect_holder(&parent, m)?;
+            }
+        }
+        for continued in &facts.continued_deliverables {
+            let previous = Self::view_of(&loaded, &continued.previous_assignment_id)?;
+            if previous.deliverable(&continued.deliverable_id).is_none() {
+                return Err(conflict(
+                    "missing-deliverable",
+                    format!(
+                        "revival is only for the same recorded deliverable, and {} never recorded {}",
+                        continued.previous_assignment_id, continued.deliverable_id
+                    ),
+                ));
+            }
+        }
         let task_present = facts
             .task_ref
             .as_ref()
@@ -927,15 +1219,61 @@ impl AssignmentStore {
     }
 }
 
-pub(super) fn marker_matches(dir: &Path, id: &AssignmentId, allocation: &AllocationId) -> bool {
-    fs::read_to_string(dir.join(".mb-assignment-allocation.json"))
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MarkerState {
+    /// This store's marker for this assignment and allocation.
+    Own,
+    /// The three-string marker written before markers named their store.
+    /// Create never adopts one, which is what makes it safe for recycling
+    /// to honor the ones the journal already records.
+    Legacy,
+    Unknown,
+}
+
+fn marker_value(config: &Config, id: &AssignmentId, allocation: &AllocationId) -> Value {
+    json!({
+        "schema": "mb-assignment-allocation/2",
+        "assignment_id": id.as_str(),
+        "allocation_id": allocation.as_str(),
+        "partition": config.partition.as_str(),
+        // Unkeyed, because actors share a user and this isn't a security
+        // boundary. What it stops is guessing a marker from the ids alone
+        // and two stores sharing a scratch root owning each other's data.
+        "binding": sha256_hex(format!(
+            "mb-assignment-allocation/2\0{}\0{}\0{}\0{}",
+            config.store_identity(), config.partition, id, allocation
+        ).as_bytes()),
+    })
+}
+
+pub(super) fn marker_state(
+    dir: &Path,
+    config: &Config,
+    id: &AssignmentId,
+    allocation: &AllocationId,
+) -> MarkerState {
+    let path = dir.join(".mb-assignment-allocation.json");
+    if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+        return MarkerState::Unknown;
+    }
+    let Some(marker) = fs::read_to_string(&path)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .is_some_and(|marker| {
-            marker.get("schema").and_then(Value::as_str) == Some("mb-assignment-allocation/1")
-                && marker.get("assignment_id").and_then(Value::as_str) == Some(id.as_str())
-                && marker.get("allocation_id").and_then(Value::as_str) == Some(allocation.as_str())
-        })
+    else {
+        return MarkerState::Unknown;
+    };
+    if marker == marker_value(config, id, allocation) {
+        return MarkerState::Own;
+    }
+    let legacy = marker.as_object().is_some_and(|map| map.len() == 3)
+        && marker.get("schema").and_then(Value::as_str) == Some("mb-assignment-allocation/1")
+        && marker.get("assignment_id").and_then(Value::as_str) == Some(id.as_str())
+        && marker.get("allocation_id").and_then(Value::as_str) == Some(allocation.as_str());
+    if legacy {
+        MarkerState::Legacy
+    } else {
+        MarkerState::Unknown
+    }
 }
 
 impl AssignmentStore {
@@ -963,17 +1301,26 @@ impl AssignmentStore {
             .map(|view| view.assignment_id.clone())
     }
 
-    fn new_claim(view: &AssignmentView, m: &Mutation, lease_seconds: u64) -> Claim {
-        Claim {
+    fn new_claim(view: &AssignmentView, m: &Mutation, until: Timestamp) -> Result<Claim> {
+        Ok(Claim {
             schema: CLAIM_SCHEMA.into(),
             assignment_id: view.assignment_id.clone(),
             holder: Some(m.actor.clone()),
-            generation: view.claim_generation().next(),
+            generation: view.claim_generation().checked_next().ok_or_else(|| {
+                conflict(
+                    "generation-exhausted",
+                    format!(
+                        "{} is at claim generation {} and there's no next generation to fence with",
+                        view.assignment_id,
+                        view.claim_generation()
+                    ),
+                )
+            })?,
             claimed_at: Some(m.at),
-            until: Some(m.at.add_seconds(lease_seconds as i64)),
+            until: Some(until),
             op_id: m.op_id.clone(),
             extra: Map::new(),
-        }
+        })
     }
 
     /// Claim an unclaimed assignment. The claim is final inside the partition
@@ -985,6 +1332,7 @@ impl AssignmentStore {
         id: &AssignmentId,
         lease_seconds: u64,
     ) -> Result<AssignmentView> {
+        let until = lease_until(m, lease_seconds)?;
         let _lock = self.lock()?;
         let loaded = self.load_mutable()?;
         let fingerprint = fp("claim", m, id, json!({ "lease_seconds": lease_seconds }));
@@ -1046,7 +1394,7 @@ impl AssignmentStore {
         if let Some(busy) = Self::lane_busy(&loaded, m, id) {
             return Err(refuse(self, "claim-refused", format!("lane {}/{} already holds live assignment {busy}, and one active assignment per lane is the default unless config declares a coordinator or standing exemption", m.actor.registry, m.actor.lane), Some(m.actor.label()))?);
         }
-        let claim = Self::new_claim(&view, m, lease_seconds);
+        let claim = Self::new_claim(&view, m, until)?;
         let generation = claim.generation;
         self.admit(
             &loaded,
@@ -1072,6 +1420,7 @@ impl AssignmentStore {
         expected: ClaimGeneration,
         lease_seconds: u64,
     ) -> Result<AssignmentView> {
+        let until = lease_until(m, lease_seconds)?;
         let _lock = self.lock()?;
         let loaded = self.load_mutable()?;
         let fingerprint = fp(
@@ -1113,7 +1462,7 @@ impl AssignmentStore {
                 Some(m.actor.label()),
             )?);
         }
-        let new_claim = Self::new_claim(&view, m, lease_seconds);
+        let new_claim = Self::new_claim(&view, m, until)?;
         let generation = new_claim.generation;
         self.admit(
             &loaded,
@@ -1137,6 +1486,7 @@ impl AssignmentStore {
         id: &AssignmentId,
         lease_seconds: u64,
     ) -> Result<AssignmentView> {
+        let until = lease_until(m, lease_seconds)?;
         let _lock = self.lock()?;
         let loaded = self.load_mutable()?;
         let fingerprint = fp("renew", m, id, json!({ "lease_seconds": lease_seconds }));
@@ -1152,9 +1502,7 @@ impl AssignmentStore {
             id,
             view.epoch,
             view.claim_generation(),
-            EventKind::ClaimRenewed {
-                until: m.at.add_seconds(lease_seconds as i64),
-            },
+            EventKind::ClaimRenewed { until },
         )?;
         self.after(id)
     }
@@ -1203,6 +1551,7 @@ impl AssignmentStore {
         m: &Mutation,
         id: &AssignmentId,
         fingerprint: String,
+        authority: Authority,
         plan: impl FnOnce(&Loaded, &AssignmentView) -> Result<Option<EventKind>>,
     ) -> Result<AssignmentView> {
         let loaded = self.load_mutable()?;
@@ -1210,12 +1559,20 @@ impl AssignmentStore {
             return Self::view_of(&loaded, id);
         }
         let view = Self::view_of(&loaded, id)?;
-        Self::expect_generation(&view, m)?;
+        Self::authorize(&loaded, &view, m, authority)?;
         match plan(&loaded, &view)? {
             None => Ok(view),
             Some(kind) => {
                 let epoch = if matches!(kind, EventKind::Reopened { .. }) {
-                    view.epoch.next()
+                    view.epoch.checked_next().ok_or_else(|| {
+                        conflict(
+                            "epoch-exhausted",
+                            format!(
+                                "{id} is in epoch {} and there's no next epoch to reopen into",
+                                view.epoch
+                            ),
+                        )
+                    })?
                 } else {
                     view.epoch
                 };
@@ -1248,8 +1605,14 @@ impl AssignmentStore {
         id: &AssignmentId,
         blocker: &AssignmentId,
     ) -> Result<AssignmentView> {
-        let fingerprint = fp("dep-add", m, id, json!({ "blocker": blocker.as_str() }));
-        self.simple(m, id, fingerprint, |loaded, view| {
+        let fingerprint = action_fingerprint(
+            m,
+            id,
+            &OfflineAction::DependencyAdded {
+                blocker: blocker.clone(),
+            },
+        );
+        self.simple(m, id, fingerprint, Authority::Coordinator, |loaded, view| {
             if view.dependencies.contains(blocker) {
                 return Ok(None);
             }
@@ -1278,8 +1641,14 @@ impl AssignmentStore {
         id: &AssignmentId,
         blocker: &AssignmentId,
     ) -> Result<AssignmentView> {
-        let fingerprint = fp("dep-remove", m, id, json!({ "blocker": blocker.as_str() }));
-        self.simple(m, id, fingerprint, |_, view| {
+        let fingerprint = action_fingerprint(
+            m,
+            id,
+            &OfflineAction::DependencyRemoved {
+                blocker: blocker.clone(),
+            },
+        );
+        self.simple(m, id, fingerprint, Authority::Coordinator, |_, view| {
             Ok(view
                 .dependencies
                 .contains(blocker)
@@ -1304,11 +1673,17 @@ impl AssignmentStore {
         id: &AssignmentId,
         evidence: Evidence,
     ) -> Result<AssignmentView> {
-        let fingerprint = fp("evidence", m, id, value(&evidence));
-        self.simple(m, id, fingerprint, |_, view| {
+        let fingerprint = action_fingerprint(m, id, &OfflineAction::Evidence(evidence.clone()));
+        self.simple(m, id, fingerprint, Authority::HolderOrCoordinator, |_, view| {
             match view.evidence.iter().find(|e| e.evidence_id == evidence.evidence_id) {
                 Some(existing) if *existing == evidence => Ok(None),
                 Some(_) => Err(conflict("duplicate-evidence", format!("evidence {} on {id} already exists with different content; add a correction that supersedes it", evidence.evidence_id))),
+                None if evidence.supersedes.as_ref().is_some_and(|old| {
+                    !view.evidence.iter().any(|e| &e.evidence_id == old)
+                }) =>
+                {
+                    Err(conflict("missing-evidence", format!("evidence {} supersedes {}, which {id} never recorded", evidence.evidence_id, evidence.supersedes.as_ref().expect("checked"))))
+                }
                 None => Ok(Some(EventKind::EvidenceAdded { evidence })),
             }
         })
@@ -1329,8 +1704,9 @@ impl AssignmentStore {
         id: &AssignmentId,
         deliverable: Deliverable,
     ) -> Result<AssignmentView> {
-        let fingerprint = fp("deliverable", m, id, value(&deliverable));
-        self.simple(m, id, fingerprint, |_, view| {
+        let fingerprint =
+            action_fingerprint(m, id, &OfflineAction::Deliverable(deliverable.clone()));
+        self.simple(m, id, fingerprint, Authority::HolderOrCoordinator, |_, view| {
             match view.deliverable(&deliverable.deliverable_id) {
                 Some(existing)
                     if (!deliverable.kind.is_empty() && deliverable.kind != existing.kind)
@@ -1361,13 +1737,15 @@ impl AssignmentStore {
         deliverable_id: &DeliverableId,
         head: DeliverableHead,
     ) -> Result<AssignmentView> {
-        let fingerprint = fp(
-            "deliverable-head",
+        let fingerprint = action_fingerprint(
             m,
             id,
-            json!({ "deliverable_id": deliverable_id.as_str(), "head": value(&head) }),
+            &OfflineAction::DeliverableHead {
+                deliverable_id: deliverable_id.clone(),
+                head: head.clone(),
+            },
         );
-        self.simple(m, id, fingerprint, |_, view| match view.deliverable(deliverable_id) {
+        self.simple(m, id, fingerprint, Authority::HolderOrCoordinator, |_, view| match view.deliverable(deliverable_id) {
             None => Err(conflict("missing-deliverable", format!("{id} has no deliverable {deliverable_id}; add the deliverable before its heads"))),
             Some(existing) if existing.heads.contains(&head) => Ok(None),
             Some(_) => Ok(Some(EventKind::DeliverableHeadAdded { deliverable_id: deliverable_id.clone(), head })),
@@ -1389,10 +1767,17 @@ impl AssignmentStore {
         id: &AssignmentId,
         message: LinkedMessage,
     ) -> Result<AssignmentView> {
-        let fingerprint = fp("link-message", m, id, value(&message));
-        self.simple(m, id, fingerprint, |_, view| {
-            Ok((!view.messages.contains(&message)).then_some(EventKind::MessageLinked { message }))
-        })
+        let fingerprint = action_fingerprint(m, id, &OfflineAction::Message(message.clone()));
+        self.simple(
+            m,
+            id,
+            fingerprint,
+            Authority::HolderOrCoordinator,
+            |_, view| {
+                Ok((!view.messages.contains(&message))
+                    .then_some(EventKind::MessageLinked { message }))
+            },
+        )
     }
 }
 
@@ -1426,13 +1811,22 @@ impl AssignmentStore {
             State::Abandoned => return Err(invalid("abandoning is its own verb: `mb assignment abandon`")),
             _ => {}
         }
-        let fingerprint = fp(
-            "state",
+        let fingerprint = action_fingerprint(
             m,
             id,
-            json!({ "to": to.as_str(), "reason": reason }),
+            &OfflineAction::State {
+                to,
+                reason: reason.to_owned(),
+            },
         );
-        self.simple(m, id, fingerprint, |_, view| {
+        // Releasing work outright is the coordinator's call; stepping
+        // through review and gate states is the holder's own progress.
+        let authority = if to == State::Released {
+            Authority::Coordinator
+        } else {
+            Authority::Holder
+        };
+        self.simple(m, id, fingerprint, authority, |_, view| {
             if view.state == to {
                 return Ok(None);
             }
@@ -1450,7 +1844,6 @@ impl AssignmentStore {
                     reason: reason.to_owned(),
                 }));
             }
-            Self::expect_holder(view, m)?;
             Ok(Some(EventKind::StateChanged {
                 from: view.state,
                 to,
@@ -1465,17 +1858,17 @@ impl AssignmentStore {
         id: &AssignmentId,
         action: &str,
         reason: &str,
-        kind: impl FnOnce(&AssignmentView) -> Result<Option<EventKind>>,
+        kind: impl FnOnce(&Loaded, &AssignmentView) -> Result<Option<EventKind>>,
     ) -> Result<AssignmentView> {
         let _lock = self.lock()?;
         let fingerprint = fp(action, m, id, json!({ "reason": reason }));
-        self.simple(m, id, fingerprint, |_, view| kind(view))
+        self.simple(m, id, fingerprint, Authority::Coordinator, kind)
     }
 
     /// Close finished, released, or abandoned work. Only closing unblocks the
     /// assignments that were waiting on it.
     pub fn close(&self, m: &Mutation, id: &AssignmentId, reason: &str) -> Result<AssignmentView> {
-        self.terminal_verb(m, id, "close", reason, |view| {
+        self.terminal_verb(m, id, "close", reason, |loaded, view| {
             if view.state == State::Closed {
                 return Ok(None);
             }
@@ -1488,6 +1881,13 @@ impl AssignmentStore {
                     ),
                 ));
             }
+            let live = live_children(loaded, id);
+            if !live.is_empty() {
+                return Err(conflict(
+                    "no-live-children",
+                    format!("{id} can't close while {} still live; the finish guard was honest when it ran, and closing rechecks rather than trusting it", live.join(", ")),
+                ));
+            }
             Ok(Some(EventKind::Closed {
                 reason: reason.to_owned(),
             }))
@@ -1496,7 +1896,7 @@ impl AssignmentStore {
 
     /// Reopen over the same evidence and deliverables, in a new epoch.
     pub fn reopen(&self, m: &Mutation, id: &AssignmentId, reason: &str) -> Result<AssignmentView> {
-        self.terminal_verb(m, id, "reopen", reason, |view| {
+        self.terminal_verb(m, id, "reopen", reason, |_, view| {
             if view.state.is_live() {
                 return Err(conflict(
                     "illegal-transition",
@@ -1513,7 +1913,7 @@ impl AssignmentStore {
     }
 
     pub fn abandon(&self, m: &Mutation, id: &AssignmentId, reason: &str) -> Result<AssignmentView> {
-        self.terminal_verb(m, id, "abandon", reason, |view| {
+        self.terminal_verb(m, id, "abandon", reason, |_, view| {
             if view.state == State::Abandoned {
                 return Ok(None);
             }
@@ -1529,15 +1929,18 @@ impl AssignmentStore {
         })
     }
 
-    /// Check a path list against the declared writable set and record the
-    /// verdict. Out-of-set paths are named refusals in the record, and the
-    /// finish door won't open over a failed or missing check.
+    /// Check declared outputs against the writable set and record the
+    /// verdict. The store measures the files itself under `root`, because a
+    /// verdict it didn't verify isn't one: missing paths, directories, and
+    /// symlinks are named violations, the byte total is what the files
+    /// actually weigh, and there's no way to hand the door a number instead.
+    /// The list names declared outputs, so a deletion doesn't belong in it.
     pub fn check_writable(
         &self,
         m: &Mutation,
         id: &AssignmentId,
+        root: &Path,
         paths: Vec<String>,
-        byte_total: Option<u64>,
     ) -> Result<WritableCheck> {
         let _lock = self.lock()?;
         let loaded = self.load_mutable()?;
@@ -1545,28 +1948,44 @@ impl AssignmentStore {
             "check-writable",
             m,
             id,
-            json!({ "paths": paths, "byte_total": byte_total }),
+            json!({ "paths": paths, "root": absolute_path(root).display().to_string() }),
         );
         if let Some(prior) = Self::prior(&loaded, m, &fingerprint)? {
-            let view = Self::view_of(&loaded, &prior.assignment_id)?;
-            if let Some(check) = view.writable_check {
-                return Ok(check);
+            // The operation's own verdict, not whatever check came later.
+            if let EventKind::WritableSetChecked {
+                paths,
+                violations,
+                byte_total,
+                passed,
+            } = &prior.event
+            {
+                return Ok(WritableCheck {
+                    paths: paths.clone(),
+                    violations: violations.clone(),
+                    byte_total: *byte_total,
+                    passed: *passed,
+                    recorded_at: prior.recorded_at,
+                    claim_generation: prior.claim_generation,
+                });
             }
         }
         let view = Self::view_of(&loaded, id)?;
-        Self::expect_generation(&view, m)?;
+        Self::expect_holder(&view, m)?;
         let Some(set) = &view.facts.writable_set else {
             return Err(invalid(format!(
                 "{id} has no writable-set declaration, which is a complete assignment without the disk layer; declare one at dispatch to check paths against it"
             )));
         };
-        let violations = set.violations(&paths, byte_total);
+        let (filesystem, byte_total) = measure_writable(set, root, &paths);
+        let mut violations = set.violations(&paths, Some(byte_total));
+        violations.extend(filesystem);
         let check = WritableCheck {
             paths: paths.clone(),
             violations: violations.clone(),
-            byte_total,
+            byte_total: Some(byte_total),
             passed: violations.is_empty(),
             recorded_at: m.at,
+            claim_generation: view.claim_generation(),
         };
         self.admit(
             &loaded,
@@ -1578,13 +1997,113 @@ impl AssignmentStore {
             EventKind::WritableSetChecked {
                 paths,
                 violations,
-                byte_total,
+                byte_total: Some(byte_total),
                 passed: check.passed,
             },
         )?;
         self.after(id)?;
         Ok(check)
     }
+}
+
+/// What the filesystem says about declared outputs, plus their real size.
+/// Lexical prefixes don't see symlinks, so containment is judged again on
+/// the canonical path relative to the canonical root: `out/up/secret.txt`
+/// through a directory link resolves outside `out` and fails there, and a
+/// prefix that's itself a link elsewhere can't smuggle its target in.
+fn measure_writable(set: &WritableSet, root: &Path, paths: &[String]) -> (Vec<String>, u64) {
+    let mut violations = Vec::new();
+    let Ok(root) = root.canonicalize() else {
+        return (
+            vec![format!(
+                "the check root {} doesn't exist, so no declared output could be measured",
+                root.display()
+            )],
+            0,
+        );
+    };
+    let mut total = 0u64;
+    let mut counted = std::collections::BTreeSet::new();
+    for path in paths {
+        if lexical_path_problem("path", path, false).is_some() {
+            continue; // the lexical half already named it
+        }
+        let candidate = root.join(path);
+        let meta = match fs::symlink_metadata(&candidate) {
+            Ok(meta) => meta,
+            Err(_) => {
+                violations.push(format!(
+                    "{path} doesn't exist under {}, so it can't be a declared output",
+                    root.display()
+                ));
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            violations.push(format!(
+                "{path} is a symlink, and declared outputs are plain files inside the set"
+            ));
+            continue;
+        }
+        if !meta.is_file() {
+            violations.push(format!(
+                "{path} isn't a regular file, so listing it verifies nothing about the outputs under it"
+            ));
+            continue;
+        }
+        let Ok(canonical) = candidate.canonicalize() else {
+            violations.push(format!(
+                "{path} couldn't be resolved under {}",
+                root.display()
+            ));
+            continue;
+        };
+        match canonical.strip_prefix(&root) {
+            Ok(relative) => {
+                let relative = relative
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if !set.contains_lexically(&relative) {
+                    // The lexical half already named a plainly out-of-set
+                    // path; this line is for links that escape from inside.
+                    if set.contains_lexically(path) {
+                        violations.push(format!(
+                            "{path} resolves to {relative}, outside the declared writable set [{}]",
+                            set.prefixes.join(", ")
+                        ));
+                    }
+                    continue;
+                }
+            }
+            Err(_) => {
+                violations.push(format!(
+                    "{path} resolves outside the check root {}",
+                    root.display()
+                ));
+                continue;
+            }
+        }
+        if counted.insert(canonical) {
+            total = total.saturating_add(meta.len());
+        } else {
+            violations.push(format!(
+                "{path} is the same file as an earlier declared output"
+            ));
+        }
+    }
+    (violations, total)
+}
+
+fn live_children(loaded: &Loaded, id: &AssignmentId) -> Vec<String> {
+    loaded
+        .folded
+        .assignments
+        .values()
+        .filter(|child| child.facts.parent.as_ref() == Some(id) && child.state.is_live())
+        .map(|child| format!("{} ({})", child.assignment_id, child.state))
+        .collect()
 }
 
 fn guard(
@@ -1610,12 +2129,12 @@ fn finish_projection(
     if !accepted {
         return format!(
             "BLOCKED: {id} finish refused, so it stays open: {}",
-            refusals.join("; ")
+            one_line(&refusals.join("; "))
         );
     }
     let mut line = format!("DONE: {id}");
     if !request.summary.is_empty() {
-        line.push_str(&format!(" {}", request.summary));
+        line.push_str(&format!(" {}", one_line(&request.summary)));
     }
     if !request.deliverables.is_empty() {
         line.push_str(&format!(
@@ -1642,36 +2161,16 @@ impl AssignmentStore {
         self.report_finished_inner(m, id, request)
     }
 
-    /// The finish door. A refused claim stays in history with the missing fact
-    /// named, and the caller exits 75; guards the prototype can't check are
-    /// recorded as unverified pointers with holders, never as passed.
-    fn report_finished_inner(
-        &self,
+    /// The finish guards, judged without writing anything. Flush asks
+    /// this before admitting a queued finish, because a refusal spends the
+    /// operation and a deliverable queued beside it should land first.
+    fn evaluate_finish(
+        loaded: &Loaded,
         m: &Mutation,
         id: &AssignmentId,
-        request: FinishRequest,
-    ) -> Result<ReportOutcome> {
-        let loaded = self.load_mutable()?;
-        let fingerprint = fp("report-finished", m, id, value(&request));
-        if let Some(prior) = Self::prior(&loaded, m, &fingerprint)? {
-            if let EventKind::FinishClaimed {
-                request: prior_request,
-                accepted,
-                refusals,
-                ..
-            } = &prior.event
-            {
-                return Ok(ReportOutcome {
-                    kind: "finished".into(),
-                    accepted: *accepted,
-                    refusals: refusals.clone(),
-                    projection: finish_projection(id, prior_request, *accepted, refusals),
-                    event_id: prior.event_id.clone(),
-                    assignment: Self::view_of(&loaded, id)?,
-                });
-            }
-        }
-        let view = Self::view_of(&loaded, id)?;
+        view: &AssignmentView,
+        request: &FinishRequest,
+    ) -> (Vec<String>, Vec<Guard>) {
         let mut refusals: Vec<String> = Vec::new();
         let mut guards = Vec::new();
 
@@ -1688,7 +2187,7 @@ impl AssignmentStore {
             ));
         }
 
-        let holder_ok = Self::expect_holder(&view, m);
+        let holder_ok = Self::expect_holder(view, m);
         match &holder_ok {
             Ok(()) => guards.push(guard(
                 "claim_generation_current",
@@ -1707,13 +2206,7 @@ impl AssignmentStore {
             }
         }
 
-        let live_children: Vec<String> = loaded
-            .folded
-            .assignments
-            .values()
-            .filter(|child| child.facts.parent.as_ref() == Some(id) && child.state.is_live())
-            .map(|child| format!("{} ({})", child.assignment_id, child.state))
-            .collect();
+        let live_children = live_children(loaded, id);
         if live_children.is_empty() {
             guards.push(guard(
                 "no_live_children",
@@ -1734,6 +2227,37 @@ impl AssignmentStore {
             ));
         }
 
+        let unclosed: Vec<String> = view
+            .dependencies
+            .iter()
+            .filter(|blocker| {
+                !loaded
+                    .folded
+                    .get(blocker)
+                    .is_some_and(|b| b.state == State::Closed)
+            })
+            .map(|b| b.to_string())
+            .collect();
+        if unclosed.is_empty() {
+            guards.push(guard(
+                "dependencies_closed",
+                GuardStatus::Passed,
+                None,
+                "every blocker is closed",
+            ));
+        } else {
+            guards.push(guard(
+                "dependencies_closed",
+                GuardStatus::Failed,
+                Some(&m.actor.label()),
+                format!("unclosed blockers: {}", unclosed.join(", ")),
+            ));
+            refusals.push(format!(
+                "dependencies-closed: {} isn't closed, and a blocker added or reopened after the claim still counts",
+                unclosed.join(", ")
+            ));
+        }
+
         match (&view.facts.writable_set, &view.writable_check) {
             (None, _) => guards.push(guard(
                 "writable_set",
@@ -1750,28 +2274,62 @@ impl AssignmentStore {
                 ));
                 refusals.push("writable-set: no `check-writable` verdict is recorded, so the door can't tell whether the outputs stayed inside the declared set".into());
             }
-            (Some(_), Some(check)) if check.passed => guards.push(guard(
-                "writable_set",
-                GuardStatus::Passed,
-                None,
-                format!(
-                    "{} inside the declared set",
-                    path_count_label(check.paths.len())
-                ),
-            )),
-            (Some(_), Some(check)) => {
+            (Some(set), Some(check)) if check.claim_generation != view.claim_generation() => {
+                let _ = set;
                 guards.push(guard(
                     "writable_set",
                     GuardStatus::Failed,
                     Some(&m.actor.label()),
-                    check.violations.join("; "),
+                    format!(
+                        "check recorded at generation {}, current generation {}",
+                        check.claim_generation,
+                        view.claim_generation()
+                    ),
                 ));
-                refusals.push(format!("writable-set: {}", check.violations.join("; ")));
+                refusals.push(format!(
+                    "writable-set: the recorded check belongs to claim generation {} and this finish is generation {}, so recheck the outputs this holder produced",
+                    check.claim_generation,
+                    view.claim_generation()
+                ));
+            }
+            // The door reruns the lexical half rather than trusting the
+            // recorded bit, so a pre-fix empty check or a resealed success
+            // can't carry a finish.
+            (Some(set), Some(check))
+                if check.passed && set.violations(&check.paths, check.byte_total).is_empty() =>
+            {
+                guards.push(guard(
+                    "writable_set",
+                    GuardStatus::Passed,
+                    None,
+                    format!(
+                        "{} inside the declared set",
+                        path_count_label(check.paths.len())
+                    ),
+                ));
+            }
+            (Some(set), Some(check)) => {
+                let mut problems = check.violations.clone();
+                for problem in set.violations(&check.paths, check.byte_total) {
+                    if !problems.contains(&problem) {
+                        problems.push(problem);
+                    }
+                }
+                guards.push(guard(
+                    "writable_set",
+                    GuardStatus::Failed,
+                    Some(&m.actor.label()),
+                    problems.join("; "),
+                ));
+                refusals.push(format!("writable-set: {}", problems.join("; ")));
             }
         }
 
         if request.deliverables.is_empty()
-            && request.non_code_output.as_deref().is_none_or(str::is_empty)
+            && request
+                .non_code_output
+                .as_deref()
+                .is_none_or(|text| text.trim().is_empty())
         {
             refusals.push("deliverables: name at least one recorded deliverable, or say explicitly what the non-code output is".into());
         }
@@ -1783,7 +2341,9 @@ impl AssignmentStore {
         if request.handoff_ref.trim().is_empty() {
             refusals.push("handoff-ref: a finish claim needs a handoff pointer".into());
         }
-        if request.validation_refs.is_empty() {
+        if request.validation_refs.is_empty()
+            || request.validation_refs.iter().any(|r| r.trim().is_empty())
+        {
             refusals.push(
                 "validation-refs: record at least one validation pointer (pointers, not outcomes)"
                     .into(),
@@ -1823,6 +2383,41 @@ impl AssignmentStore {
             ));
         }
 
+        (refusals, guards)
+    }
+
+    /// The finish door. A refused claim stays in history with the missing fact
+    /// named, and the caller exits 75; guards the prototype can't check are
+    /// recorded as unverified pointers with holders, never as passed.
+    fn report_finished_inner(
+        &self,
+        m: &Mutation,
+        id: &AssignmentId,
+        request: FinishRequest,
+    ) -> Result<ReportOutcome> {
+        let loaded = self.load_mutable()?;
+        let fingerprint =
+            action_fingerprint(m, id, &OfflineAction::ReportFinished(request.clone()));
+        if let Some(prior) = Self::prior(&loaded, m, &fingerprint)? {
+            if let EventKind::FinishClaimed {
+                request: prior_request,
+                accepted,
+                refusals,
+                ..
+            } = &prior.event
+            {
+                return Ok(ReportOutcome {
+                    kind: "finished".into(),
+                    accepted: *accepted,
+                    refusals: refusals.clone(),
+                    projection: finish_projection(id, prior_request, *accepted, refusals),
+                    event_id: prior.event_id.clone(),
+                    assignment: Self::view_of(&loaded, id)?,
+                });
+            }
+        }
+        let view = Self::view_of(&loaded, id)?;
+        let (refusals, guards) = Self::evaluate_finish(&loaded, m, id, &view, &request);
         let accepted = refusals.is_empty();
         let event = self.admit(
             &loaded,
@@ -1870,20 +2465,19 @@ impl AssignmentStore {
         }
         let projection = format!(
             "BLOCKED: {id} needs {} (actor: {}, reachability: {}){}",
-            claim.need,
-            claim.actor_needed,
+            one_line(&claim.need),
+            one_line(&claim.actor_needed),
             claim.reachability,
             if claim.summary.is_empty() {
                 String::new()
             } else {
-                format!(" {}", claim.summary)
+                format!(" {}", one_line(&claim.summary))
             }
         );
         self.holder_report(
             m,
             id,
-            "report-blocked",
-            value(&claim),
+            action_fingerprint(m, id, &OfflineAction::ReportBlocked(claim.clone())),
             State::BlockedActor,
             EventKind::BlockedClaimed { claim },
             "blocked",
@@ -1912,14 +2506,13 @@ impl AssignmentStore {
             if claim.summary.is_empty() {
                 String::new()
             } else {
-                format!(" {}", claim.summary)
+                format!(" {}", one_line(&claim.summary))
             }
         );
         self.holder_report(
             m,
             id,
-            "report-waiting",
-            value(&claim),
+            action_fingerprint(m, id, &OfflineAction::ReportWaiting(claim.clone())),
             State::WaitingEvent,
             EventKind::WaitingClaimed { claim },
             "waiting",
@@ -1934,15 +2527,13 @@ impl AssignmentStore {
         &self,
         m: &Mutation,
         id: &AssignmentId,
-        action: &str,
-        payload: Value,
+        fingerprint: String,
         to: State,
         kind: EventKind,
         label: &str,
         projection: String,
     ) -> Result<ReportOutcome> {
         let loaded = self.load_mutable()?;
-        let fingerprint = fp(action, m, id, payload);
         if let Some(prior) = Self::prior(&loaded, m, &fingerprint)? {
             return Ok(ReportOutcome {
                 kind: label.into(),
@@ -1984,10 +2575,19 @@ impl AssignmentStore {
 impl AssignmentStore {
     /// Queue an intent without the serializer. This deliberately doesn't take
     /// the store lock or assign a sequence, and it refuses a claim outright
-    /// rather than making one tentative.
+    /// rather than making one tentative. Publication is atomic and
+    /// no-clobber, so a concurrent flush never reads half an intent and two
+    /// writers can't both think they queued one operation.
     pub fn outbox_queue(&self, intent: OfflineIntent) -> Result<OfflineIntent> {
         if !self.is_initialized() {
             return Err(AssignmentError::NotInitialized(self.beads_dir.clone()));
+        }
+        if intent.schema != OUTBOX_SCHEMA {
+            return Err(AssignmentError::NewerSchema {
+                schema: intent.schema.clone(),
+                location: "the intent being queued".into(),
+                understood: OUTBOX_SCHEMA,
+            });
         }
         refuse_forbidden_keys(&value(&intent))?;
         if matches!(intent.action, OfflineAction::Claim { .. }) {
@@ -1999,70 +2599,191 @@ impl AssignmentStore {
                 ),
             ));
         }
-        fs::create_dir_all(self.root().join("outbox"))?;
+        let outbox = self.root().join("outbox");
+        fs::create_dir_all(&outbox)?;
         let path = self.outbox_path(&intent.op_id);
-        if path.exists() {
-            let existing: OfflineIntent = serde_json::from_str(&fs::read_to_string(&path)?)?;
-            if existing == intent {
-                return Ok(existing);
-            }
-            return Err(AssignmentError::SpentOp {
-                op_id: intent.op_id.clone(),
-            });
-        }
-        // create_new, so two offline writers can't both think they queued it.
         use std::io::Write;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        file.write_all(serde_json::to_string_pretty(&intent)?.as_bytes())?;
-        file.write_all(b"\n")?;
-        Ok(intent)
+        let mut staged = tempfile::Builder::new()
+            .prefix(".mb-write-")
+            .tempfile_in(&outbox)?;
+        staged.write_all(serde_json::to_string_pretty(&intent)?.as_bytes())?;
+        staged.write_all(b"\n")?;
+        staged.as_file().sync_all()?;
+        match fs::hard_link(staged.path(), &path) {
+            Ok(()) => Ok(intent),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let existing: OfflineIntent = serde_json::from_str(&fs::read_to_string(&path)?)?;
+                if existing == intent {
+                    Ok(existing)
+                } else {
+                    Err(AssignmentError::SpentOp {
+                        op_id: intent.op_id.clone(),
+                    })
+                }
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Every readable intent, plus a named problem for every file that
+    /// isn't one. List, flush, and doctor share this reader, so a torn or
+    /// newer-schema intent can't be invisible in one and counted in another.
+    fn read_outbox(&self) -> (Vec<(PathBuf, OfflineIntent)>, Vec<String>) {
+        let mut intents = Vec::new();
+        let mut problems = Vec::new();
+        for path in json_files(&self.root().join("outbox")) {
+            let parsed: std::result::Result<Value, String> = fs::read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()));
+            let value = match parsed {
+                Ok(value) => value,
+                Err(error) => {
+                    problems.push(format!(
+                        "{} isn't a readable intent ({error}), so it's kept rather than guessed at",
+                        path.display()
+                    ));
+                    continue;
+                }
+            };
+            if let Some(key) = forbidden_key(&value) {
+                problems.push(format!(
+                    "{} carries forbidden key {key:?}, so flush won't admit it",
+                    path.display()
+                ));
+                continue;
+            }
+            let schema = value.get("schema").and_then(Value::as_str).unwrap_or("");
+            if schema != OUTBOX_SCHEMA {
+                problems.push(format!(
+                    "{} uses schema {schema:?} and this mb understands {OUTBOX_SCHEMA}, so the intent stays queued for a binary that does",
+                    path.display()
+                ));
+                continue;
+            }
+            match serde_json::from_value::<OfflineIntent>(value) {
+                Ok(intent) if self.outbox_path(&intent.op_id) != path => problems.push(format!(
+                    "{} carries operation {}, which belongs in {}, so a hand copy can't queue it twice",
+                    path.display(),
+                    intent.op_id,
+                    self.outbox_path(&intent.op_id).display()
+                )),
+                Ok(intent) => intents.push((path, intent)),
+                Err(error) => problems.push(format!(
+                    "{} doesn't fit {OUTBOX_SCHEMA} ({error})",
+                    path.display()
+                )),
+            }
+        }
+        intents.sort_by(|a, b| {
+            a.1.recorded_at
+                .cmp(&b.1.recorded_at)
+                .then(a.1.op_id.cmp(&b.1.op_id))
+        });
+        (intents, problems)
     }
 
     pub fn outbox_list(&self) -> Result<Vec<OfflineIntent>> {
         if !self.is_initialized() {
             return Err(AssignmentError::NotInitialized(self.beads_dir.clone()));
         }
-        let mut intents = Vec::new();
-        for path in json_files(&self.root().join("outbox")) {
-            if let Ok(intent) = fs::read_to_string(&path)
-                .map_err(AssignmentError::from)
-                .and_then(|text| {
-                    serde_json::from_str::<OfflineIntent>(&text).map_err(AssignmentError::from)
-                })
-            {
-                intents.push(intent);
-            }
+        let (intents, problems) = self.read_outbox();
+        if !problems.is_empty() {
+            return Err(invalid(format!(
+                "the outbox holds files this mb can't list as intents: {}",
+                problems.join("; ")
+            )));
         }
-        intents.sort_by(|a, b| a.op_id.cmp(&b.op_id));
-        Ok(intents)
+        Ok(intents.into_iter().map(|(_, intent)| intent).collect())
     }
 
-    /// Revalidate queued intents under the lock. An intent leaves the outbox
-    /// only after the journal read-back acknowledges it, either as an admitted
-    /// event or as a recorded conflict, and unsure entries stay queued.
+    /// One intent through the same door a direct mutation takes, which is
+    /// what gives offline work the holder, generation, coordinator, and
+    /// spent-operation checks for free. A finish that would refuse defers
+    /// while `defer_finish` holds, because recording the refusal spends the
+    /// operation and a deliverable queued beside it should land first.
+    fn attempt_intent(&self, intent: &OfflineIntent, defer_finish: bool) -> Result<FlushAttempt> {
+        let m = Mutation {
+            op_id: intent.op_id.clone(),
+            actor: intent.actor.clone(),
+            at: intent.recorded_at,
+            expected_claim_generation: intent.expected_claim_generation,
+        };
+        let id = &intent.assignment_id;
+        if let OfflineAction::ReportFinished(request) = &intent.action {
+            if defer_finish {
+                let loaded = self.load()?;
+                let fingerprint = action_fingerprint(&m, id, &intent.action);
+                if Self::prior(&loaded, &m, &fingerprint)?.is_none() {
+                    let view = Self::view_of(&loaded, id)?;
+                    let (refusals, _) = Self::evaluate_finish(&loaded, &m, id, &view, request);
+                    if !refusals.is_empty() {
+                        return Ok(FlushAttempt::Deferred);
+                    }
+                }
+            }
+            let outcome = self.report_finished_inner(&m, id, request.clone())?;
+            return Ok(if outcome.accepted {
+                FlushAttempt::Admitted
+            } else {
+                FlushAttempt::Refused(outcome.refusals)
+            });
+        }
+        match intent.action.clone() {
+            OfflineAction::Evidence(e) => self.add_evidence_inner(&m, id, e).map(|_| ()),
+            OfflineAction::Deliverable(d) => self.add_deliverable_inner(&m, id, d).map(|_| ()),
+            OfflineAction::DeliverableHead {
+                deliverable_id,
+                head,
+            } => self
+                .add_head_inner(&m, id, &deliverable_id, head)
+                .map(|_| ()),
+            OfflineAction::Message(message) => self.link_message_inner(&m, id, message).map(|_| ()),
+            OfflineAction::State { to, reason } => {
+                self.set_state_inner(&m, id, to, &reason).map(|_| ())
+            }
+            OfflineAction::DependencyAdded { blocker } => {
+                self.dep_add_inner(&m, id, &blocker).map(|_| ())
+            }
+            OfflineAction::DependencyRemoved { blocker } => {
+                self.dep_remove_inner(&m, id, &blocker).map(|_| ())
+            }
+            OfflineAction::ReportBlocked(claim) => {
+                self.report_blocked_inner(&m, id, claim).map(|_| ())
+            }
+            OfflineAction::ReportWaiting(claim) => {
+                self.report_waiting_inner(&m, id, claim).map(|_| ())
+            }
+            OfflineAction::ReportFinished(_) | OfflineAction::Claim { .. } => {
+                unreachable!("handled above and before the loop")
+            }
+        }?;
+        Ok(FlushAttempt::Admitted)
+    }
+
+    /// Revalidate queued intents under the lock, in the order they were
+    /// recorded, deferring whatever isn't ready while other intents still
+    /// make progress. Hash-filename order used to flush a deliverable head
+    /// before its deliverable and record the head as a conflict; recorded
+    /// order says what the lane meant, and the fixpoint repairs equal or
+    /// skewed clocks. An intent leaves only when the journal acknowledges
+    /// it with its own fingerprint, or when its refusal is recorded there.
+    /// Spent operations, missing prerequisites, and unreadable files stay
+    /// queued and named, because a conflict event doesn't carry the payload
+    /// a person would need to retry them.
     pub fn outbox_flush(&self) -> Result<FlushReport> {
         let _lock = self.lock()?;
-        self.load_mutable()?;
+        let loaded = self.load_mutable()?;
         let mut report = FlushReport::default();
-        for path in json_files(&self.root().join("outbox")) {
-            let intent: OfflineIntent = match fs::read_to_string(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
-            {
-                Ok(intent) => intent,
-                Err(error) => {
-                    report.kept.push(format!(
-                        "{} isn't a readable intent ({error})",
-                        path.display()
-                    ));
-                    continue;
-                }
-            };
-            let loaded = self.load_mutable()?;
-            if !loaded
+        let (intents, problems) = self.read_outbox();
+        report.kept.extend(problems);
+        let mut pending: Vec<(PathBuf, OfflineIntent, Option<AssignmentError>)> = Vec::new();
+        for (path, intent) in intents {
+            if matches!(intent.action, OfflineAction::Claim { .. }) {
+                report.kept.push(format!(
+                    "{} is an offline claim, which flush won't admit",
+                    intent.op_id
+                ));
+            } else if !loaded
                 .folded
                 .assignments
                 .contains_key(&intent.assignment_id)
@@ -2071,21 +2792,89 @@ impl AssignmentStore {
                     "{} waits for {}, which isn't in this store yet",
                     intent.op_id, intent.assignment_id
                 ));
-                continue;
+            } else {
+                pending.push((path, intent, None));
             }
-            if loaded.raw_events.iter().any(|e| e.op_id == intent.op_id) {
-                // Already acknowledged by an earlier flush that died before
-                // removing the file. Mail whose id is linked isn't resent and
-                // an event that's in the journal isn't readmitted.
-                fs::remove_file(&path)?;
-                report
-                    .admitted
-                    .push(format!("{} was already in the journal", intent.op_id));
-                continue;
+        }
+        while !pending.is_empty() {
+            let mut progress = false;
+            let mut deferred = Vec::new();
+            for (path, intent, _) in pending {
+                match self.attempt_intent(&intent, true) {
+                    Ok(FlushAttempt::Admitted) => {
+                        fs::remove_file(&path)?;
+                        report.admitted.push(format!(
+                            "{} admitted for {}",
+                            intent.op_id, intent.assignment_id
+                        ));
+                        progress = true;
+                    }
+                    Ok(FlushAttempt::Refused(refusals)) => {
+                        fs::remove_file(&path)?;
+                        report.conflicts.push(format!(
+                            "{} was refused for {}: {}",
+                            intent.op_id,
+                            intent.assignment_id,
+                            refusals.join("; ")
+                        ));
+                        progress = true;
+                    }
+                    Ok(FlushAttempt::Deferred) => deferred.push((path, intent, None)),
+                    Err(AssignmentError::SpentOp { .. }) => {
+                        // The journal holds a different payload under this
+                        // operation. Dropping the intent here is how offline
+                        // work used to vanish behind "already in the journal".
+                        report.kept.push(format!(
+                            "spent-op: {} already admitted a different payload, so the queued intent stays for a person to settle",
+                            intent.op_id
+                        ));
+                        progress = true;
+                    }
+                    Err(
+                        error @ (AssignmentError::Io(_)
+                        | AssignmentError::Json(_)
+                        | AssignmentError::Other(_)
+                        | AssignmentError::NewerSchema { .. }),
+                    ) => return Err(error),
+                    Err(error) => deferred.push((path, intent, Some(error))),
+                }
             }
-            if matches!(intent.action, OfflineAction::Claim { .. }) {
+            pending = deferred;
+            if !progress {
+                break;
+            }
+        }
+        for (path, intent, error) in pending {
+            let Some(error) = error else {
+                // A finish no other intent could unblock: admit it once, so
+                // history holds the honest refusal with the missing facts.
+                match self.attempt_intent(&intent, false)? {
+                    FlushAttempt::Admitted | FlushAttempt::Deferred => {
+                        fs::remove_file(&path)?;
+                        report.admitted.push(format!(
+                            "{} admitted for {}",
+                            intent.op_id, intent.assignment_id
+                        ));
+                    }
+                    FlushAttempt::Refused(refusals) => {
+                        fs::remove_file(&path)?;
+                        report.conflicts.push(format!(
+                            "{} was refused for {}: {}",
+                            intent.op_id,
+                            intent.assignment_id,
+                            refusals.join("; ")
+                        ));
+                    }
+                }
+                continue;
+            };
+            if matches!(
+                &error,
+                AssignmentError::Conflict { name, .. }
+                    if name == "missing-deliverable" || name == "missing-dependency"
+            ) {
                 report.kept.push(format!(
-                    "{} is an offline claim, which flush won't admit",
+                    "{} didn't revalidate yet ({error}), so it stays queued for the missing record",
                     intent.op_id
                 ));
                 continue;
@@ -2096,142 +2885,247 @@ impl AssignmentStore {
                 at: intent.recorded_at,
                 expected_claim_generation: intent.expected_claim_generation,
             };
-            let id = intent.assignment_id.clone();
-            let outcome = match intent.action.clone() {
-                OfflineAction::Evidence(e) => self.add_evidence_inner(&m, &id, e).map(|_| ()),
-                OfflineAction::Deliverable(d) => self.add_deliverable_inner(&m, &id, d).map(|_| ()),
-                OfflineAction::DeliverableHead {
-                    deliverable_id,
-                    head,
-                } => self
-                    .add_head_inner(&m, &id, &deliverable_id, head)
-                    .map(|_| ()),
-                OfflineAction::Message(message) => {
-                    self.link_message_inner(&m, &id, message).map(|_| ())
-                }
-                OfflineAction::State { to, reason } => {
-                    self.set_state_inner(&m, &id, to, &reason).map(|_| ())
-                }
-                OfflineAction::DependencyAdded { blocker } => {
-                    self.dep_add_inner(&m, &id, &blocker).map(|_| ())
-                }
-                OfflineAction::DependencyRemoved { blocker } => {
-                    self.dep_remove_inner(&m, &id, &blocker).map(|_| ())
-                }
-                OfflineAction::ReportFinished(request) => {
-                    self.report_finished_inner(&m, &id, request).map(|_| ())
-                }
-                OfflineAction::ReportBlocked(claim) => {
-                    self.report_blocked_inner(&m, &id, claim).map(|_| ())
-                }
-                OfflineAction::ReportWaiting(claim) => {
-                    self.report_waiting_inner(&m, &id, claim).map(|_| ())
-                }
-                OfflineAction::Claim { .. } => unreachable!("checked above"),
-            };
-            match outcome {
-                Ok(()) => {
-                    // Read back before acknowledging. A no-op (unchanged facts)
-                    // writes no event, and the view itself is the acknowledgement.
-                    let after = self.load()?;
-                    if after.folded.assignments.contains_key(&id) {
-                        fs::remove_file(&path)?;
-                        report
-                            .admitted
-                            .push(format!("{} admitted for {id}", intent.op_id));
-                    } else {
-                        report
-                            .kept
-                            .push(format!("{} couldn't be read back", intent.op_id));
-                    }
-                }
-                Err(error) => {
-                    let loaded = self.load_mutable()?;
-                    let view = Self::view_of(&loaded, &id)?;
-                    let detail = format!(
-                        "queued intent {} didn't revalidate on reconnect: {error}",
-                        intent.op_id
-                    );
-                    let fingerprint = fp("offline-conflict", &m, &id, value(&intent.action));
-                    self.admit(
-                        &loaded,
-                        &m,
-                        fingerprint,
-                        &id,
-                        view.epoch,
-                        view.claim_generation(),
-                        EventKind::ConflictRecorded {
-                            name: "offline-conflict".into(),
-                            detail: detail.clone(),
-                            holder: Some(m.actor.label()),
-                        },
-                    )?;
-                    if self
-                        .load()?
-                        .raw_events
-                        .iter()
-                        .any(|e| e.op_id == intent.op_id)
-                    {
-                        fs::remove_file(&path)?;
-                    }
-                    report.conflicts.push(detail);
-                }
+            let fingerprint = action_fingerprint(&m, &intent.assignment_id, &intent.action);
+            let loaded = self.load_mutable()?;
+            // A flush that died after recording this conflict left both the
+            // event and the file; the same fingerprint acknowledges it.
+            if loaded.folded.events.iter().any(|e| {
+                e.op_id == intent.op_id
+                    && e.op_fingerprint == fingerprint
+                    && matches!(e.event, EventKind::ConflictRecorded { .. })
+            }) {
+                fs::remove_file(&path)?;
+                report.conflicts.push(format!(
+                    "queued intent {} didn't revalidate on reconnect: {error}",
+                    intent.op_id
+                ));
+                continue;
             }
+            let view = Self::view_of(&loaded, &intent.assignment_id)?;
+            let detail = format!(
+                "queued intent {} didn't revalidate on reconnect: {error}",
+                intent.op_id
+            );
+            self.admit(
+                &loaded,
+                &m,
+                fingerprint,
+                &intent.assignment_id,
+                view.epoch,
+                view.claim_generation(),
+                EventKind::ConflictRecorded {
+                    name: "offline-conflict".into(),
+                    detail: detail.clone(),
+                    holder: Some(m.actor.label()),
+                },
+            )?;
+            fs::remove_file(&path)?;
+            report.conflicts.push(detail);
         }
         Ok(report)
     }
 }
 
+enum FlushAttempt {
+    Admitted,
+    Refused(Vec<String>),
+    Deferred,
+}
+
+/// Digest of one allocation directory: its own identity, then every entry
+/// in sorted order with its type, identity, and contents. Symlinks record
+/// their target and aren't followed, and anything that isn't a file,
+/// directory, or symlink keeps the allocation, because opening a FIFO
+/// would hang the plan. Reading contents under the store lock is the price
+/// of a plan hash that actually covers the data it planned over.
+fn allocation_digest(dir: &Path) -> std::result::Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    fn identity(meta: &fs::Metadata) -> String {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            format!("{}:{}", meta.dev(), meta.ino())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            String::new()
+        }
+    }
+    let mut lines = Vec::new();
+    let root_meta = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    lines.push(format!("dir . {}", identity(&root_meta)));
+    let mut stack = vec![dir.to_path_buf()];
+    let mut found: Vec<PathBuf> = Vec::new();
+    while let Some(current) = stack.pop() {
+        let entries = fs::read_dir(&current).map_err(|e| format!("{}: {e}", current.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                stack.push(path.clone());
+            }
+            found.push(path);
+        }
+    }
+    found.sort();
+    for path in found {
+        let relative = path
+            .strip_prefix(dir)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        let meta = fs::symlink_metadata(&path).map_err(|e| format!("{relative}: {e}"))?;
+        if meta.file_type().is_symlink() {
+            let target = fs::read_link(&path).map_err(|e| format!("{relative}: {e}"))?;
+            lines.push(format!(
+                "symlink {relative} {} -> {}",
+                identity(&meta),
+                target.display()
+            ));
+        } else if meta.is_dir() {
+            lines.push(format!("dir {relative} {}", identity(&meta)));
+        } else if meta.is_file() {
+            let mut file = fs::File::open(&path).map_err(|e| format!("{relative}: {e}"))?;
+            let mut hasher = Sha256::new();
+            let mut buffer = [0u8; 8192];
+            loop {
+                let read = file
+                    .read(&mut buffer)
+                    .map_err(|e| format!("{relative}: {e}"))?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+            }
+            let hash: String = hasher
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            lines.push(format!(
+                "file {relative} {} {} {hash}",
+                identity(&meta),
+                meta.len()
+            ));
+        } else {
+            return Err(format!(
+                "{relative} isn't a file, directory, or symlink, so the plan can't cover it"
+            ));
+        }
+    }
+    Ok(sha256_hex(lines.join("\n").as_bytes()))
+}
+
 impl AssignmentStore {
+    /// The filesystem half of a recycle decision, shared by the plan and by
+    /// execution's recheck just before removal so the two can't drift. The
+    /// store lock doesn't lock the scratch filesystem, which is why the
+    /// digest is compared again at the last moment.
+    fn inspect_allocation(
+        config: &Config,
+        view: &AssignmentView,
+        allocation: &AllocationId,
+    ) -> (Option<PathBuf>, Vec<String>, Option<String>, MarkerState) {
+        let Some(root) = &config.scratch_root else {
+            return (
+                None,
+                vec!["no scratch root is configured, so the prototype didn't create this allocation and won't remove it".into()],
+                None,
+                MarkerState::Unknown,
+            );
+        };
+        let path = root.join(allocation.as_str());
+        let mut problems = Vec::new();
+        match fs::symlink_metadata(&path) {
+            Err(_) => problems.push(format!("{} doesn't exist", path.display())),
+            Ok(meta) if meta.file_type().is_symlink() => problems.push(format!(
+                "{} is a symlink, and recycling a link would claim more than removing it does",
+                path.display()
+            )),
+            Ok(meta) if !meta.is_dir() => {
+                problems.push(format!("{} isn't a directory", path.display()))
+            }
+            Ok(_) => {}
+        }
+        if !problems.is_empty() {
+            return (Some(path), problems, None, MarkerState::Unknown);
+        }
+        let marker = marker_state(&path, config, &view.assignment_id, allocation);
+        if marker == MarkerState::Unknown {
+            problems.push(format!(
+                "{} has no marker for this store's {}/{allocation}, and unknown or unsure data is kept",
+                path.display(),
+                view.assignment_id
+            ));
+        }
+        // Equality, not a prefix: the root itself and a sibling allocation
+        // both satisfy starts_with, and neither is this allocation.
+        let exact = path
+            .canonicalize()
+            .ok()
+            .zip(root.canonicalize().ok())
+            .is_some_and(|(path, root)| path == root.join(allocation.as_str()));
+        if !exact {
+            problems.push(format!(
+                "{} doesn't resolve to exactly its own place under the prototype's scratch root",
+                path.display()
+            ));
+        }
+        let digest = match allocation_digest(&path) {
+            Ok(digest) => Some(digest),
+            Err(problem) => {
+                problems.push(format!(
+                    "{} couldn't be covered by a plan: {problem}",
+                    path.display()
+                ));
+                None
+            }
+        };
+        (Some(path), problems, digest, marker)
+    }
+
     fn plan(&self, loaded: &Loaded, view: &AssignmentView) -> RecyclePlan {
         let mut entries = Vec::new();
         for allocation in &view.facts.allocations {
-            let path = loaded
-                .config
-                .scratch_root
-                .as_ref()
-                .map(|root| root.join(allocation.as_str()));
             let mut problems = Vec::new();
             if view.facts.retention == Retention::Pinned {
                 problems.push(
                     "pinned: quarantined with its holder alarmed, never salvaged or deleted".into(),
                 );
             }
-            if !view.state.is_terminal() {
+            if !matches!(view.state, State::Finished | State::Closed) {
                 problems.push(format!(
-                    "{} is {}, not terminal",
+                    "{} is {}, not terminal in a recyclable way; only finished or closed work whose outputs were collected recycles",
                     view.assignment_id, view.state
                 ));
             }
             if !view.harvested() {
-                problems
-                    .push("no harvest evidence: nobody collected the declared outputs yet".into());
+                problems.push(
+                    "no accepted finish collected the declared outputs, and harvest evidence alone doesn't prove collection".into(),
+                );
             }
             if view.recycled_allocations.contains(allocation) {
                 problems.push("already recycled".into());
             }
-            match &path {
-                None => problems.push("no scratch root is configured, so the prototype didn't create this allocation and won't remove it".into()),
-                Some(path) if !path.is_dir() => problems.push(format!("{} doesn't exist", path.display())),
-                Some(path) => {
-                    if !marker_matches(path, &view.assignment_id, allocation) {
-                        problems.push(format!("{} has no marker for {}/{allocation}, and unknown or unsure data is kept", path.display(), view.assignment_id));
-                    }
-                    let root = loaded.config.scratch_root.as_ref().expect("path implies a root");
-                    let inside = path.canonicalize().ok().zip(root.canonicalize().ok())
-                        .is_some_and(|(path, root)| path.starts_with(root));
-                    if !inside {
-                        problems.push(format!("{} resolves outside the prototype's own scratch root", path.display()));
-                    }
-                }
-            }
+            let (path, filesystem, digest, marker) =
+                Self::inspect_allocation(&loaded.config, view, allocation);
+            problems.extend(filesystem);
             let (action, reasons) = if problems.is_empty() {
-                ("remove".to_owned(), vec![
+                let mut reasons = vec![
                     format!("own allocation {allocation} created by this prototype under its scratch root"),
                     format!("{} is {}", view.assignment_id, view.state),
-                    "harvest evidence is recorded".into(),
+                    "the accepted finish collected the declared outputs".into(),
+                    "the plan digest covers the directory, its marker, and its contents".into(),
                     "delete and recreate later; there's no warm pool".into(),
-                ])
+                ];
+                if marker == MarkerState::Legacy {
+                    reasons.push(
+                        "its marker predates store-bound markers, and the journal records this allocation on this assignment; create no longer adopts such a marker".into(),
+                    );
+                }
+                ("remove".to_owned(), reasons)
             } else {
                 ("keep".to_owned(), problems)
             };
@@ -2240,11 +3134,15 @@ impl AssignmentStore {
                 path,
                 action,
                 reasons,
+                digest,
             });
         }
         let safe = !entries.is_empty() && entries.iter().all(|e| e.action == "remove");
         let plan_hash = fingerprint(&json!({
             "assignment_id": view.assignment_id.as_str(),
+            "partition": loaded.config.partition.as_str(),
+            "store": loaded.config.store_identity(),
+            "state": view.state.as_str(),
             "epoch": view.epoch.get(),
             "claim_generation": view.claim_generation().get(),
             "entries": value(&entries),
@@ -2255,7 +3153,7 @@ impl AssignmentStore {
             safe,
             plan_hash,
             entries,
-            note: "slice 1 recycles only allocations this prototype itself created under its own scratch root, and execution rechecks this plan".into(),
+            note: "slice 1 recycles only allocations this prototype itself created under its own scratch root, and execution rechecks this plan and each directory again before removing it".into(),
         }
     }
 
@@ -2284,29 +3182,54 @@ impl AssignmentStore {
             }
         }
         let view = Self::view_of(&loaded, id)?;
-        Self::expect_generation(&view, m)?;
+        Self::expect_coordinator(&loaded, &view, m)?;
         let plan = self.plan(&loaded, &view);
         if let Some(expected) = expected_plan_hash {
             if expected != plan.plan_hash {
                 return Err(conflict(
                     "recycle-plan-changed",
-                    format!("the plan rechecked at execution differs from {expected}, because the assignment or its allocations moved; read a fresh plan before removing anything"),
+                    format!("the plan rechecked at execution differs from {expected}, because the assignment or the data in its allocations moved; read a fresh plan before removing anything"),
                 ));
             }
         }
         let mut removed = Vec::new();
         let mut kept = Vec::new();
         for entry in &plan.entries {
-            if entry.action == "remove" {
-                let path = entry.path.as_ref().expect("a removable entry has a path");
-                fs::remove_dir_all(path)?;
-                removed.push(entry.allocation_id.clone());
-            } else {
+            if entry.action != "remove" {
                 kept.push(format!(
                     "{}: {}",
                     entry.allocation_id,
                     entry.reasons.join("; ")
                 ));
+                continue;
+            }
+            let path = entry.path.as_ref().expect("a removable entry has a path");
+            // The scratch filesystem isn't under the store lock, so judge
+            // the directory once more at the last moment. A same-user
+            // process can still swap data after this; closing that window
+            // needs a quarantine rename with its own crash states.
+            let (_, problems, digest, _) =
+                Self::inspect_allocation(&loaded.config, &view, &entry.allocation_id);
+            if !problems.is_empty() || digest != entry.digest {
+                kept.push(format!(
+                    "{}: the directory changed since the plan ({}), so unsure data is kept",
+                    entry.allocation_id,
+                    if problems.is_empty() {
+                        "its contents digest moved".to_owned()
+                    } else {
+                        problems.join("; ")
+                    }
+                ));
+                continue;
+            }
+            match fs::remove_dir_all(path) {
+                Ok(()) => removed.push(entry.allocation_id.clone()),
+                // Record what did go below rather than aborting with the
+                // record still claiming every allocation exists.
+                Err(error) => kept.push(format!(
+                    "{}: removal failed ({error}), so it's kept and named",
+                    entry.allocation_id
+                )),
             }
         }
         if removed.is_empty() {
@@ -2406,6 +3329,17 @@ impl AssignmentStore {
                 ).held_by(view.created_by.label()));
             }
         }
+        for id in loaded.claim_files.keys() {
+            if !loaded.folded.assignments.contains_key(id) {
+                let mut conflict = Conflict::new(
+                    "claim-projection-orphan",
+                    ConflictCategory::Claim,
+                    format!("a claim file names {id}, which has no created event in the journal, so the projection is ahead of history and nothing should act on it"),
+                );
+                conflict.assignment_id = Some(id.clone());
+                conflicts.push(conflict);
+            }
+        }
         conflicts
     }
 
@@ -2422,7 +3356,13 @@ impl AssignmentStore {
         let loaded = self.load()?;
         let mut conflicts = loaded.folded.conflicts.clone();
         conflicts.extend(self.observations(&loaded, at));
-        let outbox = json_files(&self.root().join("outbox")).len();
+        let (intents, problems) = self.read_outbox();
+        let outbox = intents.len() + problems.len();
+        conflicts.extend(
+            problems.into_iter().map(|problem| {
+                Conflict::new("unreadable-outbox", ConflictCategory::Offline, problem)
+            }),
+        );
         let mut notes = vec![
             "claims are final inside this partition once the atomic write lands; another machine sees them after a git push".into(),
             "writable sets are enforced by checking paths and refusing the finish door, not by sandboxing processes".into(),
@@ -2460,7 +3400,8 @@ impl AssignmentStore {
         }
         let count = |names: &[&str]| {
             loaded
-                .raw_events
+                .folded
+                .events
                 .iter()
                 .filter(|e| {
                     matches!(&e.event,
@@ -2504,7 +3445,7 @@ impl AssignmentStore {
             duplicate_claim_refusals: count(&["duplicate-claim"]),
             stale_claim_refusals: count(&["stale-claim"]),
             other_claim_refusals: count(&["claim-refused"]),
-            finish_refusals: loaded.raw_events.iter()
+            finish_refusals: loaded.folded.events.iter()
                 .filter(|e| matches!(&e.event, EventKind::FinishClaimed { accepted: false, .. })).count() as u64,
             offline_conflicts: count(&["offline-conflict"]),
             outbox_queued: json_files(&self.root().join("outbox")).len(),

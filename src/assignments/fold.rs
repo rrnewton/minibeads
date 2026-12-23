@@ -74,6 +74,11 @@ pub struct WritableCheck {
     pub byte_total: Option<u64>,
     pub passed: bool,
     pub recorded_at: Timestamp,
+    /// Generation that recorded the check, from the event envelope. A
+    /// later holder rechecks its own outputs rather than finishing over
+    /// somebody else's verdict.
+    #[serde(default)]
+    pub claim_generation: ClaimGeneration,
 }
 
 /// One assignment as the fold sees it. Readiness isn't stored here, because
@@ -121,13 +126,13 @@ impl AssignmentView {
     pub fn deliverable(&self, id: &DeliverableId) -> Option<&Deliverable> {
         self.deliverables.iter().find(|d| &d.deliverable_id == id)
     }
-    /// Harvest means an accepted finish that collected the declared outputs,
-    /// or evidence recorded as a harvest. Recycling won't run without it.
+    /// Harvest means an accepted finish that collected the declared outputs.
+    /// Evidence whose kind merely says "harvest" is a note about collection,
+    /// not the fact of it, so recycling won't run on the word alone.
     pub fn harvested(&self) -> bool {
         self.finish
             .as_ref()
             .is_some_and(|finish| finish.request.declared_outputs_collected)
-            || self.evidence.iter().any(|e| e.kind.as_str() == "harvest")
     }
 }
 
@@ -302,84 +307,117 @@ fn clear_holder(view: &mut AssignmentView) {
 /// Fold admitted events into views and named conflicts. Pure: the same set of
 /// events always gives the same result, whatever order they arrived in and
 /// whatever their clocks said.
+/// Why one copy of an event can't be admitted, if it can't. Classifying
+/// every copy before choosing between them is what makes the fold
+/// deterministic: a tampered copy can keep the genuine hash field, sequence,
+/// and id, so sorting on those fields alone left the winner to directory
+/// order.
+pub(crate) fn event_rejection(event: &Event) -> Option<Conflict> {
+    if event.schema != EVENT_SCHEMA {
+        return Some(
+            Conflict::new(
+                "newer-schema",
+                ConflictCategory::Schema,
+                format!(
+                    "event {} uses schema {}, which this mb doesn't understand",
+                    event.event_id, event.schema
+                ),
+            )
+            .on(event),
+        );
+    }
+    if let Some(key) = forbidden_key(&Value::Object(event.extra.clone())) {
+        return Some(
+            Conflict::new(
+                "forbidden-key",
+                ConflictCategory::Forbidden,
+                format!("event {} carries forbidden key {key:?}, so the fold quarantines it instead of letting unknown fields smuggle in reuse planning", event.event_id),
+            )
+            .on(event)
+            .held_by(event.actor.label()),
+        );
+    }
+    if event.event_id != EventId::from_op(&event.op_id) {
+        return Some(
+            Conflict::new(
+                "altered-event-id",
+                ConflictCategory::Altered,
+                format!("event {} isn't the id operation {} derives, so one operation can't become two events under forged ids", event.event_id, event.op_id),
+            )
+            .on(event)
+            .held_by(event.actor.label()),
+        );
+    }
+    if event.compute_hash().ok().as_deref() != Some(event.hash.as_str()) {
+        return Some(
+            Conflict::new(
+                "altered-event-hash",
+                ConflictCategory::Altered,
+                format!("event {} doesn't match its canonical hash, so its payload was altered after admission and the fold won't apply it", event.event_id),
+            )
+            .on(event)
+            .held_by(event.actor.label()),
+        );
+    }
+    if event.sequence.is_none() {
+        return Some(
+            Conflict::new(
+                "missing-sequence",
+                ConflictCategory::Missing,
+                format!(
+                    "event {} has no sequence, so the serializer never admitted it",
+                    event.event_id
+                ),
+            )
+            .on(event),
+        );
+    }
+    None
+}
+
 pub fn fold_events(input: Vec<Event>) -> FoldedStore {
     let mut conflicts = Vec::new();
     let mut by_id: BTreeMap<EventId, Vec<Event>> = BTreeMap::new();
     for event in input {
         by_id.entry(event.event_id.clone()).or_default().push(event);
     }
-    let mut events = Vec::new();
-    for (event_id, mut copies) in by_id {
-        copies.sort_by(|a, b| a.hash.cmp(&b.hash).then(a.sequence.cmp(&b.sequence)));
-        copies.dedup_by(|a, b| a == b);
-        if copies.len() > 1 {
+    let mut admitted = Vec::new();
+    for (event_id, copies) in by_id {
+        // Distinct copies, valid ones first, then by the full canonical
+        // bytes. The bytes include the hash field itself, so no two
+        // different copies can tie and arrival order decides nothing. Two
+        // resealed copies are both valid; the fold picks the canonically
+        // first and names the duplicate, which is deterministic even
+        // though nobody can say which one a person meant.
+        let mut distinct: Vec<(bool, String, Event, Option<Conflict>)> = Vec::new();
+        for event in copies {
+            let bytes = serde_json::to_string(&event).unwrap_or_default();
+            if distinct.iter().any(|(_, seen, _, _)| *seen == bytes) {
+                continue;
+            }
+            let rejection = event_rejection(&event);
+            distinct.push((rejection.is_some(), bytes, event, rejection));
+        }
+        distinct.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        if distinct.len() > 1 {
             conflicts.push(
                 Conflict::new(
                     "duplicate-event",
                     ConflictCategory::Duplicate,
-                    format!("event {event_id} arrived with {} different payloads; the fold keeps the deterministically first hash and quarantines the rest", copies.len()),
+                    format!("event {event_id} arrived with {} different payloads; the fold keeps a copy that verifies before one that doesn't, breaks any remaining tie on the canonical bytes, and quarantines the rest", distinct.len()),
                 )
-                .on(&copies[0]),
+                .on(&distinct[0].2),
             );
         }
-        events.push(copies.remove(0));
-    }
-
-    let mut admitted = Vec::new();
-    for event in events {
-        if event.schema != EVENT_SCHEMA {
-            conflicts.push(
-                Conflict::new(
-                    "newer-schema",
-                    ConflictCategory::Schema,
-                    format!(
-                        "event {} uses schema {}, which this mb doesn't understand",
-                        event.event_id, event.schema
-                    ),
-                )
-                .on(&event),
-            );
-            continue;
+        let mut chosen = None;
+        for (_, _, event, rejection) in distinct {
+            match rejection {
+                Some(conflict) => conflicts.push(conflict),
+                None if chosen.is_none() => chosen = Some(event),
+                None => {}
+            }
         }
-        if let Some(key) = forbidden_key(&Value::Object(event.extra.clone())) {
-            conflicts.push(
-                Conflict::new(
-                    "forbidden-key",
-                    ConflictCategory::Forbidden,
-                    format!("event {} carries forbidden key {key:?}, so the fold quarantines it instead of letting unknown fields smuggle in reuse planning", event.event_id),
-                )
-                .on(&event)
-                .held_by(event.actor.label()),
-            );
-            continue;
-        }
-        if event.compute_hash().ok().as_deref() != Some(event.hash.as_str()) {
-            conflicts.push(
-                Conflict::new(
-                    "altered-event-hash",
-                    ConflictCategory::Altered,
-                    format!("event {} doesn't match its canonical hash, so its payload was altered after admission and the fold won't apply it", event.event_id),
-                )
-                .on(&event)
-                .held_by(event.actor.label()),
-            );
-            continue;
-        }
-        if event.sequence.is_none() {
-            conflicts.push(
-                Conflict::new(
-                    "missing-sequence",
-                    ConflictCategory::Missing,
-                    format!(
-                        "event {} has no sequence, so the serializer never admitted it",
-                        event.event_id
-                    ),
-                )
-                .on(&event),
-            );
-            continue;
-        }
-        admitted.push(event);
+        admitted.extend(chosen);
     }
     admitted.sort_by(|a, b| {
         a.sequence
@@ -397,7 +435,8 @@ pub fn fold_events(input: Vec<Event>) -> FoldedStore {
                     ConflictCategory::Duplicate,
                     format!("sequence {sequence} names more than one event; the fold applies them in event-id order so the result stays deterministic"),
                 )
-                .on(event),
+                .on(event)
+                .held_by(event.actor.label()),
             ),
             Some(prev) if sequence > prev + 1 => conflicts.push(
                 Conflict::new(
@@ -502,11 +541,18 @@ fn apply(
             closed_at: None,
             finish_refusals: 0,
         };
-        view.epoch = if event.epoch.get() == 0 {
-            Epoch(1)
-        } else {
-            event.epoch
-        };
+        if event.epoch != Epoch(1) {
+            conflicts.push(
+                Conflict::new(
+                    "stale-epoch",
+                    ConflictCategory::Stale,
+                    format!("{} was created at epoch {} and a first life is epoch 1, so the fold reads it in epoch 1", event.assignment_id, event.epoch),
+                )
+                .on(event)
+                .held_by(event.actor.label()),
+            );
+        }
+        view.epoch = Epoch(1);
         assignments.insert(event.assignment_id.clone(), view);
         for blocker in &facts.dependencies {
             add_edge(graph, conflicts, event, blocker);
@@ -551,7 +597,21 @@ fn apply(
         return;
     }
     let expected_epoch = if matches!(event.event, EventKind::Reopened { .. }) {
-        view.epoch.next()
+        match view.epoch.checked_next() {
+            Some(next) => next,
+            None => {
+                conflicts.push(
+                    Conflict::new(
+                        "epoch-exhausted",
+                        ConflictCategory::Stale,
+                        format!("{} is in epoch {} and there's no next epoch to reopen into, so it stays {}", view.assignment_id, view.epoch, view.state),
+                    )
+                    .on(event)
+                    .held_by(event.actor.label()),
+                );
+                return;
+            }
+        }
     } else {
         view.epoch
     };
@@ -651,12 +711,22 @@ fn apply_event(
             clear_holder(view);
             true
         }
-        EventKind::StateChanged { to, .. } => {
+        EventKind::StateChanged { from, to, .. } => {
             if let Err(detail) = holder_ok(view, event) {
                 stale(conflicts, event, detail);
                 return false;
             }
-            if matches!(to, State::Finished | State::Closed | State::Queued) {
+            // Finishing, blocking, waiting, releasing, abandoning, closing,
+            // and queueing each have a typed event. A bare state change
+            // naming one of them — abandoned with the holder still active
+            // was the probe — isn't a door the fold honors, and neither is
+            // one that misremembers where it started.
+            if *from != view.state
+                || !matches!(
+                    to,
+                    State::Working | State::ReadyReview | State::ReadyGate | State::Landing
+                )
+            {
                 illegal(conflicts, event, view.state, *to);
                 return false;
             }
@@ -724,6 +794,31 @@ fn apply_event(
             }
             if let Err(detail) = holder_ok(view, event) {
                 stale(conflicts, event, detail);
+                return false;
+            }
+            // The hash is unkeyed, so a resealed "accepted" finish is easy
+            // to write by hand. The fold rechecks the request facts it can
+            // see from here; children and the writable check need the whole
+            // store, so those stay the door's guards.
+            if (request.deliverables.is_empty()
+                && request
+                    .non_code_output
+                    .as_deref()
+                    .is_none_or(|text| text.trim().is_empty()))
+                || request.handoff_ref.trim().is_empty()
+                || request.validation_refs.is_empty()
+                || request.validation_refs.iter().any(|r| r.trim().is_empty())
+                || !request.declared_outputs_collected
+                || request
+                    .deliverables
+                    .iter()
+                    .any(|d| view.deliverable(d).is_none())
+            {
+                conflicts.push(
+                    Conflict::new("finish-unsubstantiated", ConflictCategory::Illegal, format!("{} carries an accepted finish without the deliverable, handoff, validation, or collected outputs the door requires, so the fold won't finish it", view.assignment_id))
+                        .on(event)
+                        .held_by(event.actor.label()),
+                );
                 return false;
             }
             if !move_to(view, conflicts, event, State::Finished) {
@@ -844,6 +939,7 @@ fn apply_growing(
                 byte_total: *byte_total,
                 passed: *passed,
                 recorded_at: event.recorded_at,
+                claim_generation: event.claim_generation,
             });
             true
         }

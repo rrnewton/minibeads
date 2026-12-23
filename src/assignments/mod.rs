@@ -118,14 +118,27 @@ impl Timestamp {
     pub fn from_unix_seconds(seconds: i64) -> Self {
         Self(DateTime::from_timestamp(seconds, 0).expect("a representable timestamp"))
     }
+    pub fn checked_add_seconds(self, seconds: i64) -> Option<Self> {
+        let duration = chrono::Duration::try_seconds(seconds)?;
+        self.0.checked_add_signed(duration).map(Self)
+    }
+    /// Saturating addition for display arithmetic. The door uses the checked
+    /// form, because a lease that lands outside the calendar should refuse
+    /// by name rather than clamp quietly.
     pub fn add_seconds(self, seconds: i64) -> Self {
-        Self(self.0 + chrono::Duration::seconds(seconds))
+        self.checked_add_seconds(seconds).unwrap_or({
+            if seconds < 0 {
+                Self(DateTime::<Utc>::MIN_UTC)
+            } else {
+                Self(DateTime::<Utc>::MAX_UTC)
+            }
+        })
     }
     pub fn unix_seconds(self) -> i64 {
         self.0.timestamp()
     }
     pub fn seconds_until(self, later: Timestamp) -> i64 {
-        later.unix_seconds() - self.unix_seconds()
+        later.unix_seconds().saturating_sub(self.unix_seconds())
     }
 }
 
@@ -314,8 +327,13 @@ macro_rules! numeric_id {
             pub fn get(self) -> u64 {
                 self.0
             }
+            pub fn checked_next(self) -> Option<Self> {
+                self.0.checked_add(1).map(Self)
+            }
+            /// Saturating, for the fold: a hand-edited maximum must become a
+            /// named conflict, never a panic. The door uses `checked_next`.
             pub fn next(self) -> Self {
-                Self(self.0 + 1)
+                Self(self.0.saturating_add(1))
             }
         }
         impl fmt::Display for $name {
@@ -515,10 +533,31 @@ impl Actor {
     }
     pub fn label(&self) -> String {
         match &self.display_name {
-            Some(name) => format!("{name} ({}/{})", self.registry, self.lane),
+            Some(name) => format!("{} ({}/{})", one_line(name), self.registry, self.lane),
             None => format!("{}/{}", self.registry, self.lane),
         }
     }
+}
+
+/// Free text as one printable line. What's stored stays exact — the laws
+/// round-trip newlines and tabs — but a summary carrying `\nDONE: forged`
+/// mustn't print as a second projection line, because anything scraping
+/// `DONE:` would believe it.
+pub(crate) fn one_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            pending_space = !out.is_empty();
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -600,8 +639,31 @@ pub struct Config {
     /// Absent means allocations are declarations only and recycling refuses them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scratch_root: Option<PathBuf>,
+    /// Random identity minted at init, so allocation markers can name the
+    /// store that created them. Absent in stores written before it existed;
+    /// those derive one from their creation facts instead of migrating.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_id: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl Config {
+    pub(crate) fn store_identity(&self) -> String {
+        match &self.store_id {
+            Some(id) if !id.is_empty() => id.clone(),
+            _ => sha256_hex(
+                format!(
+                    "mb-assignment-store/1\0{}\0{}\0{}\0{}",
+                    self.partition,
+                    self.created_at,
+                    self.created_op.as_ref().map(|op| op.as_str()).unwrap_or(""),
+                    self.transition_table_hash
+                )
+                .as_bytes(),
+            ),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -653,32 +715,111 @@ pub struct WritableSet {
     pub lease_until: Option<Timestamp>,
 }
 
+/// A relative path this prototype is willing to reason about lexically:
+/// no absolute root, no backslashes, and no `.`/`..`/empty segments.
+/// Prefixes may end in one slash, because people write `out/`.
+pub(crate) fn lexical_path_problem(
+    kind: &str,
+    raw: &str,
+    allow_trailing_slash: bool,
+) -> Option<String> {
+    let trimmed = if allow_trailing_slash {
+        raw.strip_suffix('/').unwrap_or(raw)
+    } else {
+        raw
+    };
+    if trimmed.is_empty() {
+        return Some(format!(
+            "{kind} {raw:?} is empty, and an empty prefix would admit every path"
+        ));
+    }
+    if trimmed.starts_with('/') || trimmed.contains('\\') || trimmed.chars().any(char::is_control) {
+        return Some(format!(
+            "{kind} {raw:?} isn't a plain relative path with forward slashes"
+        ));
+    }
+    if trimmed
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Some(format!(
+            "{kind} {raw:?} carries an empty, `.`, or `..` segment, so it doesn't name one place inside the root"
+        ));
+    }
+    None
+}
+
 impl WritableSet {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.prefixes.is_empty() {
+            return Err(invalid(
+                "a writable set needs at least one path prefix; a byte bound alone declares nothing writable",
+            ));
+        }
+        for prefix in &self.prefixes {
+            if let Some(problem) = lexical_path_problem("writable prefix", prefix, true) {
+                return Err(invalid(problem));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn contains_lexically(&self, normalized: &str) -> bool {
+        self.prefixes.iter().any(|prefix| {
+            if lexical_path_problem("writable prefix", prefix, true).is_some() {
+                return false;
+            }
+            let prefix = prefix.trim_end_matches('/');
+            normalized == prefix
+                || normalized
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
+    /// Lexical half of the guard. The store measures the files themselves
+    /// and adds what the filesystem said; nothing here trusts a caller-
+    /// supplied total, and an empty list verifies nothing, so it fails.
     pub fn violations(&self, paths: &[String], byte_total: Option<u64>) -> Vec<String> {
         let mut violations = Vec::new();
+        for prefix in &self.prefixes {
+            if let Some(problem) = lexical_path_problem("writable prefix", prefix, true) {
+                violations.push(problem);
+            }
+        }
+        if self.prefixes.is_empty() {
+            violations.push("the declared writable set has no prefixes".into());
+        }
+        if paths.is_empty() {
+            violations.push(
+                "no paths were listed, so the check verifies nothing and the finish door can't open over it".into(),
+            );
+        }
+        let mut seen = std::collections::BTreeSet::new();
         for path in paths {
-            let normalized = path.trim_end_matches('/');
-            let escapes = normalized.split('/').any(|part| part == "..");
-            let inside = self.prefixes.iter().any(|prefix| {
-                let prefix = prefix.trim_end_matches('/');
-                normalized == prefix
-                    || normalized
-                        .strip_prefix(prefix)
-                        .is_some_and(|rest| rest.starts_with('/'))
-            });
-            if escapes || !inside {
+            if !seen.insert(path) {
+                violations.push(format!("{path} is listed more than once"));
+                continue;
+            }
+            if let Some(problem) = lexical_path_problem("path", path, false) {
+                violations.push(problem);
+                continue;
+            }
+            if !self.contains_lexically(path) {
                 violations.push(format!(
                     "{path} is outside the declared writable set [{}]",
                     self.prefixes.join(", ")
                 ));
             }
         }
-        if let (Some(bound), Some(total)) = (self.byte_bound, byte_total) {
-            if total > bound {
-                violations.push(format!(
-                    "declared outputs total {total} bytes, over the {bound} byte bound"
-                ));
-            }
+        match (self.byte_bound, byte_total) {
+            (Some(bound), Some(total)) if total > bound => violations.push(format!(
+                "declared outputs total {total} bytes, over the {bound} byte bound"
+            )),
+            (Some(bound), None) => violations.push(format!(
+                "the declared outputs weren't measured, so the {bound} byte bound can't be checked"
+            )),
+            _ => {}
         }
         violations
     }
@@ -749,6 +890,9 @@ impl DispatchFacts {
     pub(crate) fn validate(&self) -> Result<()> {
         if self.role.trim().is_empty() {
             return Err(invalid("a dispatch needs a role"));
+        }
+        if let Some(set) = &self.writable_set {
+            set.validate()?;
         }
         match (self.fresh_session, self.continued_deliverables.is_empty()) {
             (FreshSession::RevivalSameDeliverable, true) => Err(invalid(
@@ -1144,6 +1288,12 @@ const FORBIDDEN_KEYS: &[&str] = &[
     "cachereuse",
     "warmcachereuse",
     "donation",
+    "reuseclaims",
+    "successorassignment",
+    "successors",
+    "warmcache",
+    "donatedto",
+    "donate",
 ];
 
 pub fn forbidden_key(value: &Value) -> Option<String> {

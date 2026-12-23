@@ -1,12 +1,19 @@
 //! One real task through the CLI, layer by layer on the same store: core
 //! alone, core plus assignments, then disk declarations on a later dispatch.
+//! The regressions after it pin what only the real binary can show —
+//! processes racing for a claim, a pending core transaction a read won't
+//! roll back, and the exit codes scripts branch on.
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
-fn mb(dir: &Path, lane: Option<&str>, args: &[&str]) -> Output {
+fn mb_command(dir: &Path, lane: Option<&str>, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_mb"));
-    command.current_dir(dir).args(args);
+    command
+        .current_dir(dir)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     command
         .env_remove("MB_BEADS_DIR")
         .env_remove("BEADS_DIR")
@@ -17,7 +24,24 @@ fn mb(dir: &Path, lane: Option<&str>, args: &[&str]) -> Output {
             .env("MB_ASSIGNMENT_LANE", lane)
             .env("MB_ASSIGNMENT_GENERATION_DIGEST", format!("digest-{lane}"));
     }
-    command.output().unwrap()
+    command
+}
+
+fn mb(dir: &Path, lane: Option<&str>, args: &[&str]) -> Output {
+    mb_command(dir, lane, args).output().unwrap()
+}
+
+fn text(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn json(output: &Output) -> serde_json::Value {
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("stdout isn't JSON ({error}): {}", text(output)))
 }
 
 fn run(dir: &Path, lane: Option<&str>, args: &[&str]) -> String {
@@ -29,6 +53,32 @@ fn run(dir: &Path, lane: Option<&str>, args: &[&str]) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Core plus assignments, with `reg/coord` declared as the coordinator.
+fn setup(dir: &Path) {
+    run(dir, None, &["init", "--prefix", "human"]);
+    let scratch = dir.join("alloc");
+    run(
+        dir,
+        None,
+        &[
+            "assignment",
+            "init",
+            "--partition",
+            "p1",
+            "--scratch-root",
+            scratch.to_str().unwrap(),
+            "--coordinator-lane",
+            "reg/coord",
+        ],
+    );
+}
+
+fn create(dir: &Path, id: &str, op: &str, extra: &[&str]) {
+    let mut args = vec!["assignment", "create", id, "--op", op];
+    args.extend_from_slice(extra);
+    run(dir, Some("coord"), &args);
 }
 
 #[test]
@@ -96,6 +146,8 @@ fn assignment_layers_on_one_store() {
             "finished",
             "--op",
             "f0",
+            "--claim-generation",
+            "1",
             "--non-code-output",
             "a report",
             "--handoff-ref",
@@ -139,11 +191,18 @@ fn assignment_layers_on_one_store() {
             "finished",
             "--op",
             "f1",
+            "--claim-generation",
+            "1",
             "--non-code-output",
             "x",
         ],
     );
     assert_eq!(refused.status.code(), Some(75));
+    // check-writable measures real files, so both paths are really there;
+    // the outside one fails for being outside the set, not for missing.
+    std::fs::create_dir(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/x.rs"), "fn x() {}\n").unwrap();
+    std::fs::write(dir.join("outside.rs"), "fn y() {}\n").unwrap();
     assert_eq!(
         mb(
             dir,
@@ -154,6 +213,8 @@ fn assignment_layers_on_one_store() {
                 "a1",
                 "--op",
                 "w1",
+                "--claim-generation",
+                "1",
                 "outside.rs"
             ]
         )
@@ -170,6 +231,8 @@ fn assignment_layers_on_one_store() {
             "a1",
             "--op",
             "w2",
+            "--claim-generation",
+            "1",
             "src/x.rs",
         ],
     );
@@ -182,6 +245,8 @@ fn assignment_layers_on_one_store() {
             "a1",
             "--op",
             "d1",
+            "--claim-generation",
+            "1",
             "--deliverable",
             "fix",
             "--head",
@@ -199,6 +264,8 @@ fn assignment_layers_on_one_store() {
             "finished",
             "--op",
             "f2",
+            "--claim-generation",
+            "1",
             "--deliverable",
             "fix",
             "--handoff-ref",
@@ -246,4 +313,274 @@ fn assignment_layers_on_one_store() {
     // Prototype rollback: core still works without the layer.
     std::fs::remove_dir_all(dir.join(".minibeads/assignments")).unwrap();
     assert!(run(dir, None, &["list"]).contains("human-1"));
+}
+
+#[test]
+fn racing_claims_over_a_dead_lock_hand_the_assignment_to_one_lane() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    setup(dir);
+    // There's no timing assertion here, because how long a round takes is
+    // the machine's business. What has to hold on any machine is that one
+    // assignment goes to one lane, even when every claimant first has to
+    // reclaim the same stale lock. Losers only have to exit nonzero: the
+    // five-second lock budget may turn some duplicate claims into timeouts
+    // on a hot machine, and that's a fine way to lose.
+    for round in 0..4 {
+        let id = format!("race-{round}");
+        create(dir, &id, &format!("c{round}"), &[]);
+        // A bare PID whose process is really gone, which is both what an
+        // older binary wrote and the state a killed holder leaves behind.
+        let mut child = Command::new(env!("CARGO_BIN_EXE_mb"))
+            .arg("version")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let dead_pid = child.id();
+        assert!(child.wait().unwrap().success());
+        std::fs::write(
+            dir.join(".minibeads/minibeads.lock"),
+            format!("{dead_pid}\n"),
+        )
+        .unwrap();
+
+        // Fresh lanes each round, so a previous winner holding its own
+        // assignment can't be the reason a claimant loses this one.
+        let lanes: Vec<String> = (0..12).map(|i| format!("r{round}w{i}")).collect();
+        let ops: Vec<String> = (0..12).map(|i| format!("k{round}-{i}")).collect();
+        let children: Vec<_> = lanes
+            .iter()
+            .zip(&ops)
+            .map(|(lane, op)| {
+                mb_command(dir, Some(lane), &["assignment", "claim", &id, "--op", op])
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let outputs: Vec<Output> = children
+            .into_iter()
+            .map(|child| child.wait_with_output().unwrap())
+            .collect();
+        let winners = outputs.iter().filter(|o| o.status.success()).count();
+        assert_eq!(
+            winners,
+            1,
+            "round {round} should have exactly one winner: {:?}",
+            outputs
+                .iter()
+                .map(|o| (o.status.code(), text(o)))
+                .collect::<Vec<_>>()
+        );
+
+        let shown: serde_json::Value = serde_json::from_str(&run(
+            dir,
+            None,
+            &["--json", "assignment", "show", &id, "--events"],
+        ))
+        .unwrap();
+        let events = shown["events"].as_array().unwrap();
+        assert!(
+            events.iter().all(|e| e["assignment_id"] == id.as_str()),
+            "round {round}: {shown}"
+        );
+        let claimed = events
+            .iter()
+            .filter(|e| e["event"]["kind"] == "claimed")
+            .count();
+        assert_eq!(claimed, 1, "round {round}: {shown}");
+    }
+}
+
+#[test]
+fn a_pending_core_transaction_refuses_assignment_reads_instead_of_rolling_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    setup(dir);
+    run(
+        dir,
+        None,
+        &["create", "A human plan", "--description", "prose"],
+    );
+    create(dir, "a1", "c1", &[]);
+    let issue_path = dir.join(".minibeads/issues/human-1.md");
+    let issue_before = std::fs::read(&issue_path).unwrap();
+
+    // A journal core itself could recover, whose backup would replace the
+    // human issue with different bytes. Recovering it here would mean a
+    // read — a --readonly read, at that — rewrote somebody's issue.
+    let journal_path = dir.join(".minibeads/minibeads-transaction.json");
+    let journal = serde_json::to_vec(&serde_json::json!([{
+        "relative_path": "issues/human-1.md",
+        "content": b"the bytes a rollback would restore\n".as_slice(),
+        "modified": null,
+    }]))
+    .unwrap();
+    assert_ne!(issue_before, b"the bytes a rollback would restore\n");
+    std::fs::write(&journal_path, &journal).unwrap();
+
+    for args in [
+        &["--readonly", "assignment", "list"][..],
+        &["assignment", "list"][..],
+    ] {
+        let output = mb(dir, None, args);
+        assert!(
+            !output.status.success(),
+            "{args:?} shouldn't have succeeded: {}",
+            text(&output)
+        );
+        assert!(
+            text(&output).to_lowercase().contains("pending transaction"),
+            "{args:?} should name the pending transaction: {}",
+            text(&output)
+        );
+        assert_eq!(std::fs::read(&issue_path).unwrap(), issue_before);
+        assert_eq!(std::fs::read(&journal_path).unwrap(), journal);
+    }
+}
+
+#[test]
+fn doctor_and_flush_exit_3_only_for_live_trouble() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    setup(dir);
+    create(dir, "a1", "c1", &["--writable", "src"]);
+    run(
+        dir,
+        Some("w1"),
+        &["assignment", "claim", "a1", "--op", "k1"],
+    );
+    // The store measures declared outputs itself, so there's no flag for
+    // handing it a total instead. The parse refusal spends no operation.
+    let handed_a_total = mb(
+        dir,
+        Some("w1"),
+        &[
+            "assignment",
+            "check-writable",
+            "a1",
+            "--op",
+            "w1",
+            "--claim-generation",
+            "1",
+            "--total-bytes",
+            "3",
+            "src/x.rs",
+        ],
+    );
+    assert!(!handed_a_total.status.success());
+    assert!(
+        text(&handed_a_total).contains("--total-bytes"),
+        "{}",
+        text(&handed_a_total)
+    );
+
+    // A duplicate claim the door refused is history now. It stays in the
+    // record, but it shouldn't make the store look broken forever.
+    assert!(!mb(
+        dir,
+        Some("w2"),
+        &["assignment", "claim", "a1", "--op", "k2"]
+    )
+    .status
+    .success());
+    let healthy = mb(dir, None, &["--json", "assignment", "doctor"]);
+    assert_eq!(healthy.status.code(), Some(0), "{}", text(&healthy));
+    let names: Vec<String> = json(&healthy)["conflicts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["duplicate-claim"]);
+
+    // A torn outbox file is live trouble instead: nobody can say what work
+    // it was carrying, so doctor fails in both modes and the flush keeps it.
+    let torn = dir.join(".minibeads/assignments/outbox/torn.json");
+    std::fs::write(&torn, "{not an intent").unwrap();
+    for args in [
+        &["assignment", "doctor"][..],
+        &["--json", "assignment", "doctor"][..],
+    ] {
+        let output = mb(dir, None, args);
+        assert_eq!(output.status.code(), Some(3), "{args:?}: {}", text(&output));
+        assert!(text(&output).contains("unreadable-outbox"), "{args:?}");
+    }
+    let flushed = mb(dir, None, &["--json", "assignment", "outbox", "flush"]);
+    assert_eq!(flushed.status.code(), Some(3), "{}", text(&flushed));
+    let report = json(&flushed);
+    assert!(report["admitted"].as_array().unwrap().is_empty());
+    assert_eq!(report["kept"].as_array().unwrap().len(), 1, "{report}");
+    assert!(torn.exists(), "a kept intent isn't deleted to tidy up");
+}
+
+#[test]
+fn a_stranger_cant_close_or_recycle_finished_work_and_keeping_it_all_exits_3() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    setup(dir);
+    create(
+        dir,
+        "kept",
+        "c1",
+        &["--allocation", "scratch-kept", "--retention", "pinned"],
+    );
+    run(
+        dir,
+        Some("w1"),
+        &["assignment", "claim", "kept", "--op", "k1"],
+    );
+    run(
+        dir,
+        Some("w1"),
+        &[
+            "assignment",
+            "report",
+            "kept",
+            "--kind",
+            "finished",
+            "--op",
+            "f1",
+            "--claim-generation",
+            "1",
+            "--non-code-output",
+            "a report",
+            "--handoff-ref",
+            "h.md",
+            "--validation-ref",
+            "read back",
+            "--declared-outputs-collected",
+        ],
+    );
+
+    // Finishing the work doesn't make a lane the coordinator, and neither
+    // does just showing up. The config declared reg/coord; that's the list.
+    for args in [
+        &["assignment", "close", "kept", "--op", "s1"][..],
+        &["assignment", "recycle", "kept", "--op", "s2"][..],
+    ] {
+        let output = mb(dir, Some("stranger"), args);
+        assert!(!output.status.success(), "{args:?}: {}", text(&output));
+        assert!(
+            text(&output).contains("not-the-coordinator"),
+            "{args:?}: {}",
+            text(&output)
+        );
+    }
+    assert!(dir.join("alloc/scratch-kept").is_dir());
+
+    // The coordinator can ask, and pinned data is still kept. Exit 3 says
+    // the recycle ran and something needs a person, which a script
+    // shouldn't have to parse prose to learn.
+    let recycled = mb(
+        dir,
+        Some("coord"),
+        &["--json", "assignment", "recycle", "kept", "--op", "r1"],
+    );
+    assert_eq!(recycled.status.code(), Some(3), "{}", text(&recycled));
+    let report = json(&recycled);
+    assert!(report["removed"].as_array().unwrap().is_empty(), "{report}");
+    let kept = report["kept"].as_array().unwrap();
+    assert_eq!(kept.len(), 1, "{report}");
+    assert!(kept[0].as_str().unwrap().contains("pinned"), "{report}");
+    assert!(dir.join("alloc/scratch-kept").is_dir());
 }
