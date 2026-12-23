@@ -1,0 +1,1168 @@
+//! Typed assignments: opt-in operational dispatch records beside the human
+//! issue tracker, never inside it.
+//!
+//! The layers are a contract. Core minibeads (human issues in `issues/`)
+//! doesn't name assignments anywhere. Assignments may point at a human issue
+//! through `task_ref`, never the reverse. Disk declarations (a writable set,
+//! scratch allocations, recycling) are optional per-assignment facts, so an
+//! assignment without them is complete and no store migration adds them.
+//!
+//! Nothing exists until `mb assignment init` creates `assignments/` in a
+//! store, and that init works on a store that already has human issues. Each
+//! assignment is an append-only journal of typed events, one admitted event
+//! per file, folded deterministically by sequence. Clocks and arrival order
+//! settle nothing. The store's existing coarse [`crate::lock::Lock`]
+//! serializes claims, dependency edges, sequence assignment, and outbox
+//! admission, which is what makes those operations safe within one partition
+//! on one machine; cross-machine visibility still waits for a git push.
+
+mod fold;
+mod store;
+#[cfg(test)]
+mod tests;
+
+pub use fold::{
+    fold_events, ready_ids, AssignmentView, Conflict, ConflictCategory, FoldedStore, WritableCheck,
+};
+pub use store::{
+    AssignmentStore, Counters, DoctorReport, FlushReport, InitRequest, Mutation, OfflineAction,
+    OfflineIntent, PruneReport, ReadyDuration, RecycleEntry, RecyclePlan, RecycleReport,
+    ReportOutcome,
+};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use std::fmt;
+use std::path::PathBuf;
+use std::str::FromStr;
+
+pub const EVENT_SCHEMA: &str = "mb-assignment-event/1";
+pub const CONFIG_SCHEMA: &str = "mb-assignment-config/1";
+pub const CLAIM_SCHEMA: &str = "mb-assignment-claim/1";
+pub const OUTBOX_SCHEMA: &str = "mb-assignment-outbox/1";
+
+#[derive(Debug, thiserror::Error)]
+pub enum AssignmentError {
+    #[error(
+        "assignments aren't initialized in {0}, so there's no assignment state to read or change; \
+         run `mb assignment init --partition NAME` to opt this store in"
+    )]
+    NotInitialized(PathBuf),
+    #[error(
+        "newer assignment schema {schema} in {location}; this mb understands {understood}, \
+         so it refuses to mutate the store rather than guess at the new meaning"
+    )]
+    NewerSchema {
+        schema: String,
+        location: String,
+        understood: &'static str,
+    },
+    #[error(
+        "forbidden key {key:?}: assignment records don't carry topic keys, successors, \
+         reuse claims, or donation (fresh disposable sessions are the default, and the only \
+         continuity is revival for the same recorded deliverable)"
+    )]
+    ForbiddenKey { key: String },
+    #[error(
+        "spent-op: operation {op_id} already admitted a different payload, so this one is \
+         refused instead of being applied under the same identity"
+    )]
+    SpentOp { op_id: OpId },
+    #[error("{name}: {detail}")]
+    Conflict { name: String, detail: String },
+    #[error("{0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
+}
+
+pub type Result<T> = std::result::Result<T, AssignmentError>;
+
+pub(crate) fn invalid(message: impl Into<String>) -> AssignmentError {
+    AssignmentError::Invalid(message.into())
+}
+
+pub(crate) fn conflict(name: &str, detail: impl Into<String>) -> AssignmentError {
+    AssignmentError::Conflict {
+        name: name.to_owned(),
+        detail: detail.into(),
+    }
+}
+
+/// A timestamp the caller supplies. The library never reads a clock on its
+/// own, which keeps tests free of wall-clock budgets and keeps the fold honest
+/// about never ordering by time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Timestamp(DateTime<Utc>);
+
+impl Timestamp {
+    pub fn now() -> Self {
+        Self(Utc::now())
+    }
+    pub fn parse(value: &str) -> Result<Self> {
+        DateTime::parse_from_rfc3339(value)
+            .map(|time| Self(time.with_timezone(&Utc)))
+            .map_err(|_| {
+                invalid(format!(
+                    "invalid timestamp {value:?}; expected RFC 3339, for example 2026-12-23T12:00:00Z"
+                ))
+            })
+    }
+    pub fn from_unix_seconds(seconds: i64) -> Self {
+        Self(DateTime::from_timestamp(seconds, 0).expect("a representable timestamp"))
+    }
+    pub fn add_seconds(self, seconds: i64) -> Self {
+        Self(self.0 + chrono::Duration::seconds(seconds))
+    }
+    pub fn unix_seconds(self) -> i64 {
+        self.0.timestamp()
+    }
+    pub fn seconds_until(self, later: Timestamp) -> i64 {
+        later.unix_seconds() - self.unix_seconds()
+    }
+}
+
+impl fmt::Display for Timestamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0.to_rfc3339())
+    }
+}
+
+impl FromStr for Timestamp {
+    type Err = AssignmentError;
+    fn from_str(value: &str) -> Result<Self> {
+        Self::parse(value)
+    }
+}
+
+fn validate_portable(what: &str, value: &str) -> Result<()> {
+    let ok = !value.is_empty()
+        && value.len() <= 128
+        && !matches!(value, "." | "..")
+        && !value.ends_with('.')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "invalid {what} {value:?}; expected 1-128 characters from A-Z a-z 0-9 . _ - because it names a path in the store"
+        )))
+    }
+}
+
+fn validate_opaque(what: &str, value: &str) -> Result<()> {
+    if value.is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
+        Err(invalid(format!(
+            "invalid {what} {value:?}; expected a non-empty id without control characters"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+macro_rules! string_id {
+    ($name:ident, $what:literal, $validate:ident, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(String);
+        impl $name {
+            pub fn parse(value: &str) -> Result<Self> {
+                $validate($what, value)?;
+                Ok(Self(value.to_owned()))
+            }
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+        impl FromStr for $name {
+            type Err = AssignmentError;
+            fn from_str(value: &str) -> Result<Self> {
+                Self::parse(value)
+            }
+        }
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                serializer.serialize_str(&self.0)
+            }
+        }
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(
+                deserializer: D,
+            ) -> std::result::Result<Self, D::Error> {
+                let value = String::deserialize(deserializer)?;
+                Self::parse(&value).map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+
+string_id!(AssignmentId, "assignment id", validate_portable,
+    "Stable identity of one operational dispatch. It never changes, and reopening starts a new epoch over the same id.");
+string_id!(OpId, "operation id", validate_opaque,
+    "Caller-chosen identity of one mutating operation. A retry reuses it; a different payload under it is a spent-op conflict.");
+string_id!(EventId, "event id", validate_portable,
+    "Identity of one admitted event, derived from the operation id alone so a retry is the same event.");
+string_id!(
+    DeliverableId,
+    "deliverable id",
+    validate_portable,
+    "Stable identity of a deliverable. It isn't a commit SHA; heads append to it as work moves."
+);
+string_id!(
+    PartitionId,
+    "partition id",
+    validate_portable,
+    "The one configured partition that owns dispatch in this store."
+);
+string_id!(AllocationId, "allocation id", validate_portable,
+    "Identity of a declared scratch allocation. Recycling only touches allocations this prototype created.");
+string_id!(
+    EvidenceId,
+    "evidence id",
+    validate_portable,
+    "Identity of one evidence record, which only grows; corrections supersede by pointer."
+);
+string_id!(LaneId, "lane id", validate_portable,
+    "Stable lane a holder works in, distinct from its display name and from one session generation.");
+string_id!(
+    RegistryId,
+    "registry id",
+    validate_opaque,
+    "Registry an actor belongs to, for example a host-qualified agent registry name."
+);
+string_id!(
+    GenerationDigest,
+    "agent generation digest",
+    validate_opaque,
+    "Digest identifying one agent generation. Never a raw token or session id."
+);
+string_id!(TaskRef, "task reference", validate_opaque,
+    "Optional pointer to a human issue. The assignment points at the issue; the issue never points back.");
+string_id!(
+    InboxId,
+    "inbox id",
+    validate_opaque,
+    "Inbox a linked message lives in. Mail itself stays out of minibeads."
+);
+string_id!(
+    MessageId,
+    "message id",
+    validate_opaque,
+    "Message identity shared with the inbox that owns the text."
+);
+string_id!(
+    WaitEventId,
+    "waiting event id",
+    validate_opaque,
+    "A real external event a waiting assignment is waiting for."
+);
+string_id!(
+    EvidenceKind,
+    "evidence kind",
+    validate_opaque,
+    "What an evidence record is, for example harvest, gate, or handoff."
+);
+
+impl EventId {
+    /// Derived from the operation id alone, on purpose. A retry of one
+    /// operation therefore names the same event file, and a different payload
+    /// can't quietly become a second event.
+    pub fn from_op(op: &OpId) -> Self {
+        Self(format!(
+            "evt-{}",
+            sha256_hex(format!("{EVENT_SCHEMA}\0{}", op.as_str()).as_bytes())
+        ))
+    }
+}
+
+macro_rules! numeric_id {
+    ($name:ident, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(
+            Clone,
+            Copy,
+            Debug,
+            Default,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Hash,
+            Serialize,
+            Deserialize,
+        )]
+        #[serde(transparent)]
+        pub struct $name(pub u64);
+        impl $name {
+            pub fn get(self) -> u64 {
+                self.0
+            }
+            pub fn next(self) -> Self {
+                Self(self.0 + 1)
+            }
+        }
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}", self.0)
+            }
+        }
+        impl FromStr for $name {
+            type Err = AssignmentError;
+            fn from_str(value: &str) -> Result<Self> {
+                value.parse::<u64>().map(Self).map_err(|_| {
+                    invalid(format!(
+                        "invalid {} {value:?}; expected a non-negative integer",
+                        stringify!($name)
+                    ))
+                })
+            }
+        }
+    };
+}
+
+numeric_id!(Epoch, "Which life of an assignment an event belongs to. Reopening increments it and keeps the evidence.");
+numeric_id!(ClaimGeneration, "Claim fencing token. It only grows, and events under a superseded generation can't move the assignment.");
+numeric_id!(Sequence, "Store-wide admission order, assigned by the serializer under the store lock. The fold orders by this and nothing else.");
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Assignment states. `parked` and `freed` describe sessions and slots, not
+/// assignments, so they don't appear here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum State {
+    Queued,
+    Working,
+    WaitingEvent,
+    BlockedActor,
+    ReadyReview,
+    ReadyGate,
+    Landing,
+    Finished,
+    Closed,
+    Released,
+    Abandoned,
+}
+
+impl State {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Working => "working",
+            Self::WaitingEvent => "waiting-event",
+            Self::BlockedActor => "blocked-actor",
+            Self::ReadyReview => "ready-review",
+            Self::ReadyGate => "ready-gate",
+            Self::Landing => "landing",
+            Self::Finished => "finished",
+            Self::Closed => "closed",
+            Self::Released => "released",
+            Self::Abandoned => "abandoned",
+        }
+    }
+    /// Live work: a manager with live direct reports can't finish.
+    pub fn is_live(self) -> bool {
+        !matches!(
+            self,
+            Self::Finished | Self::Closed | Self::Released | Self::Abandoned
+        )
+    }
+    pub fn is_terminal(self) -> bool {
+        !self.is_live()
+    }
+}
+
+impl fmt::Display for State {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for State {
+    type Err = AssignmentError;
+    fn from_str(value: &str) -> Result<Self> {
+        [
+            Self::Queued, Self::Working, Self::WaitingEvent, Self::BlockedActor, Self::ReadyReview,
+            Self::ReadyGate, Self::Landing, Self::Finished, Self::Closed, Self::Released, Self::Abandoned,
+        ].into_iter().find(|state| state.as_str() == value)
+        .ok_or_else(|| invalid(format!("invalid assignment state {value:?}; expected queued, working, waiting-event, blocked-actor, ready-review, ready-gate, landing, finished, closed, released, or abandoned")))
+    }
+}
+
+/// The transition table as data. The door that admits events and the fold
+/// that replays them consult this one table, and its hash is recorded in the
+/// config and in every event so a reader can tell which rules admitted a
+/// history. Reopening is the `-> queued` edge out of a terminal state, and
+/// only a `reopened` event may take it; finishing likewise only happens
+/// through the typed finish door.
+pub const TRANSITIONS: &[(State, State)] = {
+    use State::*;
+    &[
+        (Queued, Working),
+        (Queued, WaitingEvent),
+        (Queued, BlockedActor),
+        (Queued, Released),
+        (Queued, Abandoned),
+        (Working, Queued),
+        (Working, WaitingEvent),
+        (Working, BlockedActor),
+        (Working, ReadyReview),
+        (Working, ReadyGate),
+        (Working, Landing),
+        (Working, Finished),
+        (Working, Released),
+        (Working, Abandoned),
+        (WaitingEvent, Working),
+        (WaitingEvent, BlockedActor),
+        (WaitingEvent, Queued),
+        (WaitingEvent, Released),
+        (WaitingEvent, Abandoned),
+        (BlockedActor, Working),
+        (BlockedActor, WaitingEvent),
+        (BlockedActor, Queued),
+        (BlockedActor, Released),
+        (BlockedActor, Abandoned),
+        (ReadyReview, Working),
+        (ReadyReview, ReadyGate),
+        (ReadyReview, WaitingEvent),
+        (ReadyReview, BlockedActor),
+        (ReadyReview, Finished),
+        (ReadyReview, Abandoned),
+        (ReadyGate, Working),
+        (ReadyGate, ReadyReview),
+        (ReadyGate, Landing),
+        (ReadyGate, WaitingEvent),
+        (ReadyGate, BlockedActor),
+        (ReadyGate, Finished),
+        (ReadyGate, Abandoned),
+        (Landing, Working),
+        (Landing, BlockedActor),
+        (Landing, Finished),
+        (Landing, Abandoned),
+        (Finished, Closed),
+        (Finished, Queued),
+        (Closed, Queued),
+        (Released, Closed),
+        (Released, Queued),
+        (Abandoned, Closed),
+        (Abandoned, Queued),
+    ]
+};
+
+pub fn transition_allowed(from: State, to: State) -> bool {
+    TRANSITIONS.contains(&(from, to))
+}
+
+pub fn transition_table_hash() -> String {
+    let mut text = String::from("mb-assignment-transitions/1\n");
+    for (from, to) in TRANSITIONS {
+        text.push_str(&format!("{}>{}\n", from.as_str(), to.as_str()));
+    }
+    sha256_hex(text.as_bytes())
+}
+
+/// Who acted. A lane names the stable place the work sits, the generation
+/// digest names one session in it, and the display name is for people only.
+/// Records never carry a raw token or session id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Actor {
+    pub registry: RegistryId,
+    pub lane: LaneId,
+    pub agent_generation_digest: GenerationDigest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+}
+
+impl Actor {
+    pub fn new(registry: &str, lane: &str, digest: &str) -> Result<Self> {
+        Ok(Self {
+            registry: RegistryId::parse(registry)?,
+            lane: LaneId::parse(lane)?,
+            agent_generation_digest: GenerationDigest::parse(digest)?,
+            display_name: None,
+        })
+    }
+    /// Identity ignores the display name, because names are presentation.
+    pub fn same_agent(&self, other: &Actor) -> bool {
+        self.registry == other.registry
+            && self.lane == other.lane
+            && self.agent_generation_digest == other.agent_generation_digest
+    }
+    pub fn same_lane(&self, other: &Actor) -> bool {
+        self.registry == other.registry && self.lane == other.lane
+    }
+    pub fn label(&self) -> String {
+        match &self.display_name {
+            Some(name) => format!("{name} ({}/{})", self.registry, self.lane),
+            None => format!("{}/{}", self.registry, self.lane),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExemptionKind {
+    Coordinator,
+    Standing,
+}
+
+/// A lane allowed more than one active assignment, declared in config. The
+/// exemption is never inferred from a name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneExemption {
+    pub registry: RegistryId,
+    pub lane: LaneId,
+    pub kind: ExemptionKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionPolicy {
+    /// Closed assignments stay until an explicit prune names a cutoff.
+    pub closed: String,
+    /// Slice 1 ships prune as a report only, and says so in its output.
+    pub prune: String,
+}
+
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        Self {
+            closed: "explicit-prune".into(),
+            prune: "report-only".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Config {
+    pub schema: String,
+    pub partition: PartitionId,
+    pub created_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_op: Option<OpId>,
+    #[serde(default)]
+    pub retention: RetentionPolicy,
+    pub transition_table_hash: String,
+    #[serde(default)]
+    pub lane_exemptions: Vec<LaneExemption>,
+    /// Where this prototype creates its own scratch allocations, if anywhere.
+    /// Absent means allocations are declarations only and recycling refuses them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_root: Option<PathBuf>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Retention {
+    Pinned,
+    #[default]
+    Ephemeral,
+}
+
+impl FromStr for Retention {
+    type Err = AssignmentError;
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "pinned" => Ok(Self::Pinned),
+            "ephemeral" => Ok(Self::Ephemeral),
+            _ => Err(invalid(format!(
+                "invalid retention {value:?}; expected pinned or ephemeral"
+            ))),
+        }
+    }
+}
+
+/// What session the dispatch expects. Fresh and disposable is the default.
+/// Revival exists only for the same recorded deliverable, recorded as such.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FreshSession {
+    #[default]
+    Fresh,
+    RevivalSameDeliverable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliverableContinuation {
+    pub deliverable_id: DeliverableId,
+    pub previous_assignment_id: AssignmentId,
+}
+
+/// A bounded writable set as policy data: path prefixes, an optional byte
+/// bound, and an optional lease end. Slice 1 enforces it by checking a path
+/// list and refusing the finish door, not by sandboxing a process.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WritableSet {
+    pub prefixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_bound: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_until: Option<Timestamp>,
+}
+
+impl WritableSet {
+    pub fn violations(&self, paths: &[String], byte_total: Option<u64>) -> Vec<String> {
+        let mut violations = Vec::new();
+        for path in paths {
+            let normalized = path.trim_end_matches('/');
+            let escapes = normalized.split('/').any(|part| part == "..");
+            let inside = self.prefixes.iter().any(|prefix| {
+                let prefix = prefix.trim_end_matches('/');
+                normalized == prefix
+                    || normalized
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            });
+            if escapes || !inside {
+                violations.push(format!(
+                    "{path} is outside the declared writable set [{}]",
+                    self.prefixes.join(", ")
+                ));
+            }
+        }
+        if let (Some(bound), Some(total)) = (self.byte_bound, byte_total) {
+            if total > bound {
+                violations.push(format!(
+                    "declared outputs total {total} bytes, over the {bound} byte bound"
+                ));
+            }
+        }
+        violations
+    }
+}
+
+/// The dispatch facts carried by `created`. There's no topic key, successor,
+/// reuse flag, or donation field, and the door refuses those keys by name in
+/// raw input so unknown-field capture can't smuggle them in.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DispatchFacts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_ref: Option<TaskRef>,
+    pub partition: PartitionId,
+    #[serde(default = "default_role")]
+    pub role: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<AssignmentId>,
+    #[serde(default)]
+    pub retention: Retention,
+    /// Standing is separate from retention: a standing lane can still hold
+    /// ephemeral assignments, and a pinned assignment isn't a standing lane.
+    #[serde(default)]
+    pub standing: bool,
+    #[serde(default)]
+    pub fresh_session: FreshSession,
+    #[serde(default)]
+    pub deliverables_owned: Vec<DeliverableId>,
+    #[serde(default)]
+    pub continued_deliverables: Vec<DeliverableContinuation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writable_set: Option<WritableSet>,
+    #[serde(default)]
+    pub allocations: Vec<AllocationId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocation_lease_until: Option<Timestamp>,
+    #[serde(default)]
+    pub dependencies: Vec<AssignmentId>,
+}
+
+fn default_role() -> String {
+    "worker".into()
+}
+
+impl DispatchFacts {
+    pub fn new(partition: PartitionId, role: impl Into<String>) -> Self {
+        Self {
+            task_ref: None,
+            partition,
+            role: role.into(),
+            summary: String::new(),
+            parent: None,
+            retention: Retention::Ephemeral,
+            standing: false,
+            fresh_session: FreshSession::Fresh,
+            deliverables_owned: Vec::new(),
+            continued_deliverables: Vec::new(),
+            writable_set: None,
+            allocations: Vec::new(),
+            allocation_lease_until: None,
+            dependencies: Vec::new(),
+        }
+    }
+    pub fn has_disk_declarations(&self) -> bool {
+        self.writable_set.is_some() || !self.allocations.is_empty()
+    }
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.role.trim().is_empty() {
+            return Err(invalid("a dispatch needs a role"));
+        }
+        match (self.fresh_session, self.continued_deliverables.is_empty()) {
+            (FreshSession::RevivalSameDeliverable, true) => Err(invalid(
+                "revival is only for the same recorded deliverable, so a revival dispatch must name the continued deliverable and its previous assignment",
+            )),
+            (FreshSession::Fresh, false) => Err(invalid(
+                "continuing a deliverable is a revival and must be recorded as one; a fresh dispatch doesn't carry continued deliverables",
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The mutable claim. The claim file is the current authority and only
+/// changes under the store lock; events keep its history. Releasing a claim
+/// clears the holder but keeps the generation, because the generation is the
+/// fence that keeps a superseded session from moving the assignment later.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Claim {
+    pub schema: String,
+    pub assignment_id: AssignmentId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<Actor>,
+    pub generation: ClaimGeneration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Timestamp>,
+    pub op_id: OpId,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Claim {
+    pub fn is_active(&self) -> bool {
+        self.holder.is_some()
+    }
+    pub fn is_expired(&self, at: Timestamp) -> bool {
+        self.is_active() && self.until.is_some_and(|until| at >= until)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Evidence {
+    pub evidence_id: EvidenceId,
+    pub kind: EvidenceKind,
+    #[serde(default)]
+    pub reference: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<EvidenceId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliverableHead {
+    pub head: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deliverable {
+    pub deliverable_id: DeliverableId,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub heads: Vec<DeliverableHead>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MessagePurpose {
+    Brief,
+    BlockerAnswer,
+    Revocation,
+    Report,
+}
+
+impl FromStr for MessagePurpose {
+    type Err = AssignmentError;
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "brief" => Ok(Self::Brief),
+            "blocker-answer" => Ok(Self::BlockerAnswer),
+            "revocation" => Ok(Self::Revocation),
+            "report" => Ok(Self::Report),
+            _ => Err(invalid(format!(
+                "invalid message purpose {value:?}; expected brief, blocker-answer, revocation, or report"
+            ))),
+        }
+    }
+}
+
+/// A link to mail that lives elsewhere. Shared ids plus durable inboxes let a
+/// roster query join the two, and recovery replays the outbox without
+/// resending a message whose id is already linked.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedMessage {
+    pub inbox_id: InboxId,
+    pub message_id: MessageId,
+    pub purpose: MessagePurpose,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GuardStatus {
+    Passed,
+    Failed,
+    /// The prototype couldn't check this honestly. It records the pointer and
+    /// who holds it, and never calls it passed.
+    Unverified,
+    NotApplicable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Guard {
+    pub name: String,
+    pub status: GuardStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// What a worker claims at the finish door. Validation is pointers, not
+/// outcomes, because a pointer can be checked later and a claimed outcome
+/// can't.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinishRequest {
+    #[serde(default)]
+    pub deliverables: Vec<DeliverableId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_code_output: Option<String>,
+    #[serde(default)]
+    pub handoff_ref: String,
+    #[serde(default)]
+    pub validation_refs: Vec<String>,
+    #[serde(default)]
+    pub declared_outputs_collected: bool,
+    #[serde(default)]
+    pub summary: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Reachability {
+    Alive,
+    Dead,
+    Unknown,
+}
+
+impl FromStr for Reachability {
+    type Err = AssignmentError;
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "alive" => Ok(Self::Alive),
+            "dead" => Ok(Self::Dead),
+            "unknown" => Ok(Self::Unknown),
+            _ => Err(invalid(format!(
+                "invalid reachability {value:?}; expected alive, dead, or unknown"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for Reachability {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Alive => "alive",
+            Self::Dead => "dead",
+            Self::Unknown => "unknown",
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimerPolicy {
+    pub after_seconds: u64,
+    pub action: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedClaim {
+    /// The named actor who can unblock this, not a vague dependency.
+    pub actor_needed: String,
+    pub need: String,
+    pub reachability: Reachability,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timer: Option<TimerPolicy>,
+    #[serde(default)]
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingClaim {
+    pub event_id: WaitEventId,
+    #[serde(default)]
+    pub summary: String,
+}
+
+/// The accepted or refused finish claim kept in history for one epoch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinishRecord {
+    pub request: FinishRequest,
+    pub guards: Vec<Guard>,
+    pub actor: Actor,
+    pub recorded_at: Timestamp,
+}
+
+/// One typed event payload. Named transitions carry the verbs the table
+/// governs, and `state-changed` covers the intermediate moves.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "payload", rename_all = "kebab-case")]
+pub enum EventKind {
+    Created {
+        facts: Box<DispatchFacts>,
+        task_ref_present_at_dispatch: bool,
+    },
+    DependencyAdded {
+        blocker: AssignmentId,
+    },
+    DependencyRemoved {
+        blocker: AssignmentId,
+    },
+    Claimed {
+        claim: Box<Claim>,
+        to_state: Option<State>,
+    },
+    ClaimRenewed {
+        until: Timestamp,
+    },
+    ClaimReleased {
+        to_state: Option<State>,
+        reason: String,
+    },
+    ClaimTakenOver {
+        claim: Box<Claim>,
+        previous_generation: ClaimGeneration,
+        previous_holder: Option<Box<Actor>>,
+    },
+    StateChanged {
+        from: State,
+        to: State,
+        reason: String,
+    },
+    EvidenceAdded {
+        evidence: Evidence,
+    },
+    DeliverableAdded {
+        deliverable: Deliverable,
+    },
+    DeliverableHeadAdded {
+        deliverable_id: DeliverableId,
+        head: DeliverableHead,
+    },
+    WritableSetChecked {
+        paths: Vec<String>,
+        violations: Vec<String>,
+        byte_total: Option<u64>,
+        passed: bool,
+    },
+    FinishClaimed {
+        request: FinishRequest,
+        guards: Vec<Guard>,
+        accepted: bool,
+        refusals: Vec<String>,
+    },
+    BlockedClaimed {
+        claim: BlockedClaim,
+    },
+    WaitingClaimed {
+        claim: WaitingClaim,
+    },
+    ConflictRecorded {
+        name: String,
+        detail: String,
+        holder: Option<String>,
+    },
+    MessageLinked {
+        message: LinkedMessage,
+    },
+    Reopened {
+        reason: String,
+    },
+    Closed {
+        reason: String,
+    },
+    Released {
+        reason: String,
+    },
+    Abandoned {
+        reason: String,
+    },
+    Recycled {
+        removed: Vec<AllocationId>,
+        kept: Vec<String>,
+    },
+}
+
+impl EventKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Created { .. } => "created",
+            Self::DependencyAdded { .. } => "dependency-added",
+            Self::DependencyRemoved { .. } => "dependency-removed",
+            Self::Claimed { .. } => "claimed",
+            Self::ClaimRenewed { .. } => "claim-renewed",
+            Self::ClaimReleased { .. } => "claim-released",
+            Self::ClaimTakenOver { .. } => "claim-taken-over",
+            Self::StateChanged { .. } => "state-changed",
+            Self::EvidenceAdded { .. } => "evidence-added",
+            Self::DeliverableAdded { .. } => "deliverable-added",
+            Self::DeliverableHeadAdded { .. } => "deliverable-head-added",
+            Self::WritableSetChecked { .. } => "writable-set-checked",
+            Self::FinishClaimed { .. } => "finish-claimed",
+            Self::BlockedClaimed { .. } => "blocked-claimed",
+            Self::WaitingClaimed { .. } => "waiting-claimed",
+            Self::ConflictRecorded { .. } => "conflict-recorded",
+            Self::MessageLinked { .. } => "message-linked",
+            Self::Reopened { .. } => "reopened",
+            Self::Closed { .. } => "closed",
+            Self::Released { .. } => "released",
+            Self::Abandoned { .. } => "abandoned",
+            Self::Recycled { .. } => "recycled",
+        }
+    }
+}
+
+/// The event envelope. `sequence` comes from the serializer under the lock
+/// and is absent while an intent sits in the outbox. `recorded_at` is for
+/// people; the fold never orders by it, so skewed clocks change nothing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    pub schema: String,
+    pub event_id: EventId,
+    pub op_id: OpId,
+    /// Hash of the operation's intent, which excludes the clock. A retry at a
+    /// later time still matches, and a different payload doesn't.
+    pub op_fingerprint: String,
+    pub assignment_id: AssignmentId,
+    pub epoch: Epoch,
+    pub claim_generation: ClaimGeneration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<Sequence>,
+    pub actor: Actor,
+    pub recorded_at: Timestamp,
+    pub transition_table_hash: String,
+    pub event: EventKind,
+    pub hash: String,
+    /// Unknown fields from a known schema version, captured so a rewrite
+    /// keeps them. Forbidden keys never land here, because the door refuses
+    /// them by name and the fold quarantines a hand-edited one.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Event {
+    pub fn compute_hash(&self) -> Result<String> {
+        Ok(canonical_hash(&serde_json::to_value(self)?))
+    }
+    pub fn seal(&mut self) -> Result<()> {
+        self.hash = String::new();
+        self.hash = self.compute_hash()?;
+        Ok(())
+    }
+}
+
+/// Canonical SHA-256 of a JSON value without its `hash` field. `serde_json`
+/// keeps object keys sorted without the preserve-order feature, so the compact
+/// encoding is already canonical for our records.
+pub fn canonical_hash(value: &Value) -> String {
+    let mut value = value.clone();
+    if let Value::Object(map) = &mut value {
+        map.remove("hash");
+    }
+    sha256_hex(serde_json::to_string(&value).unwrap_or_default().as_bytes())
+}
+
+pub(crate) fn fingerprint(value: &Value) -> String {
+    sha256_hex(serde_json::to_string(value).unwrap_or_default().as_bytes())
+}
+
+const FORBIDDEN_KEYS: &[&str] = &[
+    "topic",
+    "topickey",
+    "successor",
+    "successorforcache",
+    "reuse",
+    "reuseclaim",
+    "cachereuse",
+    "warmcachereuse",
+    "donation",
+];
+
+pub fn forbidden_key(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                let normalized: String = key
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                if FORBIDDEN_KEYS.contains(&normalized.as_str()) {
+                    return Some(key.clone());
+                }
+                if let Some(found) = forbidden_key(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => items.iter().find_map(forbidden_key),
+        _ => None,
+    }
+}
+
+pub fn refuse_forbidden_keys(value: &Value) -> Result<()> {
+    match forbidden_key(value) {
+        Some(key) => Err(AssignmentError::ForbiddenKey { key }),
+        None => Ok(()),
+    }
+}
+
+/// The version after the slash in a schema name, if it's one of ours.
+pub(crate) fn schema_version(schema: &str, family: &str) -> Option<u64> {
+    schema.strip_prefix(family)?.strip_prefix('/')?.parse().ok()
+}
+
+pub(crate) fn check_schema(
+    schema: &str,
+    family: &str,
+    understood: &'static str,
+    location: &str,
+) -> Result<()> {
+    match schema_version(schema, family) {
+        Some(1) => Ok(()),
+        Some(_) | None => Err(AssignmentError::NewerSchema {
+            schema: schema.to_owned(),
+            location: location.to_owned(),
+            understood,
+        }),
+    }
+}

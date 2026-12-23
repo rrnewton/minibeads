@@ -1,0 +1,904 @@
+//! The deterministic fold from admitted events to assignment views.
+//!
+//! The fold orders by sequence, which the serializer assigned under the store
+//! lock, and by nothing else. Shuffled arrival, duplicated delivery, and
+//! skewed clocks therefore produce the same views. An event the fold can't
+//! apply becomes a named conflict and the last legal state stays readable;
+//! timestamps never settle a conflict.
+
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConflictCategory {
+    Stale,
+    Duplicate,
+    Altered,
+    Missing,
+    Cyclic,
+    Illegal,
+    Forbidden,
+    Schema,
+    TaskRef,
+    Claim,
+    Offline,
+}
+
+/// A named problem with a holder where one exists, so a person knows who can
+/// settle it. The fold names conflicts instead of picking a winner by clock.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Conflict {
+    pub name: String,
+    pub category: ConflictCategory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment_id: Option<AssignmentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<EventId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<OpId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
+    pub detail: String,
+}
+
+impl Conflict {
+    pub(crate) fn new(name: &str, category: ConflictCategory, detail: impl Into<String>) -> Self {
+        Self {
+            name: name.to_owned(),
+            category,
+            assignment_id: None,
+            event_id: None,
+            op_id: None,
+            holder: None,
+            detail: detail.into(),
+        }
+    }
+    pub(crate) fn on(mut self, event: &Event) -> Self {
+        self.assignment_id = Some(event.assignment_id.clone());
+        self.event_id = Some(event.event_id.clone());
+        self.op_id = Some(event.op_id.clone());
+        self
+    }
+    pub(crate) fn held_by(mut self, holder: impl Into<String>) -> Self {
+        self.holder = Some(holder.into());
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WritableCheck {
+    pub paths: Vec<String>,
+    pub violations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_total: Option<u64>,
+    pub passed: bool,
+    pub recorded_at: Timestamp,
+}
+
+/// One assignment as the fold sees it. Readiness isn't stored here, because
+/// it's derived from the blockers' states at query time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AssignmentView {
+    pub assignment_id: AssignmentId,
+    pub state: State,
+    pub epoch: Epoch,
+    pub facts: DispatchFacts,
+    pub task_ref_present_at_dispatch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<Claim>,
+    pub dependencies: Vec<AssignmentId>,
+    pub evidence: Vec<Evidence>,
+    pub deliverables: Vec<Deliverable>,
+    pub messages: Vec<LinkedMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish: Option<FinishRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<BlockedClaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<WaitingClaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writable_check: Option<WritableCheck>,
+    pub recycled_allocations: Vec<AllocationId>,
+    pub history: Vec<EventId>,
+    pub created_at: Timestamp,
+    pub created_by: Actor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<Timestamp>,
+    pub finish_refusals: u64,
+}
+
+impl AssignmentView {
+    pub fn active_claim(&self) -> Option<&Claim> {
+        self.claim.as_ref().filter(|claim| claim.is_active())
+    }
+    pub fn claim_generation(&self) -> ClaimGeneration {
+        self.claim
+            .as_ref()
+            .map(|claim| claim.generation)
+            .unwrap_or_default()
+    }
+    pub fn deliverable(&self, id: &DeliverableId) -> Option<&Deliverable> {
+        self.deliverables.iter().find(|d| &d.deliverable_id == id)
+    }
+    /// Harvest means an accepted finish that collected the declared outputs,
+    /// or evidence recorded as a harvest. Recycling won't run without it.
+    pub fn harvested(&self) -> bool {
+        self.finish
+            .as_ref()
+            .is_some_and(|finish| finish.request.declared_outputs_collected)
+            || self.evidence.iter().any(|e| e.kind.as_str() == "harvest")
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FoldedStore {
+    pub assignments: BTreeMap<AssignmentId, AssignmentView>,
+    pub conflicts: Vec<Conflict>,
+    /// Deduplicated admitted events in sequence order, including ones the
+    /// fold quarantined as conflicts.
+    pub events: Vec<Event>,
+}
+
+impl FoldedStore {
+    pub fn get(&self, id: &AssignmentId) -> Option<&AssignmentView> {
+        self.assignments.get(id)
+    }
+    /// Readiness is derived, never stored: queued, no active claim, and every
+    /// blocker closed. A finished blocker isn't enough, because nobody has
+    /// accepted its work yet.
+    pub fn is_ready(&self, view: &AssignmentView) -> bool {
+        view.state == State::Queued
+            && view.active_claim().is_none()
+            && view.dependencies.iter().all(|blocker| {
+                self.assignments
+                    .get(blocker)
+                    .is_some_and(|b| b.state == State::Closed)
+            })
+    }
+}
+
+pub fn ready_ids(folded: &FoldedStore) -> Vec<AssignmentId> {
+    folded
+        .assignments
+        .values()
+        .filter(|view| folded.is_ready(view))
+        .map(|view| view.assignment_id.clone())
+        .collect()
+}
+
+fn reaches(
+    graph: &BTreeMap<AssignmentId, BTreeSet<AssignmentId>>,
+    from: &AssignmentId,
+    target: &AssignmentId,
+) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![from.clone()];
+    while let Some(id) = stack.pop() {
+        if &id == target {
+            return true;
+        }
+        if seen.insert(id.clone()) {
+            if let Some(next) = graph.get(&id) {
+                stack.extend(next.iter().cloned());
+            }
+        }
+    }
+    false
+}
+
+/// Add one edge unless it closes a cycle. The last acyclic set stays readable
+/// and the cycle becomes a named conflict, which is how a hand-edited history
+/// quarantines instead of poisoning readiness.
+fn add_edge(
+    graph: &mut BTreeMap<AssignmentId, BTreeSet<AssignmentId>>,
+    conflicts: &mut Vec<Conflict>,
+    event: &Event,
+    blocker: &AssignmentId,
+) -> bool {
+    let id = &event.assignment_id;
+    if id == blocker || reaches(graph, blocker, id) {
+        conflicts.push(
+            Conflict::new(
+                "cyclic-dependency",
+                ConflictCategory::Cyclic,
+                format!("{id} depending on {blocker} would close a cycle, so the edge is quarantined and the last acyclic set stays readable"),
+            )
+            .on(event)
+            .held_by(event.actor.label()),
+        );
+        return false;
+    }
+    graph.entry(id.clone()).or_default().insert(blocker.clone());
+    true
+}
+
+pub(crate) fn would_cycle(folded: &FoldedStore, id: &AssignmentId, blocker: &AssignmentId) -> bool {
+    let graph: BTreeMap<_, _> = folded
+        .assignments
+        .values()
+        .map(|v| {
+            (
+                v.assignment_id.clone(),
+                v.dependencies.iter().cloned().collect(),
+            )
+        })
+        .collect();
+    id == blocker || reaches(&graph, blocker, id)
+}
+
+fn stale(conflicts: &mut Vec<Conflict>, event: &Event, detail: String) {
+    conflicts.push(
+        Conflict::new("stale-generation", ConflictCategory::Stale, detail)
+            .on(event)
+            .held_by(event.actor.label()),
+    );
+}
+
+fn illegal(conflicts: &mut Vec<Conflict>, event: &Event, from: State, to: State) {
+    conflicts.push(
+        Conflict::new(
+            "illegal-transition",
+            ConflictCategory::Illegal,
+            format!(
+                "{} can't move {} from {from} to {to} under the transition table, so it stays {from}",
+                event.event.name(),
+                event.assignment_id
+            ),
+        )
+        .on(event)
+        .held_by(event.actor.label()),
+    );
+}
+
+fn holder_ok(view: &AssignmentView, event: &Event) -> std::result::Result<(), String> {
+    match view.active_claim() {
+        None => Err(format!(
+            "{} has no active claim, so {} can't move it",
+            view.assignment_id,
+            event.actor.label()
+        )),
+        Some(claim) if event.claim_generation != claim.generation => Err(format!(
+            "event carries claim generation {} and the current generation is {}, so a superseded session can't move {} whenever its event arrives",
+            event.claim_generation, claim.generation, view.assignment_id
+        )),
+        Some(claim)
+            if !claim
+                .holder
+                .as_ref()
+                .is_some_and(|holder| holder.same_agent(&event.actor)) =>
+        {
+            Err(format!(
+                "{} is held by {}, not by {}",
+                view.assignment_id,
+                claim.holder.as_ref().map(Actor::label).unwrap_or_default(),
+                event.actor.label()
+            ))
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+fn generation_ok(view: &AssignmentView, event: &Event) -> std::result::Result<(), String> {
+    if event.claim_generation == view.claim_generation() {
+        Ok(())
+    } else {
+        Err(format!(
+            "event carries claim generation {} and the current generation is {}, so it doesn't apply to {}",
+            event.claim_generation,
+            view.claim_generation(),
+            view.assignment_id
+        ))
+    }
+}
+
+fn clear_holder(view: &mut AssignmentView) {
+    if let Some(claim) = &mut view.claim {
+        claim.holder = None;
+        claim.until = None;
+    }
+}
+
+/// Fold admitted events into views and named conflicts. Pure: the same set of
+/// events always gives the same result, whatever order they arrived in and
+/// whatever their clocks said.
+pub fn fold_events(input: Vec<Event>) -> FoldedStore {
+    let mut conflicts = Vec::new();
+    let mut by_id: BTreeMap<EventId, Vec<Event>> = BTreeMap::new();
+    for event in input {
+        by_id.entry(event.event_id.clone()).or_default().push(event);
+    }
+    let mut events = Vec::new();
+    for (event_id, mut copies) in by_id {
+        copies.sort_by(|a, b| a.hash.cmp(&b.hash).then(a.sequence.cmp(&b.sequence)));
+        copies.dedup_by(|a, b| a == b);
+        if copies.len() > 1 {
+            conflicts.push(
+                Conflict::new(
+                    "duplicate-event",
+                    ConflictCategory::Duplicate,
+                    format!("event {event_id} arrived with {} different payloads; the fold keeps the deterministically first hash and quarantines the rest", copies.len()),
+                )
+                .on(&copies[0]),
+            );
+        }
+        events.push(copies.remove(0));
+    }
+
+    let mut admitted = Vec::new();
+    for event in events {
+        if event.schema != EVENT_SCHEMA {
+            conflicts.push(
+                Conflict::new(
+                    "newer-schema",
+                    ConflictCategory::Schema,
+                    format!(
+                        "event {} uses schema {}, which this mb doesn't understand",
+                        event.event_id, event.schema
+                    ),
+                )
+                .on(&event),
+            );
+            continue;
+        }
+        if let Some(key) = forbidden_key(&Value::Object(event.extra.clone())) {
+            conflicts.push(
+                Conflict::new(
+                    "forbidden-key",
+                    ConflictCategory::Forbidden,
+                    format!("event {} carries forbidden key {key:?}, so the fold quarantines it instead of letting unknown fields smuggle in reuse planning", event.event_id),
+                )
+                .on(&event)
+                .held_by(event.actor.label()),
+            );
+            continue;
+        }
+        if event.compute_hash().ok().as_deref() != Some(event.hash.as_str()) {
+            conflicts.push(
+                Conflict::new(
+                    "altered-event-hash",
+                    ConflictCategory::Altered,
+                    format!("event {} doesn't match its canonical hash, so its payload was altered after admission and the fold won't apply it", event.event_id),
+                )
+                .on(&event)
+                .held_by(event.actor.label()),
+            );
+            continue;
+        }
+        if event.sequence.is_none() {
+            conflicts.push(
+                Conflict::new(
+                    "missing-sequence",
+                    ConflictCategory::Missing,
+                    format!(
+                        "event {} has no sequence, so the serializer never admitted it",
+                        event.event_id
+                    ),
+                )
+                .on(&event),
+            );
+            continue;
+        }
+        admitted.push(event);
+    }
+    admitted.sort_by(|a, b| {
+        a.sequence
+            .cmp(&b.sequence)
+            .then(a.event_id.cmp(&b.event_id))
+    });
+
+    let mut previous: Option<u64> = None;
+    for event in &admitted {
+        let sequence = event.sequence.expect("checked above").get();
+        match previous {
+            Some(prev) if prev == sequence => conflicts.push(
+                Conflict::new(
+                    "duplicate-sequence",
+                    ConflictCategory::Duplicate,
+                    format!("sequence {sequence} names more than one event; the fold applies them in event-id order so the result stays deterministic"),
+                )
+                .on(event),
+            ),
+            Some(prev) if sequence > prev + 1 => conflicts.push(
+                Conflict::new(
+                    "missing-sequence",
+                    ConflictCategory::Missing,
+                    format!("sequences {} to {} are missing from the journal", prev + 1, sequence - 1),
+                )
+                .on(event),
+            ),
+            None if sequence > 1 => conflicts.push(
+                Conflict::new(
+                    "missing-sequence",
+                    ConflictCategory::Missing,
+                    format!("the journal starts at sequence {sequence}, so its beginning is missing"),
+                )
+                .on(event),
+            ),
+            _ => {}
+        }
+        previous = Some(sequence);
+    }
+
+    let mut assignments: BTreeMap<AssignmentId, AssignmentView> = BTreeMap::new();
+    let mut graph: BTreeMap<AssignmentId, BTreeSet<AssignmentId>> = BTreeMap::new();
+    for event in &admitted {
+        apply(&mut assignments, &mut graph, &mut conflicts, event);
+    }
+    for view in assignments.values_mut() {
+        view.dependencies = graph
+            .get(&view.assignment_id)
+            .map(|deps| deps.iter().cloned().collect())
+            .unwrap_or_default();
+    }
+    let known: BTreeSet<_> = assignments.keys().cloned().collect();
+    let mut missing = Vec::new();
+    for view in assignments.values() {
+        for blocker in &view.dependencies {
+            if !known.contains(blocker) {
+                missing.push(
+                    Conflict::new(
+                        "missing-dependency",
+                        ConflictCategory::Missing,
+                        format!("{} depends on {blocker}, which isn't in the journal, so it can't become ready", view.assignment_id),
+                    )
+                    .held_by(view.created_by.label()),
+                );
+                missing.last_mut().expect("just pushed").assignment_id =
+                    Some(view.assignment_id.clone());
+            }
+        }
+    }
+    conflicts.extend(missing);
+    FoldedStore {
+        assignments,
+        conflicts,
+        events: admitted,
+    }
+}
+
+fn apply(
+    assignments: &mut BTreeMap<AssignmentId, AssignmentView>,
+    graph: &mut BTreeMap<AssignmentId, BTreeSet<AssignmentId>>,
+    conflicts: &mut Vec<Conflict>,
+    event: &Event,
+) {
+    if let EventKind::Created {
+        facts,
+        task_ref_present_at_dispatch,
+    } = &event.event
+    {
+        if assignments.contains_key(&event.assignment_id) {
+            conflicts.push(
+                Conflict::new(
+                    "duplicate-created",
+                    ConflictCategory::Duplicate,
+                    format!("{} was already created, so a second creation doesn't replace its dispatch facts", event.assignment_id),
+                )
+                .on(event)
+                .held_by(event.actor.label()),
+            );
+            return;
+        }
+        let mut view = AssignmentView {
+            assignment_id: event.assignment_id.clone(),
+            state: State::Queued,
+            epoch: Epoch(1),
+            facts: (**facts).clone(),
+            task_ref_present_at_dispatch: *task_ref_present_at_dispatch,
+            claim: None,
+            dependencies: Vec::new(),
+            evidence: Vec::new(),
+            deliverables: Vec::new(),
+            messages: Vec::new(),
+            finish: None,
+            blocked: None,
+            waiting: None,
+            writable_check: None,
+            recycled_allocations: Vec::new(),
+            history: vec![event.event_id.clone()],
+            created_at: event.recorded_at,
+            created_by: event.actor.clone(),
+            closed_at: None,
+            finish_refusals: 0,
+        };
+        view.epoch = if event.epoch.get() == 0 {
+            Epoch(1)
+        } else {
+            event.epoch
+        };
+        assignments.insert(event.assignment_id.clone(), view);
+        for blocker in &facts.dependencies {
+            add_edge(graph, conflicts, event, blocker);
+        }
+        return;
+    }
+
+    let Some(view) = assignments.get_mut(&event.assignment_id) else {
+        conflicts.push(
+            Conflict::new(
+                "missing-created",
+                ConflictCategory::Missing,
+                format!(
+                    "event {} names {}, which has no created event in the journal",
+                    event.event_id, event.assignment_id
+                ),
+            )
+            .on(event)
+            .held_by(event.actor.label()),
+        );
+        return;
+    };
+    if let EventKind::ConflictRecorded {
+        name,
+        detail,
+        holder,
+    } = &event.event
+    {
+        let category = if name.contains("offline") {
+            ConflictCategory::Offline
+        } else if name.contains("stale") {
+            ConflictCategory::Stale
+        } else if name.contains("duplicate") {
+            ConflictCategory::Duplicate
+        } else {
+            ConflictCategory::Claim
+        };
+        let mut conflict = Conflict::new(name, category, detail.clone()).on(event);
+        conflict.holder = holder.clone().or_else(|| Some(event.actor.label()));
+        conflicts.push(conflict);
+        view.history.push(event.event_id.clone());
+        return;
+    }
+    let expected_epoch = if matches!(event.event, EventKind::Reopened { .. }) {
+        view.epoch.next()
+    } else {
+        view.epoch
+    };
+    if event.epoch != expected_epoch {
+        conflicts.push(
+            Conflict::new(
+                "stale-epoch",
+                ConflictCategory::Stale,
+                format!("event {} belongs to epoch {} and {} is in epoch {}, so it doesn't move the current life of the assignment", event.event_id, event.epoch, view.assignment_id, view.epoch),
+            )
+            .on(event)
+            .held_by(event.actor.label()),
+        );
+        return;
+    }
+    if apply_event(view, graph, conflicts, event) {
+        view.history.push(event.event_id.clone());
+    }
+}
+
+fn move_to(
+    view: &mut AssignmentView,
+    conflicts: &mut Vec<Conflict>,
+    event: &Event,
+    to: State,
+) -> bool {
+    if view.state == to {
+        return true;
+    }
+    if !transition_allowed(view.state, to) {
+        illegal(conflicts, event, view.state, to);
+        return false;
+    }
+    view.state = to;
+    true
+}
+
+fn apply_event(
+    view: &mut AssignmentView,
+    graph: &mut BTreeMap<AssignmentId, BTreeSet<AssignmentId>>,
+    conflicts: &mut Vec<Conflict>,
+    event: &Event,
+) -> bool {
+    match &event.event {
+        EventKind::Created { .. } | EventKind::ConflictRecorded { .. } => false,
+        EventKind::Claimed { claim, to_state } => {
+            if view.active_claim().is_some() || claim.generation <= view.claim_generation() {
+                stale(conflicts, event, format!("{} is already claimed or generation {} doesn't advance past {}, so this claim doesn't take hold", view.assignment_id, claim.generation, view.claim_generation()));
+                return false;
+            }
+            if let Some(to) = to_state {
+                if !move_to(view, conflicts, event, *to) {
+                    return false;
+                }
+            }
+            view.claim = Some((**claim).clone());
+            true
+        }
+        EventKind::ClaimTakenOver {
+            claim,
+            previous_generation,
+            ..
+        } => {
+            if view.active_claim().is_none()
+                || *previous_generation != view.claim_generation()
+                || claim.generation <= view.claim_generation()
+            {
+                stale(conflicts, event, format!("the takeover of {} expected generation {previous_generation} and the current generation is {}, so it doesn't take hold", view.assignment_id, view.claim_generation()));
+                return false;
+            }
+            view.claim = Some((**claim).clone());
+            true
+        }
+        EventKind::ClaimRenewed { until } => match holder_ok(view, event) {
+            Err(detail) => {
+                stale(conflicts, event, detail);
+                false
+            }
+            Ok(()) => {
+                if let Some(claim) = &mut view.claim {
+                    claim.until = Some(*until);
+                    claim.op_id = event.op_id.clone();
+                }
+                true
+            }
+        },
+        EventKind::ClaimReleased { to_state, .. } => {
+            if let Err(detail) = holder_ok(view, event) {
+                stale(conflicts, event, detail);
+                return false;
+            }
+            if let Some(to) = to_state {
+                if !move_to(view, conflicts, event, *to) {
+                    return false;
+                }
+            }
+            clear_holder(view);
+            true
+        }
+        EventKind::StateChanged { to, .. } => {
+            if let Err(detail) = holder_ok(view, event) {
+                stale(conflicts, event, detail);
+                return false;
+            }
+            if matches!(to, State::Finished | State::Closed | State::Queued) {
+                illegal(conflicts, event, view.state, *to);
+                return false;
+            }
+            let moved = move_to(view, conflicts, event, *to);
+            if moved && *to != State::BlockedActor {
+                view.blocked = None;
+            }
+            if moved && *to != State::WaitingEvent {
+                view.waiting = None;
+            }
+            moved
+        }
+        EventKind::BlockedClaimed { claim } => {
+            if let Err(detail) = holder_ok(view, event) {
+                stale(conflicts, event, detail);
+                return false;
+            }
+            if !move_to(view, conflicts, event, State::BlockedActor) {
+                return false;
+            }
+            view.blocked = Some(claim.clone());
+            view.waiting = None;
+            true
+        }
+        EventKind::WaitingClaimed { claim } => {
+            if let Err(detail) = holder_ok(view, event) {
+                stale(conflicts, event, detail);
+                return false;
+            }
+            if !move_to(view, conflicts, event, State::WaitingEvent) {
+                return false;
+            }
+            view.waiting = Some(claim.clone());
+            view.blocked = None;
+            true
+        }
+        EventKind::FinishClaimed {
+            request,
+            guards,
+            accepted,
+            refusals,
+        } => {
+            if !accepted {
+                view.finish_refusals += 1;
+                if refusals.iter().any(|r| r.starts_with("duplicate-finish")) {
+                    conflicts.push(
+                        Conflict::new(
+                            "duplicate-finish",
+                            ConflictCategory::Duplicate,
+                            refusals.join("; "),
+                        )
+                        .on(event)
+                        .held_by(event.actor.label()),
+                    );
+                }
+                return true;
+            }
+            if view.finish.is_some() {
+                conflicts.push(
+                    Conflict::new("duplicate-finish", ConflictCategory::Duplicate, format!("{} already finished in epoch {}, so a second finish needs a person to settle it", view.assignment_id, view.epoch))
+                        .on(event)
+                        .held_by(event.actor.label()),
+                );
+                return false;
+            }
+            if let Err(detail) = holder_ok(view, event) {
+                stale(conflicts, event, detail);
+                return false;
+            }
+            if !move_to(view, conflicts, event, State::Finished) {
+                return false;
+            }
+            view.finish = Some(FinishRecord {
+                request: request.clone(),
+                guards: guards.clone(),
+                actor: event.actor.clone(),
+                recorded_at: event.recorded_at,
+            });
+            view.blocked = None;
+            view.waiting = None;
+            clear_holder(view);
+            true
+        }
+        other => apply_growing(view, graph, conflicts, event, other),
+    }
+}
+
+/// Evidence, deliverables, messages, edges, and the coordinator verbs. These
+/// only grow or close a life out, but a superseded generation still can't
+/// write them.
+fn apply_growing(
+    view: &mut AssignmentView,
+    graph: &mut BTreeMap<AssignmentId, BTreeSet<AssignmentId>>,
+    conflicts: &mut Vec<Conflict>,
+    event: &Event,
+    kind: &EventKind,
+) -> bool {
+    if let Err(detail) = generation_ok(view, event) {
+        stale(conflicts, event, detail);
+        return false;
+    }
+    match kind {
+        EventKind::DependencyAdded { blocker } => add_edge(graph, conflicts, event, blocker),
+        EventKind::DependencyRemoved { blocker } => {
+            if let Some(deps) = graph.get_mut(&view.assignment_id) {
+                deps.remove(blocker);
+            }
+            true
+        }
+        EventKind::EvidenceAdded { evidence } => {
+            match view
+                .evidence
+                .iter()
+                .find(|e| e.evidence_id == evidence.evidence_id)
+            {
+                Some(existing) if existing == evidence => true,
+                Some(_) => {
+                    conflicts.push(
+                        Conflict::new("duplicate-evidence", ConflictCategory::Duplicate, format!("evidence {} on {} already exists with different content; corrections supersede by pointer instead of rewriting", evidence.evidence_id, view.assignment_id))
+                            .on(event).held_by(event.actor.label()),
+                    );
+                    false
+                }
+                None => {
+                    view.evidence.push(evidence.clone());
+                    true
+                }
+            }
+        }
+        EventKind::DeliverableAdded { deliverable } => {
+            if let Some(existing) = view
+                .deliverables
+                .iter_mut()
+                .find(|d| d.deliverable_id == deliverable.deliverable_id)
+            {
+                for head in &deliverable.heads {
+                    if !existing.heads.contains(head) {
+                        existing.heads.push(head.clone());
+                    }
+                }
+            } else {
+                view.deliverables.push(deliverable.clone());
+                view.deliverables
+                    .sort_by(|a, b| a.deliverable_id.cmp(&b.deliverable_id));
+            }
+            true
+        }
+        EventKind::DeliverableHeadAdded {
+            deliverable_id,
+            head,
+        } => {
+            let Some(deliverable) = view
+                .deliverables
+                .iter_mut()
+                .find(|d| &d.deliverable_id == deliverable_id)
+            else {
+                conflicts.push(
+                    Conflict::new(
+                        "missing-deliverable",
+                        ConflictCategory::Missing,
+                        format!(
+                            "{} has no deliverable {deliverable_id} for this head",
+                            view.assignment_id
+                        ),
+                    )
+                    .on(event)
+                    .held_by(event.actor.label()),
+                );
+                return false;
+            };
+            if !deliverable.heads.contains(head) {
+                deliverable.heads.push(head.clone());
+            }
+            true
+        }
+        EventKind::WritableSetChecked {
+            paths,
+            violations,
+            byte_total,
+            passed,
+        } => {
+            view.writable_check = Some(WritableCheck {
+                paths: paths.clone(),
+                violations: violations.clone(),
+                byte_total: *byte_total,
+                passed: *passed,
+                recorded_at: event.recorded_at,
+            });
+            true
+        }
+        EventKind::MessageLinked { message } => {
+            if !view.messages.contains(message) {
+                view.messages.push(message.clone());
+            }
+            true
+        }
+        EventKind::Recycled { removed, .. } => {
+            for id in removed {
+                if !view.recycled_allocations.contains(id) {
+                    view.recycled_allocations.push(id.clone());
+                }
+            }
+            true
+        }
+        EventKind::Reopened { .. } => {
+            if !view.state.is_terminal() || !move_to(view, conflicts, event, State::Queued) {
+                if view.state.is_live() {
+                    illegal(conflicts, event, view.state, State::Queued);
+                }
+                return false;
+            }
+            view.epoch = event.epoch;
+            view.finish = None;
+            view.blocked = None;
+            view.waiting = None;
+            view.writable_check = None;
+            view.closed_at = None;
+            clear_holder(view);
+            true
+        }
+        EventKind::Closed { .. } => {
+            if !move_to(view, conflicts, event, State::Closed) {
+                return false;
+            }
+            view.closed_at = Some(event.recorded_at);
+            clear_holder(view);
+            true
+        }
+        EventKind::Released { .. } => {
+            let moved = move_to(view, conflicts, event, State::Released);
+            if moved {
+                clear_holder(view);
+            }
+            moved
+        }
+        EventKind::Abandoned { .. } => {
+            let moved = move_to(view, conflicts, event, State::Abandoned);
+            if moved {
+                clear_holder(view);
+            }
+            moved
+        }
+        _ => false,
+    }
+}
