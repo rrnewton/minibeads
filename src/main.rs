@@ -2029,6 +2029,33 @@ fn assignment_mutation(args: &AssignmentMutationArgs) -> Result<assignments::Mut
     Ok(mutation)
 }
 
+/// How far `--at` may sit from the machine clock on the verbs that decide
+/// who holds work. Expiry is judged against the mutation's time, so one
+/// stray `--at 2099-01-01` took a live four-hour lease on the first try and
+/// a claim dated 1970 was born expired; those are exactly what only a real
+/// lease lapse is supposed to allow.
+const LEASE_CLOCK_BOUND_SECONDS: i64 = 300;
+/// Set to anything non-empty to lift the bound, which is what fixtures,
+/// drills, and replays that model time on purpose do.
+const LEASE_CLOCK_OVERRIDE_ENV: &str = "MB_ASSIGNMENT_INJECTED_CLOCK";
+
+/// The mutation for claim, renew, and takeover: `assignment_mutation` with
+/// `--at` held to the machine clock.
+fn assignment_lease_mutation(args: &AssignmentMutationArgs) -> Result<assignments::Mutation> {
+    let mutation = assignment_mutation(args)?;
+    if args.at.is_some() && env::var_os(LEASE_CLOCK_OVERRIDE_ENV).is_none_or(|v| v.is_empty()) {
+        let now = assignments::Timestamp::now().unix_seconds();
+        let given = mutation.at.unix_seconds();
+        anyhow::ensure!(
+            (given - now).abs() <= LEASE_CLOCK_BOUND_SECONDS,
+            "at-outside-clock-bound: --at {} is {} seconds from this machine's clock, and a claim, renewal, or takeover judges lease expiry against it; omit --at to use the machine clock, or set {LEASE_CLOCK_OVERRIDE_ENV}=1 when time is being modelled on purpose",
+            args.at.as_deref().unwrap_or_default(),
+            (given - now).abs()
+        );
+    }
+    Ok(mutation)
+}
+
 fn assignment_observation(args: &AssignmentObservationArgs) -> Result<assignments::Mutation> {
     Ok(assignments::Mutation::new(
         assignments::OpId::parse(&args.op)?,
@@ -2143,7 +2170,12 @@ fn assignment_line(view: &assignments::AssignmentView) -> String {
     }
     if let Some(merge) = &view.merge_conflict {
         line.push_str(&format!(
-            " merge-claim-conflict=generation-{}[{}]",
+            " {}=generation-{}[{}]",
+            if merge.over_creation() {
+                "merge-creation-conflict"
+            } else {
+                "merge-claim-conflict"
+            },
             merge.claim_generation,
             merge
                 .contenders
@@ -2533,7 +2565,7 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
             lease_seconds,
             mutation,
         } => {
-            let view = store.claim(&assignment_mutation(&mutation)?, &id, lease_seconds)?;
+            let view = store.claim(&assignment_lease_mutation(&mutation)?, &id, lease_seconds)?;
             if !json {
                 println!("{}", assignment_line(&view));
                 println!(
@@ -2548,7 +2580,7 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
             lease_seconds,
             mutation,
         } => print_assignment(
-            &store.renew(&assignment_mutation(&mutation)?, &id, lease_seconds)?,
+            &store.renew(&assignment_lease_mutation(&mutation)?, &id, lease_seconds)?,
             json,
         ),
         AssignmentCommands::Release {
@@ -2566,7 +2598,7 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
             mutation,
         } => print_assignment(
             &store.takeover(
-                &assignment_mutation(&mutation)?,
+                &assignment_lease_mutation(&mutation)?,
                 &id,
                 ClaimGeneration(expected_generation),
                 lease_seconds,
@@ -3918,7 +3950,14 @@ fn on_cli_stack<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) ->
 fn main() {
     if let Err(e) = on_cli_stack(run) {
         eprintln!("Error: {:#}", e);
-        std::process::exit(1);
+        // A lock wait that elapsed wrote nothing and is safe to retry, so it
+        // gets its own status instead of the general failure's 1.
+        let busy = e.downcast_ref::<lock::LockTimeout>().is_some()
+            || matches!(
+                e.downcast_ref::<assignments::AssignmentError>(),
+                Some(assignments::AssignmentError::LockBusy(_))
+            );
+        std::process::exit(if busy { lock::BUSY_EXIT_CODE } else { 1 });
     }
 }
 

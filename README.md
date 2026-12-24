@@ -198,7 +198,7 @@ tests/
 
 ### Locking Strategy
 
-minibeads uses coarse-grained locking with `.minibeads/minibeads.lock` containing the process PID. Operations use exponential backoff (up to 5 seconds) when lock is held. This is simpler than upstream's per-issue locking and sufficient for AI agent workflows.
+minibeads uses coarse-grained locking with `.minibeads/minibeads.lock` containing the process PID. Waiters poll every few milliseconds and give up after two minutes of elapsed time (`MB_LOCK_WAIT_MS` changes it), exiting 69 because nothing was written and the command is safe to retry. A lock whose holder is dead is reclaimed immediately, including a recycled PID, a zombie, and a lock from before a reboot, using the holder's start time and boot recorded beside the PID. This is simpler than upstream's per-issue locking and sufficient for AI agent workflows; `src/assignments/README.md` states its limits, including PID namespaces.
 
 ## Command Reference
 

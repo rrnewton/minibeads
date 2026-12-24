@@ -17,7 +17,10 @@ fn mb_command(dir: &Path, lane: Option<&str>, args: &[&str]) -> Command {
     command
         .env_remove("MB_BEADS_DIR")
         .env_remove("BEADS_DIR")
-        .env_remove("BEADS_DB");
+        .env_remove("BEADS_DB")
+        // These tests model lease time with fixed dates on purpose; the
+        // clock-bound tests below remove this to exercise the bound itself.
+        .env("MB_ASSIGNMENT_INJECTED_CLOCK", "1");
     if let Some(lane) = lane {
         command
             .env("MB_ASSIGNMENT_REGISTRY", "reg")
@@ -1753,4 +1756,75 @@ fn backfill_runs_through_the_real_binary_as_a_named_act() {
         help.contains("still have to pass on their own facts"),
         "{help}"
     );
+}
+
+#[test]
+fn lease_verbs_hold_at_to_the_machine_clock_and_refuse_zero_leases() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    setup(dir);
+    create(dir, "a", "c1", &[]);
+    let unbounded = |args: &[&str]| {
+        let mut command = mb_command(dir, Some("w1"), args);
+        command.env_remove("MB_ASSIGNMENT_INJECTED_CLOCK");
+        command.output().unwrap()
+    };
+    // A claim dated 1970 would be born expired, so the next lane could take
+    // it with the real clock; a date far ahead would let a takeover judge a
+    // live lease expired.
+    for stray in ["1970-01-01T00:00:00Z", "2099-01-01T00:00:00Z"] {
+        let refused = unbounded(&[
+            "assignment",
+            "claim",
+            "a",
+            "--op",
+            "claim-stray",
+            "--lease-seconds",
+            "3600",
+            "--at",
+            stray,
+        ]);
+        assert!(!refused.status.success(), "{}", text(&refused));
+        assert!(
+            text(&refused).contains("at-outside-clock-bound"),
+            "{}",
+            text(&refused)
+        );
+    }
+    let zero = unbounded(&[
+        "assignment",
+        "claim",
+        "a",
+        "--op",
+        "claim-zero",
+        "--lease-seconds",
+        "0",
+    ]);
+    assert!(!zero.status.success());
+    assert!(text(&zero).contains("0 seconds"), "{}", text(&zero));
+    // The machine clock, with and without an explicit --at near it, works.
+    let ok = unbounded(&[
+        "assignment",
+        "claim",
+        "a",
+        "--op",
+        "claim-ok",
+        "--lease-seconds",
+        "3600",
+    ]);
+    assert!(ok.status.success(), "{}", text(&ok));
+}
+
+#[test]
+fn a_lock_wait_that_elapses_exits_69_and_names_the_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    setup(dir);
+    // A live holder: this very test process.
+    let _held = minibeads::lock::Lock::acquire(&dir.join(".minibeads")).unwrap();
+    let mut command = mb_command(dir, Some("coord"), &["assignment", "list"]);
+    command.env("MB_LOCK_WAIT_MS", "300");
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(69), "{}", text(&output));
+    assert!(text(&output).contains("safe to retry"), "{}", text(&output));
 }

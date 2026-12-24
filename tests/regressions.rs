@@ -646,8 +646,18 @@ fn jsonl_sync_waits_for_the_database_lock_instead_of_writing_through_it() {
     let (_temp, storage) = fixture(IssueStorageLayout::Flat);
     create(&storage, "r-1", "keep").unwrap();
     let _lock = minibeads::lock::Lock::acquire(&storage.get_beads_dir()).unwrap();
-    let output = run_cli(&storage, &["sync"]);
+    // The default wait is two minutes, sized past the longest bounded
+    // section, so this test asks for a short one.
+    let output = Command::new(env!("CARGO_BIN_EXE_mb"))
+        .env("MB_LOCK_WAIT_MS", "300")
+        .args(["--mb-no-cmd-logging", "--json", "--mb-beads-dir"])
+        .arg(storage.get_beads_dir())
+        .arg("sync")
+        .output()
+        .unwrap();
     assert!(!output.status.success());
+    // A wait that elapsed is retryable and says so with its own status.
+    assert_eq!(output.status.code(), Some(69), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("Failed to acquire lock"));
     assert!(!storage.get_beads_dir().join("issues.jsonl").exists());
 }

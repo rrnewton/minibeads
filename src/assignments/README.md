@@ -399,6 +399,72 @@ also what keeps the sequence the unreadable event spent from being reused.
 An altered hash is different — this mb can read and quarantine that event by
 name — and it doesn't wedge honest work.
 
+## The store lock, and what it can't tell
+
+One coarse lock, `minibeads.lock`, serializes every command on a store, reads
+included, and the human tracker takes the same lock. Its file is the bare
+process-ID line the first versions of `mb` wrote, so an older binary still
+reads a newer one's lock: it sees a live holder as live and reclaims a dead
+holder's lock, where any extra text in the file would read as invalid to it
+and wedge the store for good after a crash. The holder's identity — process
+start time, boot, and PID namespace — rides in the name of a second hard link
+to the lock's inode (`.mb-write-lock-holder-...`, already hidden by the
+store's `.gitignore`), so it can't go stale and there is no window between the
+lock appearing and its identity being written.
+
+Liveness is judged with that identity. A PID handed to an unrelated process
+after the holder died, a zombie, a lock from before a reboot, and a leftover
+lock naming the examining process's own PID (a crashed run whose number the
+next run was given) all read as stale and are reclaimed at once. Files an
+older `mb` wrote have no identity and are judged by PID alone, which is the old
+behavior. Empty, non-UTF-8, and garbage lock files get a 30 second grace for an
+older binary that creates the file and writes its PID a moment later, and are
+reclaimed after it, including one dated in the future by a stepped clock.
+
+The wait is measured in elapsed time, including the time its own attempts
+take, and the default is two minutes: past the longest bounded section any
+caller runs under the lock (a recycle walks each allocation twice, each walk
+bounded at 2 GiB of hashed content, and the finish door walks declared build
+trees), so a timeout means a holder is hung, not that a coordinator asked for
+a plan. `MB_LOCK_WAIT_MS` replaces it for one process. The read-only recycle
+plan takes only its snapshot under the lock and walks outside it. A wait that
+elapses exits 69, a status of its own, because nothing was written and the same
+operation id is safe to retry; every other failure keeps exit 1. A hard error,
+such as a permission problem, reports at once instead of waiting out the budget.
+
+Limits, stated plainly:
+
+- **PID namespaces.** A PID means something only in the namespace that issued
+  it. A lock written by a build with identity records its namespace, and a
+  contender in a different one judges that holder as held rather than guessing
+  from a number that may name nothing there, so the cold reviewer's reproduction
+  (a contender under `unshare -p` taking a live holder's lock) now exits 69. The
+  price is that a holder that crashes in another namespace keeps the lock until
+  a person removes the file. A lock without identity, from an older `mb`, can
+  still be misjudged by a contender in a different namespace. Nothing here
+  claims more than that.
+- **The lock covers one filesystem view.** It needs hard links and `flock`; a
+  filesystem without them is outside what was tested. Git operations during a
+  mutation aren't excluded by it.
+- **Drop** checks the lock's content and inode and then removes by path, so a
+  replacement between the check and the removal still loses its lock.
+- **A lock timeout under a very long hold is a hung holder, not a wedged
+  file.** Nothing removes a live holder's lock, on purpose.
+
+Refused claims are journaled, but a lane refused for the same reason by the
+same claim is one fact however often it asks, so a retry loop waiting out
+someone's lease no longer grows the journal and the lock hold time with it. A
+renewal extends and never shortens a lease: a heartbeat asking for less than
+the lease already running returns the claim as it stands and writes nothing,
+and giving a lease up early is `release`. Zero-second leases are refused.
+`claim`, `renew`, and `takeover` hold `--at` within five minutes of the machine
+clock, because lease expiry is judged against it and one stray date used to take
+a live lease or hand out a born-expired one; time modelled on purpose (fixtures,
+drills, replays) sets `MB_ASSIGNMENT_INJECTED_CLOCK=1`. Operation ids are one
+namespace across the journal, the observations, and the outbox: queueing under
+an id the journal spent is refused, and a direct mutation under an id the outbox
+holds is refused.
+
 ## When two machines wrote from one base
 
 The store lock serializes one machine. It can't serialize a git merge, and two
@@ -495,7 +561,18 @@ transitions that don't establish a claim — one machine abandoning work another
 machine progressed under a claim both had seen, say — fold in deterministic
 sequence, epoch, generation, and event-id order with whatever can't apply
 named as a conflict for a coordinator to read, rather than freezing the
-assignment. Claims are the authority question, so claims are what freeze.
+assignment. Claims are the authority question, so claims are what freeze, and so is
+creation: two creations of one assignment that disagree on any dispatch fact
+(the writable set, the allocations, the dependencies, the build trees it
+prepared) freeze it as `merge-creation-conflict`, because a claim acts under
+the creation's facts and whichever creation sorted first used to supply them to
+a holder who had never seen them. The coordinator resolves it with the same
+`resolve-merge --winner-op`, naming the creation; the losing creation stays in
+the journal unapplied, the winner's lineage replays, and every earlier token is
+fenced. The view shows the first creation's facts while the freeze stands
+because something has to be shown, and nothing is ready or mutable until a
+coordinator picks. Two creations that agree on every fact stay a harmless
+`duplicate-created`.
 
 Don't run an older binary against a merged store. It captures the causal
 field, the prepared-directory record, and the typed violation halves as

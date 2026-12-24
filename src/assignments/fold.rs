@@ -140,6 +140,16 @@ pub struct MergeClaimConflict {
     pub competing_resolutions: Vec<OpId>,
 }
 
+impl MergeClaimConflict {
+    /// The contenders are creations with different dispatch facts, at the
+    /// generation before any claim exists, rather than claims.
+    pub fn over_creation(&self) -> bool {
+        self.claim_generation.get() == 0
+            && !self.contenders.is_empty()
+            && self.contenders.iter().all(|c| c.kind == "created")
+    }
+}
+
 /// The subject's own claim, matched against every part of the identity a
 /// backfill asserted. A claim by the same lane at another generation is a
 /// different session, and the paperwork lane claiming its own record proves
@@ -540,7 +550,22 @@ fn claim_establishing(event: &Event) -> Option<&Claim> {
 }
 
 fn contender(event: &Event) -> MergeContender {
-    let claim = claim_establishing(event).expect("contenders establish claims");
+    let Some(claim) = claim_establishing(event) else {
+        // A creation contends as its creator at generation 0, the
+        // generation before any claim exists.
+        assert!(
+            matches!(event.event, EventKind::Created { .. }),
+            "contenders establish claims or creations"
+        );
+        return MergeContender {
+            event_id: event.event_id.clone(),
+            op_id: event.op_id.clone(),
+            kind: event.event.name().to_owned(),
+            holder: event.actor.clone(),
+            generation: ClaimGeneration(0),
+            until: None,
+        };
+    };
     MergeContender {
         event_id: event.event_id.clone(),
         op_id: event.op_id.clone(),
@@ -548,6 +573,26 @@ fn contender(event: &Event) -> MergeContender {
         holder: claim.holder.clone().expect("checked above"),
         generation: claim.generation,
         until: claim.until,
+    }
+}
+
+/// The dispatch facts a creation carries, as the one value two creations
+/// are compared on. Writable set, allocations, dependencies, and the
+/// build trees dispatch prepared are all in it, because those are the
+/// facts a claim acts under and recycling later judges against.
+fn creation_facts(event: &Event) -> Option<Value> {
+    match &event.event {
+        EventKind::Created {
+            facts,
+            task_ref_present_at_dispatch,
+            prepared_build_directories,
+            ..
+        } => Some(serde_json::json!({
+            "facts": facts,
+            "task_ref_present_at_dispatch": task_ref_present_at_dispatch,
+            "prepared_build_directories": prepared_build_directories,
+        })),
+        _ => None,
     }
 }
 
@@ -573,6 +618,12 @@ struct ContestedGroup {
 }
 
 impl ContestedGroup {
+    /// Two creations of one assignment with different dispatch facts. No
+    /// claim has generation 0, so the creation group never collides with a
+    /// claim group, and it sorts ahead of every one of them.
+    fn over_creation(&self) -> bool {
+        self.generation.get() == 0
+    }
     fn earliest_sequence(&self) -> Sequence {
         self.contenders
             .iter()
@@ -743,6 +794,40 @@ fn analyze_merges(admitted: &[Event]) -> MergeAnalysis {
                 .push(event.clone());
         }
     }
+    // Competing creations of one assignment. Two creations that agree on
+    // every dispatch fact are a harmless duplicate. Two that disagree
+    // leave the writable set, the allocations, and the dependencies to
+    // whichever creation sorts first by sequence, which is the coin flip
+    // the claim freeze removes: a holder's claim would act under facts its
+    // worker never saw. Creation is the authority a claim acts under, so
+    // it freezes the assignment for a coordinator the same way.
+    let mut creations: BTreeMap<AssignmentId, Vec<Event>> = BTreeMap::new();
+    for event in admitted {
+        // A creation the fold won't apply (an unsubstantiated backfill)
+        // establishes no facts to contend over.
+        let substantiated = match &event.event {
+            EventKind::Created { facts, .. } => facts
+                .backfill
+                .as_ref()
+                .and_then(|backfill| backfill.unsubstantiated(&event.actor))
+                .is_none(),
+            _ => false,
+        };
+        if substantiated {
+            creations
+                .entry(event.assignment_id.clone())
+                .or_default()
+                .push(event.clone());
+        }
+    }
+    for (assignment_id, events) in creations {
+        let mut facts: Vec<Option<Value>> = events.iter().map(creation_facts).collect();
+        facts.sort_by_key(|value| value.as_ref().map(|v| v.to_string()));
+        facts.dedup();
+        if facts.len() > 1 {
+            grouped.insert((assignment_id, 0), events);
+        }
+    }
     let resolutions: Vec<&Event> = admitted
         .iter()
         .filter(|e| resolution_fields(e).is_some())
@@ -754,7 +839,14 @@ fn analyze_merges(admitted: &[Event]) -> MergeAnalysis {
             .into_iter()
             .filter(|c| !analysis.excluded.contains(&c.event_id))
             .collect();
-        if distinct_agents(&contenders) < 2 {
+        if generation == 0 {
+            // Creations were grouped on differing facts, not on who wrote
+            // them: one coordinator on two machines can disagree with
+            // itself as well as anyone.
+            if contenders.len() < 2 {
+                continue;
+            }
+        } else if distinct_agents(&contenders) < 2 {
             continue;
         }
         let mut group = ContestedGroup {
@@ -981,13 +1073,37 @@ fn settle_group(
     kept.extend(graph.descendants(std::slice::from_ref(&resolution.event_id), &BTreeSet::new()));
     let winner_holder = claim_establishing(winner)
         .and_then(|claim| claim.holder.clone())
-        .expect("contenders establish claims");
+        .unwrap_or_else(|| winner.actor.clone());
     let earliest = group.earliest_sequence();
 
     for event in admitted
         .iter()
         .filter(|e| e.assignment_id == group.assignment_id)
     {
+        // A creation that lost keeps its place in the journal and loses
+        // its facts, even when the winner's writer had seen it: the fold
+        // would otherwise apply whichever creation sorts first and ignore
+        // the one the coordinator chose.
+        if group.over_creation()
+            && matches!(event.event, EventKind::Created { .. })
+            && event.event_id != winner.event_id
+            && group
+                .contenders
+                .iter()
+                .any(|c| c.event_id == event.event_id)
+        {
+            analysis.conflicts.push(
+                Conflict::new(
+                    "merge-quarantined-event",
+                    ConflictCategory::Duplicate,
+                    format!("this creation of {} lost to {}, so its dispatch facts stay in the journal without being applied; a coordinator who still wants them reissues the changes over the settled history", group.assignment_id, winner.op_id),
+                )
+                .on(event)
+                .held_by(event.actor.label()),
+            );
+            analysis.excluded.insert(event.event_id.clone());
+            continue;
+        }
         if kept.contains(&event.event_id)
             || analysis.excluded.contains(&event.event_id)
             || growing_record(event)
@@ -1242,12 +1358,19 @@ pub fn fold_events(input: Vec<Event>) -> FoldedStore {
             continue;
         }
         if let Some(group) = analysis.frozen.get(&event.assignment_id) {
-            if group
+            let contends = group
                 .contenders
                 .iter()
-                .any(|c| c.event_id == event.event_id)
-                && assignments.contains_key(&event.assignment_id)
+                .any(|c| c.event_id == event.event_id);
+            if contends && group.over_creation() && !assignments.contains_key(&event.assignment_id)
             {
+                // The first competing creation gives the freeze a view to
+                // hang its conflict on. Its facts are shown because
+                // something has to be, not because they won: nothing is
+                // ready, claimable, or mutable until a coordinator picks.
+                apply(&mut assignments, &mut graph, &mut conflicts, event);
+            }
+            if contends && assignments.contains_key(&event.assignment_id) {
                 let quarantined = admitted[index..]
                     .iter()
                     .filter(|e| {
@@ -1270,14 +1393,21 @@ pub fn fold_events(input: Vec<Event>) -> FoldedStore {
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
-                conflicts.push(
-                    Conflict::new(
+                let (name, category, summary) = if group.over_creation() {
+                    (
+                        "merge-creation-conflict",
+                        ConflictCategory::Duplicate,
+                        format!("{} was created more than once with different dispatch facts ({named}), so neither creation takes hold and {quarantined} events from the competing creations onward are quarantined; a coordinator settles it with `mb assignment resolve-merge {} --winner-op OP --op OP`, and the journal keeps both lineages until then", event.assignment_id, event.assignment_id),
+                    )
+                } else {
+                    (
                         "merge-claim-conflict",
                         ConflictCategory::Claim,
                         format!("{} was claimed more than once for generation {} from divergent lineages ({named}), so neither claim takes hold and {quarantined} events from the competing claims onward are quarantined; a coordinator settles it with `mb assignment resolve-merge {} --winner-op OP --op OP`, and the journal keeps both lineages until then", event.assignment_id, group.generation, event.assignment_id),
                     )
-                    .on(event)
-                    .held_by(
+                };
+                conflicts.push(
+                    Conflict::new(name, category, summary).on(event).held_by(
                         contenders
                             .iter()
                             .map(|c| c.holder.label())

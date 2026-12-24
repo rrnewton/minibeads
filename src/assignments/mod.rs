@@ -97,6 +97,11 @@ pub enum AssignmentError {
     Conflict { name: String, detail: String },
     #[error("{0}")]
     Invalid(String),
+    /// The store lock stayed with a live holder for the whole wait. Nothing
+    /// was written, and the CLI gives it its own exit code so a caller can
+    /// retry the same operation instead of treating it as a failure.
+    #[error("{0}")]
+    LockBusy(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]

@@ -32,6 +32,12 @@ pub struct Mutation {
     /// Unknown envelope fields an offline intent carried, so flush puts
     /// them on the event it admits instead of dropping them with the file.
     pub(crate) event_extra: Map<String, Value>,
+    /// Flush replaying a queued intent. A direct mutation under an
+    /// operation id the outbox already holds is refused, because the id is
+    /// one namespace across the journal, the observations, and the queue;
+    /// the replay of the queued intent itself is the one writer allowed to
+    /// use it.
+    pub(crate) via_outbox: bool,
 }
 
 impl Mutation {
@@ -42,6 +48,7 @@ impl Mutation {
             at,
             expected_claim_generation: None,
             event_extra: Map::new(),
+            via_outbox: false,
         }
     }
     pub fn expecting(mut self, generation: ClaimGeneration) -> Self {
@@ -414,11 +421,31 @@ impl AssignmentStore {
     /// command — read or mutation, `--readonly` or not — ever rolls back a
     /// human issue: a pending core journal refuses by name until a core
     /// command recovers it.
+    ///
+    /// What may run under it is bounded, because every other command waits
+    /// behind the holder, reads included. Journal work is small. The long
+    /// sections are filesystem walks of trees outside the store: executing
+    /// a recycle (two walks of each allocation, each bounded at 2 GiB of
+    /// hashed content, then the removal) and the finish and writable-set
+    /// guards over declared build trees. Those stay inside the lock because
+    /// their result is recorded against the journal state they read, so the
+    /// waiter's budget is sized past them instead (`crate::lock`); the
+    /// read-only recycle plan, which is the walk anyone can ask for at any
+    /// time, takes its snapshot under the lock and walks outside it.
     pub(super) fn lock(&self) -> Result<Lock> {
         if !self.is_initialized() {
             return Err(AssignmentError::NotInitialized(self.beads_dir.clone()));
         }
-        Ok(Lock::acquire_without_recovery(&self.beads_dir)?)
+        Self::busy_aware(Lock::acquire_without_recovery(&self.beads_dir))
+    }
+
+    /// A wait that elapsed is its own error, so the CLI can answer it with
+    /// the retryable exit code; anything else stays what it was.
+    fn busy_aware(acquired: anyhow::Result<Lock>) -> Result<Lock> {
+        acquired.map_err(|error| match error.downcast::<crate::lock::LockTimeout>() {
+            Ok(timeout) => AssignmentError::LockBusy(timeout.to_string()),
+            Err(other) => AssignmentError::Other(other),
+        })
     }
 
     /// Opt this store in, or add the config an opted-in store still lacks.
@@ -463,7 +490,7 @@ impl AssignmentStore {
             };
             self.expect_scratch_safe(&resolved)?;
         }
-        let _lock = Lock::acquire_without_recovery(&self.beads_dir)?;
+        let _lock = Self::busy_aware(Lock::acquire_without_recovery(&self.beads_dir))?;
         if self.is_initialized() {
             return self.reinit(request);
         }
@@ -965,12 +992,17 @@ impl AssignmentStore {
         })
     }
 
-    /// Load with the claim projection repaired from the journal. The
-    /// journal is the authority in both directions: a lagging claim file
-    /// is rewritten, and a claim file for work the journal says nobody
-    /// holds — git markers from a merge, say — doesn't survive either.
-    fn load_repaired(&self) -> Result<Loaded> {
-        let mut loaded = self.load()?;
+    /// Rebuild the claim projection from the journal. The journal is the
+    /// authority in both directions: a lagging claim file is rewritten, and
+    /// a claim file for work the journal says nobody holds — git markers
+    /// from a merge, say — doesn't survive either.
+    ///
+    /// Callers must have asked [`Self::expect_readable_journal`] first. The
+    /// fold only sees events this binary can read, so with an unreadable
+    /// event or a newer schema in the store it would treat a claim it
+    /// couldn't see as a claim that doesn't exist, and delete or downgrade
+    /// the one readable record of who held the work.
+    fn repair_projection(&self, loaded: &mut Loaded) -> Result<()> {
         for view in loaded.folded.assignments.values() {
             match &view.claim {
                 Some(claim) => {
@@ -990,25 +1022,27 @@ impl AssignmentStore {
                 }
             }
         }
-        Ok(loaded)
+        Ok(())
     }
 
-    /// Load for a mutation: repair the projection, then refuse a newer
-    /// schema or an unreadable journal by name. Repair comes first so a
-    /// torn store still ends up readable, but nothing new gets admitted
-    /// around an event this mb can't read — that event may be another
-    /// machine's claim under git conflict markers, or a newer binary's
-    /// resolution, and claiming beside it would print "final" over
-    /// authority nobody here has seen. The sequence it spent stays spent
-    /// for the same reason.
+    /// Load for a mutation: refuse a newer schema or an unreadable journal
+    /// by name, and only then repair the claim projection. Nothing new gets
+    /// admitted around an event this mb can't read — that event may be
+    /// another machine's claim under git conflict markers, or a newer
+    /// binary's resolution, and claiming beside it would print "final" over
+    /// authority nobody here has seen. The sequence it spent stays spent for
+    /// the same reason. The refusal comes before the repair because the
+    /// repair writes: a refusal that first deleted the claim file it was
+    /// refusing over would clear its own fence after one attempt.
     pub(super) fn load_mutable(&self) -> Result<Loaded> {
-        let loaded = self.load_repaired()?;
+        let mut loaded = self.load()?;
         Self::expect_readable_journal(&loaded)?;
+        self.repair_projection(&mut loaded)?;
         Ok(loaded)
     }
 
     /// The newer-schema and unreadable-journal refusals on their own.
-    /// Mutations repair the claim projection first and then ask this, while
+    /// Mutations ask this before they repair the claim projection, and
     /// redaction asks it without repairing anything, because rewriting
     /// references admits no event and a dry run or a refusal shouldn't
     /// write a claim file on its way through.
@@ -1179,6 +1213,11 @@ fn lease_until(m: &Mutation, lease_seconds: u64) -> Result<Timestamp> {
             "a lease of {lease_seconds} seconds is longer than a year, and claims are meant to become contestable; ask for at most {MAX_LEASE_SECONDS}"
         )));
     }
+    if lease_seconds == 0 {
+        return Err(invalid(
+            "a lease of 0 seconds is expired the instant it's written and contestable at once; ask for at least 1, or release the claim to give the work up",
+        ));
+    }
     m.at.checked_add_seconds(lease_seconds as i64)
         .ok_or_else(|| invalid("the lease ends outside the calendar this mb can record"))
 }
@@ -1246,6 +1285,14 @@ impl AssignmentStore {
         // and a refused finish carrying an absolute pointer stores
         // nothing at all rather than keeping the path in its guards.
         kind.check_refs()?;
+        // One namespace for operation ids: a direct mutation can't take an
+        // id the outbox has queued for a different payload, or the flush
+        // that replays the queued intent finds its operation spent.
+        if !m.via_outbox && self.outbox_path(&m.op_id).exists() {
+            return Err(AssignmentError::SpentOp {
+                op_id: m.op_id.clone(),
+            });
+        }
         // Admitted events only, checked: a quarantined hand edit at
         // u64::MAX used to panic the next mutation, and a valid event
         // there refuses by name instead of wrapping.
@@ -1335,6 +1382,28 @@ impl AssignmentStore {
         detail: String,
         holder: Option<String>,
     ) -> Result<AssignmentError> {
+        // The same lane refused for the same reason by the same claim is one
+        // fact, however many times it asks. A retry loop waiting out
+        // someone's lease wrote one conflict-recorded event per attempt, 117
+        // of them behind 128 racing claimants, inside the store lock, and
+        // every later command folds them all, so the loop fed the lock
+        // timeouts it was reacting to. A refusal with different content (a
+        // renewed lease, another generation, another actor) is a new fact
+        // and still lands.
+        let repeated = loaded.folded.events.iter().any(|e| {
+            e.assignment_id == view.assignment_id
+                && e.epoch == view.epoch
+                && e.claim_generation == view.claim_generation()
+                && e.actor.same_agent(&m.actor)
+                && matches!(
+                    &e.event,
+                    EventKind::ConflictRecorded { name: seen, detail: said, .. }
+                        if seen == name && *said == detail
+                )
+        });
+        if repeated {
+            return Ok(conflict(name, detail));
+        }
         self.admit(
             loaded,
             m,
@@ -1384,6 +1453,15 @@ impl AssignmentStore {
             .map(|c| format!("{} (--winner-op {})", c.holder.label(), c.op_id))
             .collect::<Vec<_>>()
             .join(", ");
+        if merge.over_creation() {
+            return Err(conflict(
+                "merge-creation-conflict",
+                format!(
+                    "{} was created more than once with different dispatch facts ({named}), so no holder or coordinator mutation moves it until a coordinator runs `mb assignment resolve-merge {} --winner-op OP --op OP`; {} events from the competing creations onward are quarantined in the journal rather than discarded, and the facts shown are only the first creation's",
+                    view.assignment_id, view.assignment_id, merge.quarantined_events
+                ),
+            ));
+        }
         Err(conflict(
             "merge-claim-conflict",
             format!(
@@ -2171,10 +2249,12 @@ impl AssignmentStore {
                         // it by the resolution, so its lane isn't free in
                         // the meantime.
                         || view.merge_conflict.as_ref().is_some_and(|merge| {
+                            // A creation's writer is a coordinator, not
+                            // a claimant, so its lane stays free.
                             merge
                                 .contenders
                                 .iter()
-                                .any(|c| c.holder.same_lane(&m.actor))
+                                .any(|c| c.kind != "created" && c.holder.same_lane(&m.actor))
                         }))
             })
             .map(|view| view.assignment_id.clone())
@@ -2428,6 +2508,20 @@ impl AssignmentStore {
         let view = Self::view_of(&loaded, id)?;
         Self::expect_uncontested(&view)?;
         Self::expect_holder(&view, m)?;
+        // Renewing extends. A heartbeat that asks for a shorter lease than
+        // the one already running used to cut the lease down to it: a 4 hour
+        // claim renewed with --lease-seconds 10 ended 10 seconds later and
+        // another lane could take the work. The holder gets the claim as it
+        // stands and no event, because nothing changed; giving a lease up
+        // early is `release`.
+        if view
+            .claim
+            .as_ref()
+            .and_then(|claim| claim.until)
+            .is_some_and(|current| until <= current)
+        {
+            return Ok(view);
+        }
         self.admit(
             &loaded,
             m,
@@ -2523,7 +2617,8 @@ impl AssignmentStore {
             return Err(conflict(
                 "merge-winner-not-a-contender",
                 format!(
-                    "{winner_op} isn't one of the claims competing for {id} at generation {}; choose {}",
+                    "{winner_op} isn't one of the {} competing for {id} at generation {}; choose {}",
+                    if merge.over_creation() { "creations" } else { "claims" },
                     merge.claim_generation,
                     merge
                         .contenders
@@ -4130,6 +4225,19 @@ impl AssignmentStore {
                 op_id: intent.op_id.clone(),
             });
         }
+        // Operation ids are one namespace, so an id the journal already
+        // spent can't be queued either; before, only flush noticed.
+        let event_name = format!("{}.json", EventId::from_op(&intent.op_id));
+        let spent_in_journal = fs::read_dir(self.root().join("records"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|record| record.path().join("events").join(&event_name).exists());
+        if spent_in_journal {
+            return Err(AssignmentError::SpentOp {
+                op_id: intent.op_id.clone(),
+            });
+        }
         let outbox = self.root().join("outbox");
         fs::create_dir_all(&outbox)?;
         let path = self.outbox_path(&intent.op_id);
@@ -4252,6 +4360,7 @@ impl AssignmentStore {
             at: intent.recorded_at,
             expected_claim_generation: intent.expected_claim_generation,
             event_extra: intent.extra.clone(),
+            via_outbox: true,
         };
         let id = &intent.assignment_id;
         {
@@ -4337,8 +4446,8 @@ impl AssignmentStore {
         // intent stays queued with its payload and the reason named,
         // because a conflict event recorded around an unseen claim would
         // spend operations nobody can judge yet.
-        let repaired = self.load_repaired()?;
-        if let Some(first) = repaired.unreadable.first() {
+        let unrepaired = self.load()?;
+        if let Some(first) = unrepaired.unreadable.first() {
             for (_, intent) in &intents {
                 report.kept.push(format!(
                     "{} stays queued while the journal holds an event this mb can't read ({}: {})",
@@ -4472,6 +4581,7 @@ impl AssignmentStore {
                 at: intent.recorded_at,
                 expected_claim_generation: intent.expected_claim_generation,
                 event_extra: intent.extra.clone(),
+                via_outbox: true,
             };
             let fingerprint = action_fingerprint(&m, &intent.assignment_id, &intent.action);
             let loaded = self.load_mutable()?;
@@ -5044,6 +5154,35 @@ impl AssignmentStore {
                         .into(),
                 );
             }
+            // A directory that's gone with no record of its removal is what
+            // a crash between the delete and the journal write leaves. If
+            // everything else that clears a removal already holds, the end
+            // state is the one a recycle exists to produce, so this recycle
+            // records it, the same way an absent build tree records its
+            // removal. Without this the retry kept the allocation "because
+            // it doesn't exist" and the journal never learned it was gone.
+            if problems.is_empty() {
+                if let Some(path) = self
+                    .scratch_root(&loaded.config)
+                    .filter(|root| self.scratch_overlap(root).is_none())
+                    .map(|root| root.join(allocation.as_str()))
+                    .filter(|path| {
+                        fs::symlink_metadata(path)
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    })
+                {
+                    entries.push(RecycleEntry {
+                        allocation_id: allocation.clone(),
+                        path: Some(path),
+                        action: "absent".into(),
+                        reasons: vec![
+                            "the directory is already gone and the journal doesn't record its removal, as after a crash between the delete and the journal write; recycling records it".into(),
+                        ],
+                        digest: None,
+                    });
+                    continue;
+                }
+            }
             let (path, filesystem, digest, marker) =
                 self.inspect_allocation(&loaded.config, view, allocation);
             problems.extend(filesystem);
@@ -5132,8 +5271,18 @@ impl AssignmentStore {
     /// purpose. The hash covers the intention, because a plan approved
     /// for keeping a tree shouldn't authorize deleting it.
     pub fn recycle_plan_keeping(&self, id: &AssignmentId, keep_build: bool) -> Result<RecyclePlan> {
-        let _lock = self.lock()?;
-        let loaded = self.load()?;
+        // The lock covers the snapshot of the journal and nothing else. The
+        // walks that hash allocations and build trees read the scratch and
+        // work trees, which the store lock never protected, and a plan
+        // writes nothing, so holding the lock through them only made every
+        // other command wait on a coordinator who asked for a plan. The
+        // plan hash names what the journal and the trees held when it was
+        // read, and execution rechecks both under the lock before it
+        // removes anything.
+        let loaded = {
+            let _lock = self.lock()?;
+            self.load()?
+        };
         Ok(self.plan(&loaded, &Self::view_of(&loaded, id)?, keep_build))
     }
 
@@ -5202,6 +5351,12 @@ impl AssignmentStore {
         let mut kept = Vec::new();
         for entry in &plan.entries {
             if entry.action == "absent" {
+                // Gone already. Record the removal unless the journal has
+                // it, so a delete that outran its journal write is
+                // recovered by running the recycle again.
+                if !view.recycled_allocations.contains(&entry.allocation_id) {
+                    removed.push(entry.allocation_id.clone());
+                }
                 continue;
             }
             if entry.action != "remove" {

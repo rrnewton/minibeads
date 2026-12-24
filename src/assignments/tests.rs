@@ -952,10 +952,15 @@ fn law13_partial_failure_leaves_a_readable_store_and_the_outbox_survives() {
         "{names:?}"
     );
     assert!(names.contains(&"unreadable-event".to_owned()));
-    // The lagging projection can't hand out a second claim, and the attempt
-    // repairs it from the journal first.
+    // The lagging projection can't hand out a second claim. With a torn
+    // event in the journal the refusal comes first and writes nothing: the
+    // fold can't see what the torn file holds, so a repair built on it
+    // could erase the one readable record of the holder.
     assert!(f.store.claim(&f.m(worker2(), 30), &id("a"), 60).is_err());
-    assert!(f.store.root().join("claims/a.json").is_file());
+    assert!(
+        !f.store.root().join("claims/a.json").exists(),
+        "a refused mutation repaired the projection around an event it couldn't read"
+    );
 
     // An outbox entry survives until a read-back acknowledges it. The
     // intent names generation 1, because a holder's offline work has to
@@ -993,7 +998,10 @@ fn law13_partial_failure_leaves_a_readable_store_and_the_outbox_survives() {
         "unreadable-event",
     );
     fs::remove_file(f.store.root().join("records/a/events/evt-torn.json")).unwrap();
+    // Once the journal reads again, the next mutation repairs the
+    // projection from it, as before.
     f.dispatch("ghost");
+    assert!(f.store.root().join("claims/a.json").is_file());
     f.store
         .claim(&f.m(worker2(), 31), &id("ghost"), 3_600)
         .unwrap();
@@ -2745,12 +2753,16 @@ fn outbox_finish_waits_for_the_deliverable_queued_beside_it() {
 
 #[test]
 fn outbox_keeps_a_spent_operation_and_still_admits_later_intents() {
-    // A direct mutation spends the operation with a different payload.
-    // Dropping the queued intent behind "already in the journal" is how
-    // offline work used to vanish, because no conflict event carries the
-    // payload a person would need to retry it.
+    // Another machine spends the operation with a different payload, and a
+    // git merge brings that event in beside the queued intent. (A direct
+    // mutation in this store can't do it: operation ids are one namespace,
+    // and the door refuses an id the outbox holds.) Dropping the queued
+    // intent behind "already in the journal" is how offline work used to
+    // vanish, because no conflict event carries the payload a person would
+    // need to retry it.
     let f = Fixture::new();
     f.working("a");
+    let g = clone_store(&f);
     f.store
         .outbox_queue(intent(
             "shared-op",
@@ -2771,7 +2783,7 @@ fn outbox_keeps_a_spent_operation_and_still_admits_later_intents() {
             OfflineAction::Evidence(note("e-later", "note", "later")),
         ))
         .unwrap();
-    f.store
+    g.store
         .add_evidence(
             &Mutation::new(OpId::parse("shared-op").unwrap(), worker(), at(32))
                 .expecting(ClaimGeneration(1)),
@@ -2779,6 +2791,7 @@ fn outbox_keeps_a_spent_operation_and_still_admits_later_intents() {
             note("e-direct", "note", "direct"),
         )
         .unwrap();
+    merge_records(&g, &f);
 
     let report = f.store.outbox_flush().unwrap();
     assert_eq!(report.admitted.len(), 1, "{report:?}");
@@ -9352,4 +9365,484 @@ fn redaction_cleans_backfill_pointers_it_can_reproduce() {
         ["redacted-local-path/handoff.md"]
     );
     assert!(!view.automation_held());
+}
+
+// ---- Round 4 must-fixes --------------------------------------------------
+
+impl Fixture {
+    fn claim_file(&self, name: &str) -> PathBuf {
+        self.store
+            .root()
+            .join("claims")
+            .join(format!("{name}.json"))
+    }
+    fn event_files(&self, name: &str) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> =
+            fs::read_dir(self.store.root().join("records").join(name).join("events"))
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.path())
+                .collect();
+        files.sort();
+        files
+    }
+}
+
+#[test]
+fn r4_must1_a_newer_claim_file_survives_the_refusal_and_keeps_refusing() {
+    let f = Fixture::new();
+    f.working("a");
+    let path = f.claim_file("a");
+    let mut claim: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    claim["schema"] = "mb-assignment-claim/2".into();
+    claim["generation"] = 99.into();
+    let newer = serde_json::to_string_pretty(&claim).unwrap();
+    fs::write(&path, &newer).unwrap();
+    for attempt in 0..3 {
+        let error = f
+            .store
+            .add_evidence(
+                &f.m(coord(), 40 + attempt),
+                &id("a"),
+                Evidence {
+                    evidence_id: EvidenceId::parse(&format!("e{attempt}")).unwrap(),
+                    kind: EvidenceKind::parse("note").unwrap(),
+                    reference: String::new(),
+                    text: "x".into(),
+                    supersedes: None,
+                    extra: Default::default(),
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("mb-assignment-claim/2"),
+            "attempt {attempt} should refuse the newer claim by name: {error}"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            newer,
+            "attempt {attempt} rewrote the claim file it refused over"
+        );
+    }
+}
+
+#[test]
+fn r4_must1_a_torn_claim_event_keeps_the_claim_file_that_names_the_holder() {
+    let f = Fixture::new();
+    f.working("a");
+    let path = f.claim_file("a");
+    let before = fs::read_to_string(&path).unwrap();
+    // Tear the claimed event the way a crash mid-write leaves it.
+    let claimed = f
+        .event_files("a")
+        .into_iter()
+        .find(|p| fs::read_to_string(p).unwrap().contains("\"claimed\""))
+        .expect("the claimed event");
+    let text = fs::read_to_string(&claimed).unwrap();
+    fs::write(&claimed, &text[..text.len() / 2]).unwrap();
+    let error = f
+        .store
+        .claim(&f.m(worker2(), 50), &id("a"), 3_600)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("can't read"), "{error}");
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        before,
+        "the refused claim deleted the only readable record of the holder"
+    );
+    // And the next mutation refuses again instead of finding the fence gone.
+    assert!(f.store.claim(&f.m(worker2(), 51), &id("a"), 3_600).is_err());
+    assert!(path.exists());
+}
+
+#[test]
+fn r4_must1_a_lagging_projection_still_repairs_when_the_journal_reads() {
+    let f = Fixture::new();
+    f.working("a");
+    let path = f.claim_file("a");
+    let before = fs::read_to_string(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    // A readable journal explains the missing file completely, so the next
+    // mutation puts it back and goes on.
+    f.coord_evidence("a", "e1", "note");
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+}
+
+/// Two machines each create `x`, with different writable sets and
+/// allocations, and the first machine claims it and carries on. Returns
+/// the merged store (the first machine's copy) after both directions.
+fn competing_creations() -> (Fixture, Fixture) {
+    let f = Fixture::new();
+    let g = clone_store(&f);
+    let facts_with = |f: &Fixture, prefix: &str, allocation: &str| {
+        let mut facts = f.facts();
+        facts.writable_set = Some(WritableSet {
+            prefixes: vec![prefix.to_owned()],
+            byte_bound: None,
+            lease_until: None,
+            extra: Default::default(),
+        });
+        facts.allocations = vec![AllocationId::parse(allocation).unwrap()];
+        facts
+    };
+    // The first machine dispatches unrelated work first, so its creation
+    // of `x` sits at a higher sequence than the other machine's.
+    f.store
+        .create(&manual("unrelated-f", coord(), 5), Some(id("u")), f.facts())
+        .unwrap();
+    f.store
+        .create(
+            &manual("create-f", coord(), 10),
+            Some(id("x")),
+            facts_with(&f, "src-a", "s-a"),
+        )
+        .unwrap();
+    f.store
+        .claim(&manual("claim-f", worker(), 20), &id("x"), 3_600)
+        .unwrap();
+    g.store
+        .create(
+            &manual("create-g", coord(), 10),
+            Some(id("x")),
+            facts_with(&g, "src-b", "s-b"),
+        )
+        .unwrap();
+    merge_records(&g, &f);
+    merge_records(&f, &g);
+    (f, g)
+}
+
+#[test]
+fn r4_must2_two_creations_with_different_facts_freeze_the_assignment() {
+    let (f, g) = competing_creations();
+    for side in [&f, &g] {
+        let view = side.store.show(&id("x")).unwrap();
+        let merge = view
+            .merge_conflict
+            .as_ref()
+            .expect("different creation facts must freeze the assignment");
+        assert!(merge.over_creation(), "{merge:?}");
+        let mut ops: Vec<&str> = merge.contenders.iter().map(|c| c.op_id.as_str()).collect();
+        ops.sort();
+        assert_eq!(ops, ["create-f", "create-g"]);
+        // The coin flip is gone: the claim isn't presented as held, the
+        // work isn't ready, and no door moves it.
+        assert!(view.active_claim().is_none(), "{view:?}");
+        assert!(!side
+            .store
+            .ready()
+            .unwrap()
+            .iter()
+            .any(|v| v.assignment_id == id("x")));
+        assert!(conflict_names(side).contains(&"merge-creation-conflict".to_owned()));
+    }
+    // The holder's next mutation, a coordinator verb, and a fresh claim all
+    // refuse by the creation conflict's name.
+    error_named(
+        f.store
+            .claim(&manual("claim-late", worker2(), 60), &id("x"), 3_600),
+        "merge-creation-conflict",
+    );
+    error_named(
+        f.store.add_evidence(
+            &manualg("ev-holder", worker(), 61, 1),
+            &id("x"),
+            note("e1", "note", "holder"),
+        ),
+        "merge-creation-conflict",
+    );
+    error_named(
+        f.store
+            .close(&manual("close-x", coord(), 62), &id("x"), "accepted"),
+        "merge-creation-conflict",
+    );
+    // Independent work keeps moving.
+    f.store
+        .create(&manual("dispatch-z", coord(), 63), Some(id("z")), f.facts())
+        .unwrap();
+}
+
+#[test]
+fn r4_must2_the_coordinator_chooses_the_creation_and_its_lineage_follows() {
+    // Winner: the creation the claim sits under. The claim survives, fenced.
+    let (f, _g) = competing_creations();
+    let view = f
+        .store
+        .resolve_merge(
+            &manual("resolve-x", coord(), 70),
+            &id("x"),
+            &OpId::parse("create-f").unwrap(),
+            3_600,
+            "the first machine's dispatch matched what its worker ran",
+        )
+        .unwrap();
+    assert!(view.merge_conflict.is_none());
+    assert_eq!(
+        view.facts.writable_set.as_ref().unwrap().prefixes,
+        ["src-a"]
+    );
+    assert_eq!(
+        view.facts.allocations,
+        [AllocationId::parse("s-a").unwrap()]
+    );
+    assert_eq!(holder_lane(&view).as_deref(), Some("w1"));
+    assert_eq!(view.claim_generation(), ClaimGeneration(2));
+    assert!(conflict_names(&f).contains(&"merge-quarantined-event".to_owned()));
+
+    // Winner: the other creation. The claim was predicated on facts that
+    // didn't stand, so it quarantines and the work is queued under the
+    // winner's facts, with both old tokens fenced.
+    let (f, g) = competing_creations();
+    let view = f
+        .store
+        .resolve_merge(
+            &manual("resolve-x", coord(), 70),
+            &id("x"),
+            &OpId::parse("create-g").unwrap(),
+            3_600,
+            "the other machine's facts are the ones we meant",
+        )
+        .unwrap();
+    assert!(view.merge_conflict.is_none());
+    assert_eq!(
+        view.facts.writable_set.as_ref().unwrap().prefixes,
+        ["src-b"]
+    );
+    assert_eq!(
+        view.facts.allocations,
+        [AllocationId::parse("s-b").unwrap()]
+    );
+    assert_eq!(view.state, State::Queued);
+    assert!(view.active_claim().is_none(), "{view:?}");
+    assert!(view.claim_generation().get() >= 2);
+    // The same merged journal reads the same on the other machine.
+    merge_records(&f, &g);
+    assert_eq!(
+        g.store.show(&id("x")).unwrap(),
+        f.store.show(&id("x")).unwrap()
+    );
+}
+
+#[test]
+fn r4_must2_creations_that_agree_on_every_fact_stay_a_harmless_duplicate() {
+    let f = Fixture::new();
+    let g = clone_store(&f);
+    f.store
+        .create(&manual("create-f", coord(), 10), Some(id("y")), f.facts())
+        .unwrap();
+    g.store
+        .create(&manual("create-g", coord(), 10), Some(id("y")), g.facts())
+        .unwrap();
+    merge_records(&g, &f);
+    let view = f.store.show(&id("y")).unwrap();
+    assert!(view.merge_conflict.is_none(), "{view:?}");
+    assert!(conflict_names(&f).contains(&"duplicate-created".to_owned()));
+    // And the work is still dispatchable.
+    f.store
+        .claim(&manual("claim-y", worker(), 20), &id("y"), 3_600)
+        .unwrap();
+}
+
+#[test]
+fn r4_must5_recycle_records_a_removal_that_outran_its_journal_write() {
+    let f = Fixture::new();
+    f.dispatch_allocated("a", &["scratch-one", "scratch-two"]);
+    f.store.claim(&f.m(worker(), 20), &id("a"), 3_600).unwrap();
+    f.completed("a", "d1");
+    f.close("a");
+    // The state a crash leaves between the delete and the journal write:
+    // finished and harvested, one allocation gone, no event naming it.
+    fs::remove_dir_all(f.scratch.join("scratch-one")).unwrap();
+    let before = f.store.events(Some(&id("a"))).unwrap().len();
+    assert!(f
+        .store
+        .show(&id("a"))
+        .unwrap()
+        .recycled_allocations
+        .is_empty());
+
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    assert!(plan.safe, "{plan:?}");
+    let absent = plan
+        .entries
+        .iter()
+        .find(|e| e.allocation_id.as_str() == "scratch-one")
+        .unwrap();
+    assert_eq!(absent.action, "absent", "{absent:?}");
+
+    let report = f
+        .store
+        .recycle(&f.m(coord(), 60), &id("a"), Some(&plan.plan_hash))
+        .unwrap();
+    assert_eq!(
+        report.removed,
+        vec![
+            AllocationId::parse("scratch-one").unwrap(),
+            AllocationId::parse("scratch-two").unwrap()
+        ],
+        "{report:?}"
+    );
+    assert!(report.kept.is_empty(), "{report:?}");
+    let recorded = f.store.show(&id("a")).unwrap().recycled_allocations;
+    assert_eq!(recorded.len(), 2, "{recorded:?}");
+    assert_eq!(f.store.events(Some(&id("a"))).unwrap().len(), before + 1);
+
+    // Running it again changes nothing: both are recorded and gone.
+    let again = f.store.recycle(&f.m(coord(), 61), &id("a"), None).unwrap();
+    assert!(
+        again.removed.is_empty() && again.kept.is_empty(),
+        "{again:?}"
+    );
+    assert_eq!(f.store.events(Some(&id("a"))).unwrap().len(), before + 1);
+}
+
+#[test]
+fn r4_must5_an_absent_directory_is_not_recorded_while_the_work_is_unfinished() {
+    let f = Fixture::new();
+    f.dispatch_allocated("a", &["scratch-one"]);
+    f.store.claim(&f.m(worker(), 20), &id("a"), 3_600).unwrap();
+    fs::remove_dir_all(f.scratch.join("scratch-one")).unwrap();
+    // Working, not terminal: every other bar still applies, so a vanished
+    // directory is kept by name rather than recorded as a recycle.
+    let report = f.store.recycle(&f.m(coord(), 60), &id("a"), None).unwrap();
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert!(f
+        .store
+        .show(&id("a"))
+        .unwrap()
+        .recycled_allocations
+        .is_empty());
+}
+
+#[test]
+fn r4_cold_renew_extends_a_lease_and_never_shortens_it() {
+    let f = Fixture::new();
+    f.dispatch("a");
+    f.store.claim(&f.m(worker(), 20), &id("a"), 14_400).unwrap();
+    let ends = f
+        .store
+        .show(&id("a"))
+        .unwrap()
+        .claim
+        .unwrap()
+        .until
+        .unwrap();
+    let before = f.store.events(Some(&id("a"))).unwrap().len();
+
+    // A heartbeat asking for ten seconds leaves the four hours alone and
+    // writes nothing, so nobody can take the work at T0+16.
+    let view = f
+        .store
+        .renew(&f.held("a", worker(), 30), &id("a"), 10)
+        .unwrap();
+    assert_eq!(view.claim.as_ref().unwrap().until, Some(ends));
+    assert_eq!(f.store.events(Some(&id("a"))).unwrap().len(), before);
+    assert!(f
+        .store
+        .takeover(&f.m(worker2(), 45), &id("a"), ClaimGeneration(1), 3_600)
+        .is_err());
+
+    // A renewal that really extends still lands. The refused takeover above
+    // is the one journaled refusal in between.
+    let refused = f.store.events(Some(&id("a"))).unwrap().len();
+    assert_eq!(refused, before + 1);
+    let longer = f
+        .store
+        .renew(&f.held("a", worker(), 50), &id("a"), 20_000)
+        .unwrap();
+    assert!(longer.claim.unwrap().until.unwrap() > ends);
+    assert_eq!(f.store.events(Some(&id("a"))).unwrap().len(), refused + 1);
+}
+
+#[test]
+fn r4_cold_a_retry_loop_of_refused_claims_journals_one_refusal() {
+    let f = Fixture::new();
+    f.working("a");
+    let before = f.store.events(Some(&id("a"))).unwrap().len();
+    for attempt in 0..25 {
+        error_named(
+            f.store
+                .claim(&f.m(worker2(), 30 + attempt), &id("a"), 3_600),
+            "duplicate-claim",
+        );
+    }
+    assert_eq!(
+        f.store.events(Some(&id("a"))).unwrap().len(),
+        before + 1,
+        "25 identical refusals must be one fact, not 25 events folded by every later command"
+    );
+    // A different lane is a different fact, and so is a renewed lease.
+    let w3 = actor("w3", "digest-w3");
+    error_named(
+        f.store.claim(&f.m(w3, 60), &id("a"), 3_600),
+        "duplicate-claim",
+    );
+    assert_eq!(f.store.events(Some(&id("a"))).unwrap().len(), before + 2);
+    f.store
+        .renew(&f.held("a", worker(), 70), &id("a"), 7_200)
+        .unwrap();
+    error_named(
+        f.store.claim(&f.m(worker2(), 80), &id("a"), 3_600),
+        "duplicate-claim",
+    );
+    assert_eq!(f.store.events(Some(&id("a"))).unwrap().len(), before + 4);
+}
+
+fn queued_evidence(op: &str, assignment: &str, text: &str) -> OfflineIntent {
+    OfflineIntent {
+        schema: OUTBOX_SCHEMA.into(),
+        op_id: OpId::parse(op).unwrap(),
+        assignment_id: id(assignment),
+        actor: coord(),
+        recorded_at: at(30),
+        expected_claim_generation: None,
+        action: OfflineAction::Evidence(note("e1", "note", text)),
+        extra: Default::default(),
+    }
+}
+
+#[test]
+fn r4_op_ids_are_one_namespace_across_the_journal_and_the_outbox() {
+    let f = Fixture::new();
+    f.dispatch("a");
+    // Queue first: a direct mutation under that id is refused rather than
+    // spent out from under the intent, and flush still admits the intent.
+    f.store
+        .outbox_queue(queued_evidence("o1", "a", "queued"))
+        .unwrap();
+    error_named(
+        f.store.add_evidence(
+            &manual("o1", coord(), 31),
+            &id("a"),
+            note("e2", "note", "direct"),
+        ),
+        "o1",
+    );
+    assert_eq!(
+        f.store.outbox_list().unwrap().len(),
+        1,
+        "the intent stayed queued"
+    );
+    let report = f.store.outbox_flush().unwrap();
+    assert_eq!(report.admitted.len(), 1, "{report:?}");
+    assert!(f.store.outbox_list().unwrap().is_empty());
+    assert_eq!(f.store.show(&id("a")).unwrap().evidence[0].text, "queued");
+
+    // Journal first: queueing under an id an admitted event already spent
+    // is refused at the door, not discovered by flush later.
+    f.store
+        .add_evidence(
+            &manual("o2", coord(), 40),
+            &id("a"),
+            note("e3", "note", "direct"),
+        )
+        .unwrap();
+    error_named(
+        f.store.outbox_queue(queued_evidence("o2", "a", "late")),
+        "o2",
+    );
+    assert!(f.store.outbox_list().unwrap().is_empty());
 }
