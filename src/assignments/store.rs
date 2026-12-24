@@ -2421,7 +2421,14 @@ impl AssignmentStore {
             .map(|b| b.to_string())
             .collect();
         if !unclosed.is_empty() {
-            return Err(refuse(self, "claim-refused", format!("{id} waits on {}, and readiness needs every blocker closed rather than merely finished", unclosed.join(", ")), Some(m.actor.label()))?);
+            // A cycle holds every member back for good, so it says so and
+            // names who can end it, rather than reading like a blocker
+            // that will close by itself.
+            let why = match loaded.folded.cycle_of(id) {
+                Some(cycle) => format!("{id} sits in a dependency cycle: {}; a coordinator must remove an edge before anyone can claim it", cycle.explain()),
+                None => format!("{id} waits on {}, and readiness needs every blocker closed rather than merely finished", unclosed.join(", ")),
+            };
+            return Err(refuse(self, "claim-refused", why, Some(m.actor.label()))?);
         }
         if let Some(busy) = Self::lane_busy(&loaded, m, id) {
             return Err(refuse(self, "claim-refused", format!("lane {}/{} already holds live assignment {busy}, and one active assignment per lane is the default unless config declares a coordinator or standing exemption", m.actor.registry, m.actor.lane), Some(m.actor.label()))?);

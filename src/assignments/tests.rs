@@ -675,10 +675,12 @@ fn law08_conflicts_are_named_and_timestamps_settle_nothing() {
             "{expected} missing from {names:?}"
         );
     }
-    // The altered evidence doesn't apply, and the cycle quarantines, so the
-    // last acyclic dependency set stays readable.
+    // The altered evidence doesn't apply. The cycle doesn't quarantine
+    // either: nothing says which of its two edges was meant, so both stand
+    // and neither assignment can become ready until a coordinator cuts one.
     assert_eq!(f.store.show(&id("b")).unwrap().dependencies, vec![id("a")]);
-    assert!(f.store.show(&id("a")).unwrap().dependencies.is_empty());
+    assert_eq!(f.store.show(&id("a")).unwrap().dependencies, vec![id("b")]);
+    assert!(f.store.ready().unwrap().is_empty());
     assert!(!f
         .store
         .show(&id("b"))
@@ -4373,7 +4375,7 @@ fn independent_work_at_one_sequence_folds_without_a_person() {
 }
 
 #[test]
-fn competing_takeovers_freeze_and_concurrent_cycles_quarantine_one_edge() {
+fn competing_takeovers_freeze_until_a_coordinator_picks_one() {
     let f = Fixture::new();
     f.dispatch("a");
     f.store
@@ -4420,32 +4422,265 @@ fn competing_takeovers_freeze_and_concurrent_cycles_quarantine_one_edge() {
         .unwrap();
     assert_eq!(holder_lane(&view).as_deref(), Some("w3"));
     assert_eq!(view.claim_generation(), ClaimGeneration(3));
+}
 
-    // Dependency edges are where disjoint assignments can still contend.
-    // The cycle is named and one edge quarantines, so readiness keeps
-    // working over the last acyclic set instead of deadlocking quietly.
+/// Two machines that each admitted one edge of a cycle from one base, so
+/// neither lock could see the other's edge. Which op names which edge is a
+/// parameter because the op ids decide which event sorts first, and the old
+/// fold let that order pick the edge that survived.
+fn concurrent_cycle(x_waits_on_y_op: &str, y_waits_on_x_op: &str) -> (Fixture, Fixture) {
     let f = Fixture::new();
     f.dispatch("x");
     f.dispatch("y");
     let g = clone_store(&f);
     f.store
-        .dep_add(&manual("dep-f", coord(), 30), &id("x"), &id("y"))
+        .dep_add(&manual(x_waits_on_y_op, coord(), 30), &id("x"), &id("y"))
         .unwrap();
     g.store
-        .dep_add(&manual("dep-g", coord(), 30), &id("y"), &id("x"))
+        .dep_add(&manual(y_waits_on_x_op, coord(), 30), &id("y"), &id("x"))
         .unwrap();
-    merge_records(&g, &f);
-    let edges = f.store.show(&id("x")).unwrap().dependencies.len()
-        + f.store.show(&id("y")).unwrap().dependencies.len();
-    assert_eq!(edges, 1);
-    assert!(conflict_names(&f).contains(&"cyclic-dependency".to_owned()));
-    assert!(f.store.doctor(at(60)).unwrap().needs_attention());
-    assert!(f
-        .store
-        .list()
+    (f, g)
+}
+
+/// Both machines merge the other's records, as two git merges would.
+fn merge_both_ways(a: &Fixture, b: &Fixture) {
+    merge_records(b, a);
+    merge_records(a, b);
+}
+
+/// Everything a reader can see of the store, as bytes, so two replicas are
+/// the same or they aren't.
+fn visible(f: &Fixture) -> String {
+    serde_json::to_string(&(
+        f.store.list().unwrap(),
+        f.store.conflicts(at(1_000_000)).unwrap(),
+    ))
+    .unwrap()
+}
+
+fn ready_names(f: &Fixture) -> Vec<String> {
+    f.store
+        .ready()
         .unwrap()
         .iter()
-        .all(|v| v.merge_conflict.is_none()));
+        .map(|v| v.assignment_id.to_string())
+        .collect()
+}
+
+fn cycle_conflicts(f: &Fixture) -> Vec<Conflict> {
+    f.store
+        .conflicts(at(1_000_000))
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.name == "cyclic-dependency")
+        .collect()
+}
+
+#[test]
+fn concurrent_edges_that_close_a_cycle_hold_every_member_whichever_way_they_merge() {
+    // The same two edges under both op orderings: the event ids sort the
+    // other way round, and the outcome must not notice.
+    for (x_op, y_op) in [("dep-a", "dep-b"), ("dep-b", "dep-a")] {
+        let (f, g) = concurrent_cycle(x_op, y_op);
+        merge_both_ways(&f, &g);
+        assert_eq!(visible(&f), visible(&g), "the two replicas read one store");
+        for replica in [&f, &g] {
+            // Both edges stand. Nothing chose one by sorting event ids.
+            assert_eq!(
+                replica.store.show(&id("x")).unwrap().dependencies,
+                vec![id("y")]
+            );
+            assert_eq!(
+                replica.store.show(&id("y")).unwrap().dependencies,
+                vec![id("x")]
+            );
+            // Neither member is ready, and no freeze marks either one: the
+            // cycle holds readiness, not the assignments' own history.
+            assert!(ready_names(replica).is_empty());
+            assert!(replica
+                .store
+                .list()
+                .unwrap()
+                .iter()
+                .all(|v| v.merge_conflict.is_none() && v.state == State::Queued));
+            let found = cycle_conflicts(replica);
+            assert_eq!(found.len(), 1, "{found:?}");
+            let detail = &found[0].detail;
+            assert!(detail.contains("x, y wait on each other"), "{detail}");
+            // Each edge carries its own writer's op, whichever sorts first.
+            assert!(
+                detail.contains(&format!("x waits on y (op {x_op} by")),
+                "{detail}"
+            );
+            assert!(
+                detail.contains(&format!("y waits on x (op {y_op} by")),
+                "{detail}"
+            );
+            assert!(detail.contains("dep remove"), "{detail}");
+            assert_eq!(found[0].assignment_id, Some(id("x")));
+            assert!(found[0]
+                .holder
+                .as_deref()
+                .is_some_and(|h| h.contains("test-registry/coord")));
+            assert!(replica.store.doctor(at(60)).unwrap().needs_attention());
+        }
+        // The claim door names the cycle rather than a blocker that will
+        // close by itself.
+        let error = f
+            .store
+            .claim(&manual("claim-x", worker(), 40), &id("x"), 3_600)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("dependency cycle"), "{error}");
+        assert!(
+            error.contains("a coordinator must remove an edge"),
+            "{error}"
+        );
+        let error = g
+            .store
+            .claim(&manual("claim-y", worker2(), 40), &id("y"), 3_600)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("dependency cycle"), "{error}");
+    }
+}
+
+#[test]
+fn a_coordinator_ends_a_cycle_by_removing_either_edge_and_the_other_replica_agrees() {
+    for (cut, keep, ready_after) in [(("x", "y"), ("y", "x"), "x"), (("y", "x"), ("x", "y"), "y")] {
+        let (f, g) = concurrent_cycle("dep-a", "dep-b");
+        merge_both_ways(&f, &g);
+        assert!(f.store.doctor(at(60)).unwrap().needs_attention());
+
+        // The resolution is the ordinary coordinator verb. The edge being
+        // removed is in the view, which is why it can be removed at all.
+        let view = f
+            .store
+            .dep_remove(&manual("cut", coord(), 100), &id(cut.0), &id(cut.1))
+            .unwrap();
+        assert!(view.dependencies.is_empty());
+        assert!(cycle_conflicts(&f).is_empty());
+        assert!(!f.store.doctor(at(200)).unwrap().needs_attention());
+        // The edge nobody removed still holds its assignment back.
+        assert_eq!(
+            f.store.show(&id(keep.0)).unwrap().dependencies,
+            vec![id(keep.1)]
+        );
+        assert_eq!(ready_names(&f), [ready_after]);
+
+        // The other machine hasn't seen the resolution until it merges,
+        // and then it reads exactly what the resolver reads.
+        assert_eq!(cycle_conflicts(&g).len(), 1);
+        merge_both_ways(&f, &g);
+        assert_eq!(visible(&f), visible(&g));
+        assert!(cycle_conflicts(&g).is_empty());
+        assert_eq!(ready_names(&g), [ready_after]);
+        assert!(!g.store.doctor(at(200)).unwrap().needs_attention());
+    }
+}
+
+#[test]
+fn a_cycle_through_a_settled_edge_names_every_edge_and_can_be_cut_at_the_old_one() {
+    let f = Fixture::new();
+    f.dispatch("x");
+    f.dispatch("y");
+    f.dispatch("z");
+    // Settled before the machines forked, so it's in both histories and
+    // neither machine's edge is the one that closed the cycle.
+    f.store
+        .dep_add(&manual("dep-xy", coord(), 20), &id("x"), &id("y"))
+        .unwrap();
+    let g = clone_store(&f);
+    f.store
+        .dep_add(&manual("dep-yz", coord(), 30), &id("y"), &id("z"))
+        .unwrap();
+    g.store
+        .dep_add(&manual("dep-zx", coord(), 30), &id("z"), &id("x"))
+        .unwrap();
+    merge_both_ways(&f, &g);
+    assert_eq!(visible(&f), visible(&g));
+
+    let found = cycle_conflicts(&f);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let detail = &found[0].detail;
+    assert!(detail.contains("x, y, z wait on each other"), "{detail}");
+    for op in ["dep-xy", "dep-yz", "dep-zx"] {
+        assert!(detail.contains(&format!("(op {op} by")), "{op}: {detail}");
+    }
+    assert!(ready_names(&f).is_empty());
+
+    // The old edge is as cuttable as a new one. Removing it leaves a chain,
+    // so the end of the chain is ready and the other two wait.
+    f.store
+        .dep_remove(&manual("cut-xy", coord(), 100), &id("x"), &id("y"))
+        .unwrap();
+    assert!(cycle_conflicts(&f).is_empty());
+    assert_eq!(ready_names(&f), ["x"]);
+    merge_both_ways(&f, &g);
+    assert_eq!(visible(&f), visible(&g));
+}
+
+#[test]
+fn a_cycle_ends_when_a_member_closes_because_a_closed_blocker_holds_nothing() {
+    let (f, g) = concurrent_cycle("dep-a", "dep-b");
+    merge_both_ways(&f, &g);
+    assert_eq!(cycle_conflicts(&f).len(), 1);
+    f.store
+        .abandon(&manual("drop-x", coord(), 100), &id("x"), "not needed")
+        .unwrap();
+    // Abandoned isn't closed: y still waits on a blocker that never lets go.
+    assert_eq!(cycle_conflicts(&f).len(), 1);
+    f.store
+        .close(&manual("close-x", coord(), 110), &id("x"), "settled")
+        .unwrap();
+    assert!(cycle_conflicts(&f).is_empty());
+    assert_eq!(ready_names(&f), ["y"]);
+    assert!(!f.store.doctor(at(200)).unwrap().needs_attention());
+}
+
+#[test]
+fn an_assignment_that_waits_on_itself_is_still_quarantined_not_held() {
+    let f = Fixture::new();
+    f.dispatch("x");
+    let events = f.store.events(None).unwrap();
+    let mut selfish = f.craft(&events[0], "hand-self");
+    selfish.event = EventKind::DependencyAdded {
+        blocker: id("x"),
+        extra: Default::default(),
+    };
+    selfish.seal().unwrap();
+    f.hand_write(&selfish);
+    // A self-edge can't come from two machines, so it's a bad write rather
+    // than a decision for a coordinator: the edge doesn't apply and the
+    // assignment stays what it was.
+    assert!(f.store.show(&id("x")).unwrap().dependencies.is_empty());
+    assert_eq!(ready_names(&f), ["x"]);
+    assert_eq!(cycle_conflicts(&f).len(), 1);
+    assert!(cycle_conflicts(&f)[0]
+        .detail
+        .contains("can't depend on itself"));
+}
+
+#[test]
+fn known_limit_two_coordinators_cutting_different_edges_leave_none() {
+    // The one way the hold fails open, stated in the README: each of two
+    // coordinators sees the same cycle, cuts a different edge, and the union
+    // keeps neither. Nothing in a dependency event says which cycle it meant
+    // to settle, so the fold can't call the second cut a competing one.
+    let (f, g) = concurrent_cycle("dep-a", "dep-b");
+    merge_both_ways(&f, &g);
+    f.store
+        .dep_remove(&manual("cut-f", coord(), 100), &id("x"), &id("y"))
+        .unwrap();
+    g.store
+        .dep_remove(&manual("cut-g", coord(), 100), &id("y"), &id("x"))
+        .unwrap();
+    merge_both_ways(&f, &g);
+    assert_eq!(visible(&f), visible(&g));
+    assert!(f.store.show(&id("x")).unwrap().dependencies.is_empty());
+    assert!(f.store.show(&id("y")).unwrap().dependencies.is_empty());
+    assert_eq!(ready_names(&f), ["x", "y"]);
+    assert!(cycle_conflicts(&f).is_empty());
 }
 
 #[test]

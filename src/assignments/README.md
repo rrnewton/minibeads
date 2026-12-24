@@ -801,10 +801,62 @@ across views and names `lane-double-occupancy` and
 `claimed-with-unclosed-dependency` as live trouble where a healthy store was
 the worst part of the old behavior. A contender for a frozen assignment can't
 claim other work in the meantime either, since the resolution may hand it the
-frozen one. Concurrent dependency edges that close a cycle quarantine one
-edge as `cyclic-dependency`, while duplicate sequences, quarantined merge
-events, and duplicate resolutions are history in doctor's list rather than
-live trouble forever.
+frozen one. Concurrent dependency edges that close a cycle hold every member
+of it as `cyclic-dependency` (below), while duplicate sequences, quarantined
+merge events, and duplicate resolutions are history in doctor's list rather
+than live trouble forever.
+
+### Cycles hold readiness; they don't freeze assignments
+
+Two machines can each admit one edge of a cycle, because the door checks for
+a cycle under a lock that can't see the other machine's edge. The old fold
+kept whichever edge sorted first by event id and quarantined the other, so
+event-id order decided which coordinator's intent won, and the assignment
+behind the quarantined edge was claimable with half the cycle's meaning
+missing. Now both edges stand. Every member of a cycle waits on another open
+member, so none is ready and the claim door refuses each by naming the cycle,
+the edges, and who wrote each one. Doctor reports one `cyclic-dependency` per
+cycle as live trouble, with the writers as its holders, and the conflict is
+read from the final dependency sets, so it ends by itself when no cycle
+remains. A cycle with a closed member isn't one: a closed blocker holds
+nothing back.
+
+A coordinator ends it with the ordinary `mb assignment dep remove ID BLOCKER
+--op OP`, which removes exactly one edge, either one. There's no separate
+verb because the verb that already existed does the whole job, and because a
+new event kind would fence every older `mb` on a shared store.
+
+This is deliberately not the claim freeze. A claim group is one assignment's
+lineage, resolved by one winner on that assignment, validated by that
+assignment's causal chain, and it fences a claim generation and quarantines
+the assignment's later events. A cycle spans assignments, and nothing records
+what one writer saw of another assignment, so the fold can't tell which edges
+were concurrent or prove a resolution saw them all. Quarantining the later
+events would also hide work a lane did that never touched the edge, and
+fencing a generation would stale a holder's token over an edge it didn't
+write. What the two share is the part that matters: no winner by sort order,
+a named conflict, nothing moving on half the intent, and a coordinator's
+typed decision to proceed.
+
+Three limits are worth stating plainly:
+
+- **Two coordinators who each break the same cycle from the same merged
+  store can remove different edges and leave none.** Nothing in a dependency
+  event says which cycle it meant to settle, so the fold can't call the
+  second removal a competing one the way it does for competing claim
+  resolutions. The hold fails open there: both assignments become ready and
+  doctor says nothing. Settle a cycle on one machine and merge before
+  another coordinator looks. A test pins this so a later change that closes
+  it has to say so.
+- **A hand-written cycle now holds two assignments instead of unblocking
+  one.** A cycle in the journal that no merge explains can't be told from one
+  that a merge brought, so it's treated the same way: fail closed, loudly,
+  with a door that ends it. An assignment waiting on itself can come from
+  neither, so that edge is still quarantined as a bad write.
+- **A mixed fleet disagrees until it's rebuilt.** An `mb` from before this
+  change folds the same events but keeps one edge of a cycle, so it reads the
+  quarantined side as ready. Rebuild every lane before relying on the hold in
+  a shared store.
 
 A journal written before predecessors existed still freezes by generation.
 What it can't do is attribute every event to a lineage, so the fold uses what

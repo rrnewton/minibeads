@@ -2022,14 +2022,14 @@ enum AssignmentObserveCommands {
 
 #[derive(Subcommand)]
 enum AssignmentDepCommands {
-    /// Add a blocker. A cycle refuses, because edge admission is serialized.
+    /// Add a blocker. A cycle refuses, because edge admission is serialized on one machine; two machines that each admit one edge can still close a cycle after a merge, and `remove` ends that.
     Add {
         id: assignments::AssignmentId,
         blocker: assignments::AssignmentId,
         #[command(flatten)]
         mutation: AssignmentMutationArgs,
     },
-    /// Remove a blocker. Removing an absent edge writes nothing.
+    /// Remove a blocker. Removing an absent edge writes nothing. This is how a coordinator ends a dependency cycle a merge brought in: doctor names the cycle and its edges, nothing in it is ready or claimable meanwhile, and removing exactly one edge ends it. Settle it on one machine and merge before another coordinator looks.
     Remove {
         id: assignments::AssignmentId,
         blocker: assignments::AssignmentId,

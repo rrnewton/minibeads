@@ -339,11 +339,105 @@ pub struct FoldedStore {
     /// Deduplicated admitted events in sequence order, including ones the
     /// fold quarantined as conflicts.
     pub events: Vec<Event>,
+    /// Groups of unclosed assignments that wait on each other, as the fold
+    /// leaves them. Empty is the healthy case.
+    pub cycles: Vec<DependencyCycle>,
+}
+
+/// One dependency edge inside a standing cycle, with whoever wrote it so a
+/// coordinator knows who to ask before choosing which edge to remove.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CycleEdge {
+    pub assignment_id: AssignmentId,
+    pub blocker: AssignmentId,
+    /// The operation that wrote the edge. Absent only when the writing event
+    /// is no longer in the view's history, which the fold doesn't expect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<OpId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub writer: Option<Actor>,
+}
+
+/// Unclosed assignments that each wait, directly or not, on every other one.
+/// Concurrent edges can close one when two machines each admitted an edge
+/// without seeing the other's. Neither edge outranks the other, and nothing
+/// in it can become ready until a coordinator removes an edge.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DependencyCycle {
+    /// Sorted, so the same cycle reads the same from any merge direction.
+    pub members: Vec<AssignmentId>,
+    /// Every edge between members, sorted by assignment then blocker.
+    pub edges: Vec<CycleEdge>,
+}
+
+impl DependencyCycle {
+    pub fn contains(&self, id: &AssignmentId) -> bool {
+        self.members.contains(id)
+    }
+
+    fn members_label(&self) -> String {
+        self.members
+            .iter()
+            .map(|m| m.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Who wrote which edge and the verb that ends it, for the claim door
+    /// and doctor alike.
+    pub fn explain(&self) -> String {
+        let edges = self
+            .edges
+            .iter()
+            .map(|e| {
+                let by = match (&e.op_id, &e.writer) {
+                    (Some(op), Some(writer)) => format!(" (op {op} by {})", writer.label()),
+                    _ => String::new(),
+                };
+                format!("{} waits on {}{by}", e.assignment_id, e.blocker)
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!(
+            "{} wait on each other ({edges}), so none of them can become ready and neither edge outranks the other by fold order",
+            self.members_label()
+        )
+    }
+
+    fn conflict(&self) -> Conflict {
+        let mut writers: Vec<String> = self
+            .edges
+            .iter()
+            .filter_map(|e| e.writer.as_ref().map(Actor::label))
+            .collect();
+        writers.sort();
+        writers.dedup();
+        let first = &self.edges[0];
+        let mut conflict = Conflict::new(
+            "cyclic-dependency",
+            ConflictCategory::Cyclic,
+            format!(
+                "{}; a coordinator ends it by removing exactly one edge with `mb assignment dep remove ID BLOCKER --op OP` (here `mb assignment dep remove {} {} --op OP`, or any other edge listed), and the conflict ends when no cycle remains. Settle it on one machine and merge before another coordinator looks: two who each break it from the same merged store remove different edges and leave none",
+                self.explain(),
+                first.assignment_id,
+                first.blocker
+            ),
+        );
+        conflict.assignment_id = Some(self.members[0].clone());
+        if !writers.is_empty() {
+            conflict.holder = Some(writers.join(", "));
+        }
+        conflict
+    }
 }
 
 impl FoldedStore {
     pub fn get(&self, id: &AssignmentId) -> Option<&AssignmentView> {
         self.assignments.get(id)
+    }
+    /// The standing cycle an assignment sits in, if any.
+    pub fn cycle_of(&self, id: &AssignmentId) -> Option<&DependencyCycle> {
+        self.cycles.iter().find(|c| c.contains(id))
     }
     /// Readiness is derived, never stored: queued, no active claim, and every
     /// blocker closed. A finished blocker isn't enough, because nobody has
@@ -395,9 +489,14 @@ fn reaches(
     false
 }
 
-/// Add one edge unless it closes a cycle. The last acyclic set stays readable
-/// and the cycle becomes a named conflict, which is how a hand-edited history
-/// quarantines instead of poisoning readiness.
+/// Add one edge. An assignment waiting on itself can't come from two
+/// machines writing from one base, so that edge is quarantined as an illegal
+/// write. Any other edge stands, including one that closes a cycle: two
+/// machines each admitted an edge under a lock that couldn't see the other,
+/// and keeping only whichever folds second would let event-id order pick
+/// which coordinator's intent wins. Both edges stay, the members of the
+/// cycle can't become ready, and `standing_cycles` names it until a
+/// coordinator removes an edge.
 fn add_edge(
     graph: &mut BTreeMap<AssignmentId, BTreeSet<AssignmentId>>,
     conflicts: &mut Vec<Conflict>,
@@ -405,12 +504,12 @@ fn add_edge(
     blocker: &AssignmentId,
 ) -> bool {
     let id = &event.assignment_id;
-    if id == blocker || reaches(graph, blocker, id) {
+    if id == blocker {
         conflicts.push(
             Conflict::new(
                 "cyclic-dependency",
                 ConflictCategory::Cyclic,
-                format!("{id} depending on {blocker} would close a cycle, so the edge is quarantined and the last acyclic set stays readable"),
+                format!("{id} can't depend on itself, so the edge is quarantined"),
             )
             .on(event)
             .held_by(event.actor.label()),
@@ -433,6 +532,163 @@ pub(crate) fn would_cycle(folded: &FoldedStore, id: &AssignmentId, blocker: &Ass
         })
         .collect();
     id == blocker || reaches(&graph, blocker, id)
+}
+
+/// Every node `start` reaches through `next`, itself included, staying
+/// inside `within`.
+fn reach_within<'a>(
+    start: &'a AssignmentId,
+    next: &BTreeMap<&'a AssignmentId, BTreeSet<&'a AssignmentId>>,
+    within: &BTreeSet<&'a AssignmentId>,
+) -> BTreeSet<&'a AssignmentId> {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![start];
+    while let Some(id) = stack.pop() {
+        if seen.insert(id) {
+            stack.extend(
+                next.get(id)
+                    .into_iter()
+                    .flatten()
+                    .filter(|n| within.contains(*n)),
+            );
+        }
+    }
+    seen
+}
+
+/// The latest event that wrote the edge `view -> blocker` and still applied,
+/// read from the view's own history so a quarantined write never gets the
+/// credit.
+fn edge_writer<'a>(
+    view: &AssignmentView,
+    blocker: &AssignmentId,
+    by_id: &BTreeMap<&EventId, &'a Event>,
+) -> Option<&'a Event> {
+    view.history
+        .iter()
+        .rev()
+        .filter_map(|id| by_id.get(id).copied())
+        .find(|event| match &event.event {
+            EventKind::DependencyAdded { blocker: b, .. } => b == blocker,
+            EventKind::Created { facts, .. } => facts.dependencies.contains(blocker),
+            _ => false,
+        })
+}
+
+/// Cycles among unclosed assignments in the final dependency sets. A closed
+/// blocker never holds anything back, so only a cycle whose every member is
+/// still open can deadlock, and one that a close has broken isn't trouble
+/// anymore. The check peels everything that can't sit on a cycle first, so
+/// the healthy case costs one pass over the edges.
+fn standing_cycles(
+    assignments: &BTreeMap<AssignmentId, AssignmentView>,
+    admitted: &[Event],
+) -> Vec<DependencyCycle> {
+    let open = |id: &AssignmentId| {
+        assignments
+            .get(id)
+            .is_some_and(|v| v.state != State::Closed)
+    };
+    let mut succ: BTreeMap<&AssignmentId, BTreeSet<&AssignmentId>> = BTreeMap::new();
+    let mut pred: BTreeMap<&AssignmentId, BTreeSet<&AssignmentId>> = BTreeMap::new();
+    for view in assignments.values().filter(|v| v.state != State::Closed) {
+        for blocker in view.dependencies.iter().filter(|b| open(b)) {
+            succ.entry(&view.assignment_id).or_default().insert(blocker);
+            pred.entry(blocker).or_default().insert(&view.assignment_id);
+        }
+    }
+    let mut core: BTreeSet<&AssignmentId> = succ.keys().chain(pred.keys()).copied().collect();
+    let mut out_degree: BTreeMap<&AssignmentId, usize> = core
+        .iter()
+        .map(|n| (*n, succ.get(n).map_or(0, BTreeSet::len)))
+        .collect();
+    let mut in_degree: BTreeMap<&AssignmentId, usize> = core
+        .iter()
+        .map(|n| (*n, pred.get(n).map_or(0, BTreeSet::len)))
+        .collect();
+    let mut peel: Vec<&AssignmentId> = core
+        .iter()
+        .copied()
+        .filter(|n| out_degree[n] == 0 || in_degree[n] == 0)
+        .collect();
+    while let Some(node) = peel.pop() {
+        if !core.remove(node) {
+            continue;
+        }
+        for next in succ
+            .get(node)
+            .into_iter()
+            .flatten()
+            .filter(|n| core.contains(*n))
+        {
+            let degree = in_degree
+                .get_mut(next)
+                .expect("every core node has a degree");
+            *degree -= 1;
+            if *degree == 0 {
+                peel.push(next);
+            }
+        }
+        for before in pred
+            .get(node)
+            .into_iter()
+            .flatten()
+            .filter(|n| core.contains(*n))
+        {
+            let degree = out_degree
+                .get_mut(before)
+                .expect("every core node has a degree");
+            *degree -= 1;
+            if *degree == 0 {
+                peel.push(before);
+            }
+        }
+    }
+
+    // What's left is every cycle plus the nodes on paths between cycles,
+    // which belong to no strongly connected group of their own.
+    let mut cycles = Vec::new();
+    let mut placed: BTreeSet<&AssignmentId> = BTreeSet::new();
+    let mut by_id: Option<BTreeMap<&EventId, &Event>> = None;
+    for &start in &core {
+        if placed.contains(start) {
+            continue;
+        }
+        let forward = reach_within(start, &succ, &core);
+        let backward = reach_within(start, &pred, &core);
+        let members: BTreeSet<&AssignmentId> = forward.intersection(&backward).copied().collect();
+        placed.extend(members.iter().copied());
+        if members.len() < 2 {
+            continue;
+        }
+        let events =
+            by_id.get_or_insert_with(|| admitted.iter().map(|e| (&e.event_id, e)).collect());
+        let edges = members
+            .iter()
+            .flat_map(|id| {
+                let view = &assignments[*id];
+                let members = &members;
+                view.dependencies
+                    .iter()
+                    .filter(move |b| members.contains(*b))
+                    .map(move |blocker| (view, blocker))
+            })
+            .map(|(view, blocker)| {
+                let written = edge_writer(view, blocker, events);
+                CycleEdge {
+                    assignment_id: view.assignment_id.clone(),
+                    blocker: blocker.clone(),
+                    op_id: written.map(|e| e.op_id.clone()),
+                    writer: written.map(|e| e.actor.clone()),
+                }
+            })
+            .collect();
+        cycles.push(DependencyCycle {
+            members: members.into_iter().cloned().collect(),
+            edges,
+        });
+    }
+    cycles
 }
 
 fn stale(conflicts: &mut Vec<Conflict>, event: &Event, detail: String) {
@@ -1515,10 +1771,13 @@ pub fn fold_events(input: Vec<Event>) -> FoldedStore {
         }
     }
     conflicts.extend(missing);
+    let cycles = standing_cycles(&assignments, &admitted);
+    conflicts.extend(cycles.iter().map(DependencyCycle::conflict));
     FoldedStore {
         assignments,
         conflicts,
         events: admitted,
+        cycles,
     }
 }
 
