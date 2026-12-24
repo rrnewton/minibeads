@@ -38,8 +38,12 @@ pub enum ConflictCategory {
     Offline,
 }
 
-/// A named problem with a holder where one exists, so a person knows who can
-/// settle it. The fold names conflicts instead of picking a winner by clock.
+/// A named problem with a lane to ask where one exists, so a person knows who
+/// can settle it. The fold names conflicts instead of picking a winner by clock.
+///
+/// `holder` is the lane to ask. For a journal problem that is usually whoever
+/// wrote the offending event. For a refused attempt (`conflict-recorded`) it is
+/// the claim's real holder, never the caller, and the caller is `attempted_by`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Conflict {
     pub name: String,
@@ -52,6 +56,11 @@ pub struct Conflict {
     pub op_id: Option<OpId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder: Option<String>,
+    /// Who made a refused attempt. Only a refusal the journal recorded has
+    /// one; it can be the holder (a duplicate claim on work the caller already
+    /// holds) or a stranger, so it's kept apart from `holder`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempted_by: Option<String>,
     pub detail: String,
 }
 
@@ -64,6 +73,7 @@ impl Conflict {
             event_id: None,
             op_id: None,
             holder: None,
+            attempted_by: None,
             detail: detail.into(),
         }
     }
@@ -1896,13 +1906,7 @@ fn apply(
         );
         return;
     };
-    if let EventKind::ConflictRecorded {
-        name,
-        detail,
-        holder,
-        ..
-    } = &event.event
-    {
+    if let EventKind::ConflictRecorded { name, detail, .. } = &event.event {
         let category = if name.contains("offline") {
             ConflictCategory::Offline
         } else if name.contains("stale") {
@@ -1913,7 +1917,19 @@ fn apply(
             ConflictCategory::Claim
         };
         let mut conflict = Conflict::new(name, category, detail.clone()).on(event);
-        conflict.holder = holder.clone().or_else(|| Some(event.actor.label()));
+        // The event's own `holder` is whatever the refusing verb passed, and
+        // for a stale claim, a claim on terminal work, or a replayed offline
+        // intent that was the caller itself, while a duplicate claim named the
+        // real holder, so one column held two different people. The claim as
+        // the fold has it at this point in the journal is the only holder
+        // there is, and none means unheld work. The caller is the event's
+        // actor. Deriving it here also corrects refusals recorded before this
+        // fix, which the journal never rewrites.
+        conflict.holder = view
+            .active_claim()
+            .and_then(|claim| claim.holder.as_ref())
+            .map(Actor::label);
+        conflict.attempted_by = Some(event.actor.label());
         conflicts.push(conflict);
         view.history.push(event.event_id.clone());
         return;

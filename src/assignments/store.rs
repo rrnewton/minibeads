@@ -112,6 +112,8 @@ pub struct DoctorReport {
     /// Readable capacity, attention, handoff, and coverage observations.
     #[serde(default)]
     pub observations: usize,
+    /// Offline intents waiting for `outbox flush`, unreadable outbox files
+    /// included. Not a count of queued assignments.
     pub outbox: usize,
     pub conflicts: Vec<Conflict>,
     /// Recorded build bytes per assignment, read from the journal rather

@@ -257,6 +257,16 @@ journal refuses reads and mutations alike by name, which is what keeps
 Flush, recycle, and doctor exit 3 when live trouble needs a person, while
 historical refused claims stay in doctor's list without failing it.
 
+Two words in that output are easy to misread. Doctor's last count is the
+outbox, the offline intents waiting for `outbox flush`; "queued" is an
+assignment state, and `counters` has those. And in `conflicts`, `holder` is
+the lane to ask. For a refused claim, takeover, or replayed offline intent it
+is the claim's real holder as the fold has it, and absent for unheld work.
+The lane that made the refused attempt is `attempted_by`, because a stale
+claim's caller isn't the holder and used to be printed as one. The fold works
+the holder out itself rather than trusting the event's own `holder` field, so
+refusals recorded before the fix read correctly too.
+
 ## Amending a writable set
 
 A lane whose version bump had to update `Cargo.lock` found it outside its set,

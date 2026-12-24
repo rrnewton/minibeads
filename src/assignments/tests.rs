@@ -1490,6 +1490,69 @@ fn a_claim_fence_names_the_generation_the_claim_hands_out() {
 }
 
 #[test]
+fn a_refused_attempt_names_the_claims_holder_and_keeps_the_caller_apart() {
+    let f = Fixture::new();
+    f.dispatch("unheld");
+    f.working("held"); // test-registry/w1 holds it at generation 1
+    f.dispatch("gone");
+    f.store
+        .abandon(&f.m(coord(), 25), &id("gone"), "not needed")
+        .unwrap();
+
+    // Each refusal comes from w2, who holds nothing. The store still records
+    // the caller in the event's own `holder` field for these, as it did
+    // before the fold stopped trusting it, so this covers old journals too.
+    error_named(
+        f.store.claim(&f.mg(worker2(), 30, 5), &id("unheld"), 60),
+        "stale-claim",
+    );
+    error_named(
+        f.store.claim(&f.mg(worker2(), 31, 5), &id("held"), 60),
+        "stale-claim",
+    );
+    error_named(
+        f.store.claim(&f.m(worker2(), 32), &id("held"), 60),
+        "duplicate-claim",
+    );
+    error_named(
+        f.store.claim(&f.m(worker2(), 33), &id("gone"), 60),
+        "claim-refused",
+    );
+
+    let conflicts = f.store.conflicts(at(100)).unwrap();
+    let on = |assignment: &str, name: &str| {
+        let mut found = conflicts
+            .iter()
+            .filter(|c| c.assignment_id == Some(id(assignment)) && c.name == name);
+        let one = found
+            .next()
+            .unwrap_or_else(|| panic!("{name} on {assignment}"));
+        assert!(found.next().is_none(), "{name} on {assignment} twice");
+        one
+    };
+    let caller = Some(worker2().label());
+    let real = Some(worker().label());
+
+    // Unheld work has no holder, and the caller isn't promoted into one.
+    for (assignment, name) in [("unheld", "stale-claim"), ("gone", "claim-refused")] {
+        let conflict = on(assignment, name);
+        assert_eq!(conflict.holder, None, "{name} on {assignment}");
+        assert_eq!(conflict.attempted_by, caller, "{name} on {assignment}");
+    }
+    // Held work names its real holder whatever the refusal was, so the one
+    // column means one thing across stale, duplicate, and refused claims.
+    for name in ["stale-claim", "duplicate-claim"] {
+        let conflict = on("held", name);
+        assert_eq!(conflict.holder, real, "{name}");
+        assert_eq!(conflict.attempted_by, caller, "{name}");
+    }
+    // The wire form keeps both names and omits an absent holder.
+    let wire = serde_json::to_value(on("unheld", "stale-claim")).unwrap();
+    assert!(wire.get("holder").is_none(), "{wire}");
+    assert_eq!(wire["attempted_by"], worker2().label());
+}
+
+#[test]
 fn blocked_waiting_counters_and_prune_report_only() {
     let f = Fixture::new();
     f.working("a");

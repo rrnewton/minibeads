@@ -2290,3 +2290,324 @@ fn amending_is_never_queued_offline_and_its_help_names_every_argument() {
         );
     }
 }
+
+/// Help the way a person reads it: one line, single spaces, so a phrase
+/// still matches when the source wraps it.
+fn help_text(dir: &Path, verb: &[&str]) -> String {
+    let mut args = vec!["assignment"];
+    args.extend_from_slice(verb);
+    args.push("--help");
+    let output = mb(dir, None, &args);
+    assert!(output.status.success(), "{args:?}: {}", text(&output));
+    text(&output)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn help_says_which_verbs_need_the_claim_generation() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    setup(dir);
+    let flag = "--claim-generation <CLAIM_GENERATION>";
+    let not_the_claim_text = "omit it to take whichever comes next";
+
+    // Holder verbs refuse without it, so their help says required, and not
+    // in the words written for `claim`.
+    for verb in [
+        &["renew"][..],
+        &["release"],
+        &["check-writable"],
+        &["report"],
+    ] {
+        let help = help_text(dir, verb);
+        assert!(
+            help.contains(&format!("{flag} Required: the claim generation you hold")),
+            "{verb:?}: {help}"
+        );
+        assert!(!help.contains(not_the_claim_text), "{verb:?}: {help}");
+    }
+    // Records both sides may add to: required of the holder, a fence for a
+    // coordinator.
+    for verb in [
+        &["evidence"][..],
+        &["deliverable"],
+        &["deliverable-head"],
+        &["link-message"],
+    ] {
+        let help = help_text(dir, verb);
+        assert!(
+            help.contains(&format!("{flag} Required from the holder")),
+            "{verb:?}: {help}"
+        );
+        assert!(
+            help.contains("A coordinator may omit it"),
+            "{verb:?}: {help}"
+        );
+    }
+    // Coordinator-only verbs take it as an optional fence.
+    for verb in [
+        &["close"][..],
+        &["reopen"],
+        &["abandon"],
+        &["amend"],
+        &["recycle"],
+        &["resolve-merge"],
+        &["backfill-decision"],
+        &["dep", "add"],
+        &["dep", "remove"],
+    ] {
+        let help = help_text(dir, verb);
+        assert!(
+            help.contains(&format!("{flag} Optional fence for a coordinator")),
+            "{verb:?}: {help}"
+        );
+    }
+    // The verbs that are their own cases.
+    let claim = help_text(dir, &["claim"]);
+    assert!(claim.contains("Optional fence: the generation this claim will hand out"));
+    assert!(claim.contains(not_the_claim_text), "{claim}");
+    assert!(help_text(dir, &["takeover"])
+        .contains("Not read by this verb: the fence is --expected-generation"));
+    assert!(help_text(dir, &["state"]).contains("Required for every target but released"));
+
+    // The help isn't promising what the doors don't do: a holder without it
+    // is refused by name, and a coordinator without it is not.
+    create(dir, "a", "c1", &[]);
+    run(
+        dir,
+        Some("w1"),
+        &["assignment", "claim", "a", "--op", "cl-a"],
+    );
+    let renew = mb(dir, Some("w1"), &["assignment", "renew", "a", "--op", "r1"]);
+    assert!(
+        !renew.status.success() && text(&renew).contains("missing-claim-generation"),
+        "{}",
+        text(&renew)
+    );
+    run(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "evidence",
+            "a",
+            "--op",
+            "e1",
+            "--kind",
+            "note",
+            "--text",
+            "from the coordinator",
+        ],
+    );
+}
+
+#[test]
+fn state_help_says_what_released_is() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    setup(dir);
+    let state = help_text(dir, &["state"]);
+    for expected in [
+        "`released` is terminal and coordinator-only",
+        "isn't the `release` verb",
+        "returns the work to queued",
+        "`blocked`, `waiting`, and `reopened` aren't state names",
+        "--to <TO> State to move to: working, ready-review, ready-gate, or landing for the holder; released for a coordinator",
+    ] {
+        assert!(state.contains(expected), "{expected:?} isn't in:\n{state}");
+    }
+    // It's not listed among the intermediate states any more.
+    assert!(!state
+        .contains("intermediate state (working, ready-review, ready-gate, landing, released)"));
+    let release = help_text(dir, &["release"]);
+    assert!(release.contains("isn't `state --to released`"), "{release}");
+
+    // And it does what the help says: a coordinator's released lands in a
+    // state nobody can claim, while the holder's release returns work to queued.
+    create(dir, "a", "c1", &[]);
+    create(dir, "b", "c2", &[]);
+    run(
+        dir,
+        Some("w1"),
+        &["assignment", "claim", "a", "--op", "cl-a"],
+    );
+    run(
+        dir,
+        Some("w1"),
+        &[
+            "assignment",
+            "release",
+            "a",
+            "--op",
+            "rel-a",
+            "--claim-generation",
+            "1",
+        ],
+    );
+    assert!(run(dir, None, &["assignment", "show", "a"]).contains("[queued]"));
+    run(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "state",
+            "b",
+            "--to",
+            "released",
+            "--op",
+            "st-b",
+        ],
+    );
+    assert!(run(dir, None, &["assignment", "show", "b"]).contains("[released]"));
+    let claim = mb(
+        dir,
+        Some("w2"),
+        &["assignment", "claim", "b", "--op", "cl-b"],
+    );
+    assert!(
+        !claim.status.success() && text(&claim).contains("nothing live to claim"),
+        "{}",
+        text(&claim)
+    );
+    // A worker can't set it.
+    let worker = mb(
+        dir,
+        Some("w1"),
+        &[
+            "assignment",
+            "state",
+            "a",
+            "--to",
+            "released",
+            "--op",
+            "st-a",
+        ],
+    );
+    assert!(
+        !worker.status.success() && text(&worker).contains("not-the-coordinator"),
+        "{}",
+        text(&worker)
+    );
+}
+
+#[test]
+fn doctor_counts_the_outbox_and_says_so() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    setup(dir);
+    create(dir, "a", "c1", &[]);
+    create(dir, "b", "c2", &[]);
+
+    // Two queued assignments and an empty outbox must not read as "0 queued".
+    let headline = |dir: &Path| {
+        run(dir, None, &["assignment", "doctor"])
+            .lines()
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let before = headline(dir);
+    assert!(before.contains("2 assignments"), "{before}");
+    assert!(before.ends_with("0 in the outbox"), "{before}");
+    assert!(!before.contains("queued"), "{before}");
+
+    run(
+        dir,
+        Some("w1"),
+        &["assignment", "claim", "a", "--op", "cl-a"],
+    );
+    run(
+        dir,
+        Some("w1"),
+        &[
+            "assignment",
+            "outbox",
+            "queue",
+            "a",
+            "--op",
+            "q1",
+            "--action-json",
+            r#"{"kind":"evidence","payload":{"evidence_id":"e1","kind":"note","text":"offline"}}"#,
+        ],
+    );
+    let after = headline(dir);
+    assert!(after.ends_with("1 in the outbox"), "{after}");
+    // The JSON key is what it always was.
+    assert_eq!(
+        json(&mb(dir, None, &["--json", "assignment", "doctor"]))["outbox"],
+        1
+    );
+    assert!(help_text(dir, &["doctor"]).contains("It isn't a count of queued assignments"));
+}
+
+#[test]
+fn conflicts_name_the_holder_and_the_caller_apart() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    setup(dir);
+    create(dir, "held", "c1", &[]);
+    create(dir, "free", "c2", &[]);
+    run(
+        dir,
+        Some("w1"),
+        &["assignment", "claim", "held", "--op", "cl-held"],
+    );
+
+    // w2 holds nothing, and three of its attempts are refused: a stale
+    // claim on unheld work, a stale claim on held work, a duplicate claim.
+    for (id, op, extra) in [
+        ("free", "s1", &["--claim-generation", "5"][..]),
+        ("held", "s2", &["--claim-generation", "5"][..]),
+        ("held", "d1", &[][..]),
+    ] {
+        let mut args = vec!["assignment", "claim", id, "--op", op];
+        args.extend_from_slice(extra);
+        assert!(!mb(dir, Some("w2"), &args).status.success(), "{args:?}");
+    }
+
+    let listing = run(dir, None, &["assignment", "conflicts"]);
+    let line = |name: &str, needle: &str| {
+        listing
+            .lines()
+            .find(|l| l.starts_with(name) && l.contains(needle))
+            .unwrap_or_else(|| panic!("no {name} line with {needle:?}:\n{listing}"))
+            .to_owned()
+    };
+    // Unheld work has no holder, and the caller isn't named as one.
+    let free = line("stale-claim", "claim on free to hand out");
+    assert!(free.ends_with("(attempted by: reg/w2)"), "{free}");
+    assert!(!free.contains("holder:"), "{free}");
+    // Held work names its real holder and, apart from it, the caller.
+    let held = line("stale-claim", "claim on held to hand out");
+    assert!(
+        held.ends_with("(holder: reg/w1; attempted by: reg/w2)"),
+        "{held}"
+    );
+    let duplicate = line("duplicate-claim", "held is already held by reg/w1");
+    assert!(
+        duplicate.ends_with("(holder: reg/w1; attempted by: reg/w2)"),
+        "{duplicate}"
+    );
+
+    // The JSON says the same, with no holder key for unheld work.
+    let all = json(&mb(dir, None, &["--json", "assignment", "conflicts"]));
+    let of = |assignment: &str, name: &str| {
+        all.as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["assignment_id"] == assignment && c["name"] == name)
+            .unwrap_or_else(|| panic!("{name} on {assignment}: {all}"))
+            .clone()
+    };
+    let free = of("free", "stale-claim");
+    assert!(free.get("holder").is_none(), "{free}");
+    assert_eq!(free["attempted_by"], "reg/w2");
+    assert_eq!(of("held", "stale-claim")["holder"], "reg/w1");
+    assert_eq!(of("held", "duplicate-claim")["holder"], "reg/w1");
+    assert_eq!(of("held", "duplicate-claim")["attempted_by"], "reg/w2");
+
+    let help = help_text(dir, &["conflicts"]);
+    assert!(help.contains("`attempted_by`, never the holder"), "{help}");
+}

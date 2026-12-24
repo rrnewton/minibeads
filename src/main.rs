@@ -1215,15 +1215,84 @@ struct AssignmentMutationArgs {
     /// on purpose sets MB_ASSIGNMENT_INJECTED_CLOCK=1.
     #[arg(long)]
     at: Option<String>,
-    /// Claim generation the caller believes it holds, the number the claim
-    /// handed out. A stale value refuses instead of letting a superseded
-    /// session move the assignment. On `claim` itself it's the generation
-    /// the claim is about to hand out (1 for a first claim), and omitting it
-    /// takes whichever comes next.
+    /// Claim generation the caller holds, the number `claim` handed out (it
+    /// prints generation=N). A stale value refuses as stale-generation
+    /// instead of letting a superseded session move the assignment. Each
+    /// verb's own help says whether the flag is required there; this default
+    /// text is only what a verb with no override shows.
     #[arg(long = "claim-generation")]
     claim_generation: Option<u64>,
     #[command(flatten)]
     actor: AssignmentActorArgs,
+}
+
+// `--claim-generation` is one field shared by every mutating verb, but the
+// verbs disagree about it: a holder verb refuses without it, a coordinator
+// verb takes it as an optional fence, and `claim` hands the number out. The
+// shared clap field can't carry three descriptions, so each verb overrides
+// the help text with the one that matches what its door does. The fields
+// stay optional on purpose: a missing generation is a typed refusal the
+// store words and records, not a usage error that exits 2 before it runs.
+
+/// A verb only the claim's holder may use: the generation is required.
+fn generation_help_holder(arg: clap::Arg) -> clap::Arg {
+    arg.help(
+        "Required: the claim generation you hold, the number `claim` handed out (it prints generation=N). Without it the verb refuses as missing-claim-generation, and a stale value refuses as stale-generation",
+    )
+}
+
+/// `report`: the holder verbs' rule, plus what a finish does when it's missing.
+fn generation_help_report(arg: clap::Arg) -> clap::Arg {
+    arg.help(
+        "Required: the claim generation you hold, the number `claim` handed out (it prints generation=N). Without it a finish is refused (exit 75) and the refusal stays in history, and blocked and waiting refuse as missing-claim-generation; a stale value refuses as stale-generation",
+    )
+}
+
+/// A record both the holder and a coordinator may add to.
+fn generation_help_holder_or_coordinator(arg: clap::Arg) -> clap::Arg {
+    arg.help(
+        "Required from the holder: the claim generation you hold, the number `claim` handed out, or the verb refuses as missing-claim-generation. A coordinator may omit it, or pass it as a fence that refuses as stale-generation if the assignment moved",
+    )
+}
+
+/// A coordinator-only verb: the generation is an optional fence.
+fn generation_help_coordinator(arg: clap::Arg) -> clap::Arg {
+    arg.help(
+        "Optional fence for a coordinator: the claim generation you last read. The verb refuses as stale-generation if the assignment has moved since; omitting it skips the check",
+    )
+}
+
+/// `state`: holder steps need the generation, `--to released` is a coordinator's.
+fn generation_help_state(arg: clap::Arg) -> clap::Arg {
+    arg.help(
+        "Required for every target but released: the claim generation you hold, the number `claim` handed out, or the verb refuses as missing-claim-generation. `--to released` is a coordinator's, where it is an optional fence that refuses as stale-generation",
+    )
+}
+
+/// `claim`: the generation it's about to hand out, as a fence.
+fn generation_help_claim(arg: clap::Arg) -> clap::Arg {
+    arg.help(
+        "Optional fence: the generation this claim will hand out (1 for a first claim). It refuses as stale-claim if the assignment moved since you read it; omit it to take whichever comes next",
+    )
+}
+
+/// `takeover` never reads the flag; its fence is `--expected-generation`.
+fn generation_help_unread(arg: clap::Arg) -> clap::Arg {
+    arg.help("Not read by this verb: the fence is --expected-generation")
+}
+
+/// `create`: only a non-coordinator attaching a child to a parent it holds.
+fn generation_help_create(arg: clap::Arg) -> clap::Arg {
+    arg.help(
+        "Read only when --parent names a parent assignment you hold, and then required: the parent's claim generation, as for any holder verb (refuses as missing-claim-generation). A coordinator, or a create with no parent, ignores it",
+    )
+}
+
+/// `outbox queue`: the intent carries the flag to its replay.
+fn generation_help_outbox(arg: clap::Arg) -> clap::Arg {
+    arg.help(
+        "The claim generation the queued intent carries to its replay, with the same rule as the verb it queues: required for a holder's intent, an optional fence for a coordinator's",
+    )
 }
 
 /// The identity an observation carries. It holds no claim, so there's no
@@ -1375,6 +1444,7 @@ enum AssignmentCommands {
     /// naming a shared cache shouldn't make it deletable.
     ///
     /// Example: mb assignment create fix-parser --op op-1 --task-ref agent-utils-3402 --role worker --writable ext/minibeads/src --build-dir ext/minibeads/target --build-byte-bound 4294967296 --allocation scratch-fix --dep earlier
+    #[command(mut_arg("claim_generation", generation_help_create))]
     Create {
         #[command(flatten)]
         dispatch: AssignmentDispatchArgs,
@@ -1465,6 +1535,7 @@ enum AssignmentCommands {
     /// the wrong lane.
     ///
     /// Example: mb assignment backfill-decision core-worker --op bf-2 --reason 'the handoff and the slot audit agree' --evidence-ref handoffs/core-worker.md
+    #[command(mut_arg("claim_generation", generation_help_coordinator))]
     BackfillDecision {
         id: assignments::AssignmentId,
         /// What settled it (required). Later readers get a judgment they can
@@ -1502,6 +1573,7 @@ enum AssignmentCommands {
     ///
     /// Example: mb assignment claim fix-parser --op op-2 --lease-seconds 14400
     /// Example: mb assignment claim fix-parser --op op-2 --claim-generation 1
+    #[command(mut_arg("claim_generation", generation_help_claim))]
     Claim {
         id: assignments::AssignmentId,
         /// Lease length in seconds. Expiry makes the claim contestable, not free.
@@ -1511,6 +1583,7 @@ enum AssignmentCommands {
         mutation: AssignmentMutationArgs,
     },
     /// Extend your own claim at its current generation.
+    #[command(mut_arg("claim_generation", generation_help_holder))]
     Renew {
         id: assignments::AssignmentId,
         #[arg(long, default_value_t = 14_400)]
@@ -1519,7 +1592,9 @@ enum AssignmentCommands {
         mutation: AssignmentMutationArgs,
     },
     /// Release your own claim. Working, waiting, or blocked work returns to
-    /// queued; the claim generation stays up as a fence.
+    /// queued; the claim generation stays up as a fence. This isn't
+    /// `state --to released`, which is a coordinator's and ends the work.
+    #[command(mut_arg("claim_generation", generation_help_holder))]
     Release {
         id: assignments::AssignmentId,
         #[arg(long, default_value = "")]
@@ -1528,6 +1603,7 @@ enum AssignmentCommands {
         mutation: AssignmentMutationArgs,
     },
     /// Take over an expired claim at the generation you expect.
+    #[command(mut_arg("claim_generation", generation_help_unread))]
     Takeover {
         id: assignments::AssignmentId,
         /// Generation the expired claim is at (required)
@@ -1551,6 +1627,7 @@ enum AssignmentCommands {
     /// `mb assignment conflicts` names the contenders and their operations.
     ///
     /// Example: mb assignment resolve-merge fix-parser --winner-op op-2 --op op-9 --reason 'w2 kept the work'
+    #[command(mut_arg("claim_generation", generation_help_coordinator))]
     ResolveMerge {
         id: assignments::AssignmentId,
         /// Operation id of the claim that keeps the assignment (required)
@@ -1570,6 +1647,7 @@ enum AssignmentCommands {
         command: AssignmentDepCommands,
     },
     /// Add evidence. Evidence only grows; corrections supersede by pointer.
+    #[command(mut_arg("claim_generation", generation_help_holder_or_coordinator))]
     Evidence {
         id: assignments::AssignmentId,
         /// Evidence id (defaults to one derived from --op)
@@ -1590,6 +1668,7 @@ enum AssignmentCommands {
         mutation: AssignmentMutationArgs,
     },
     /// Record a deliverable under a stable id, never a commit SHA.
+    #[command(mut_arg("claim_generation", generation_help_holder_or_coordinator))]
     Deliverable {
         id: assignments::AssignmentId,
         #[arg(long, required = true)]
@@ -1605,6 +1684,7 @@ enum AssignmentCommands {
         mutation: AssignmentMutationArgs,
     },
     /// Append a head to a deliverable as work moves.
+    #[command(mut_arg("claim_generation", generation_help_holder_or_coordinator))]
     DeliverableHead {
         id: assignments::AssignmentId,
         #[arg(long, required = true)]
@@ -1618,6 +1698,7 @@ enum AssignmentCommands {
     },
     /// Link mail that lives in an inbox. Minibeads doesn't carry mail itself,
     /// so recovery replays intents without resending a linked message.
+    #[command(mut_arg("claim_generation", generation_help_holder_or_coordinator))]
     LinkMessage {
         id: assignments::AssignmentId,
         #[arg(long, required = true)]
@@ -1630,11 +1711,24 @@ enum AssignmentCommands {
         #[command(flatten)]
         mutation: AssignmentMutationArgs,
     },
-    /// Move through an intermediate state (working, ready-review, ready-gate,
-    /// landing, released). Finishing, blocking, waiting, closing, and
-    /// reopening have typed doors, so this verb refuses them by name.
+    /// Move the holder's work through a live state (working, ready-review,
+    /// ready-gate, landing), or let a coordinator set `--to released`.
+    ///
+    /// `released` is terminal and coordinator-only: the work stops there and
+    /// `close` settles it. It isn't the `release` verb, which gives back
+    /// your own claim and returns the work to queued. Finishing, blocking,
+    /// waiting, closing, abandoning, and returning to queued have their own
+    /// doors, so `--to finished`, `waiting-event`, `blocked-actor`, `closed`,
+    /// `abandoned`, and `queued` refuse and name the door. `blocked`,
+    /// `waiting`, and `reopened` aren't state names, so they fail as
+    /// argument errors (exit 2) that list the real ones.
+    #[command(mut_arg("claim_generation", generation_help_state))]
     State {
         id: assignments::AssignmentId,
+        /// State to move to: working, ready-review, ready-gate, or landing
+        /// for the holder; released for a coordinator. The other state names
+        /// (queued, waiting-event, blocked-actor, finished, closed,
+        /// abandoned) are refused with the door that sets them.
         #[arg(long, required = true)]
         to: assignments::State,
         #[arg(long, default_value = "")]
@@ -1650,6 +1744,7 @@ enum AssignmentCommands {
     ///   mb assignment report fix-parser --kind finished --op op-9 --claim-generation 1 --deliverable parser-fix --handoff-ref handoffs/fix.md --validation-ref 'cargo test' --declared-outputs-collected
     ///   mb assignment report fix-parser --kind blocked --op op-8 --claim-generation 1 --actor-needed coordinator --need 'a decision' --reachability alive
     ///   mb assignment report fix-parser --kind waiting --op op-7 --claim-generation 1 --event-id gate-1234
+    #[command(mut_arg("claim_generation", generation_help_report))]
     Report {
         id: assignments::AssignmentId,
         /// finished, blocked, or waiting
@@ -1694,6 +1789,7 @@ enum AssignmentCommands {
     },
     /// Close finished, released, or abandoned work. Only closing unblocks
     /// assignments that were waiting on it.
+    #[command(mut_arg("claim_generation", generation_help_coordinator))]
     Close {
         id: assignments::AssignmentId,
         #[arg(long, default_value = "")]
@@ -1702,6 +1798,7 @@ enum AssignmentCommands {
         mutation: AssignmentMutationArgs,
     },
     /// Reopen terminal work in a new epoch, over the same evidence.
+    #[command(mut_arg("claim_generation", generation_help_coordinator))]
     Reopen {
         id: assignments::AssignmentId,
         #[arg(long, default_value = "")]
@@ -1710,6 +1807,7 @@ enum AssignmentCommands {
         mutation: AssignmentMutationArgs,
     },
     /// Abandon live work, keeping its history.
+    #[command(mut_arg("claim_generation", generation_help_coordinator))]
     Abandon {
         id: assignments::AssignmentId,
         #[arg(long, default_value = "")]
@@ -1751,6 +1849,7 @@ enum AssignmentCommands {
     /// dispatch started with.
     ///
     /// Example: mb assignment amend fix-parser --op op-9 --reason 'the version bump has to update the lockfile' --add-prefix ext/minibeads/Cargo.toml --add-prefix ext/minibeads/Cargo.lock
+    #[command(mut_arg("claim_generation", generation_help_coordinator))]
     Amend {
         id: assignments::AssignmentId,
         /// Prefix to add to the writable set (repeatable). A plain relative
@@ -1789,6 +1888,7 @@ enum AssignmentCommands {
     /// zero bytes with a note.
     ///
     /// Example: mb assignment check-writable fix-parser --op op-5 --claim-generation 1 --root . src/parser.rs tests/parser.rs
+    #[command(mut_arg("claim_generation", generation_help_holder))]
     CheckWritable {
         id: assignments::AssignmentId,
         /// Paths to check (or use --paths-file)
@@ -1814,6 +1914,7 @@ enum AssignmentCommands {
     /// Remove own prototype scratch allocations and build directories this
     /// store prepared, rechecking the plan first. Unknown, unsure, shared,
     /// and pinned data is kept and reported.
+    #[command(mut_arg("claim_generation", generation_help_coordinator))]
     Recycle {
         id: assignments::AssignmentId,
         /// Plan hash from recycle-plan; a changed plan refuses
@@ -1897,11 +1998,22 @@ enum AssignmentCommands {
     /// Store health: counts, named conflicts, and the limits worth knowing.
     /// Exits 3 when live trouble needs a person; historical refused claims
     /// stay listed without failing the check.
+    ///
+    /// The last count is the outbox, the offline intents waiting for
+    /// `outbox flush` (unreadable outbox files included), the JSON key
+    /// `outbox`. It isn't a count of queued assignments; `counters` has
+    /// the assignments in each state.
     Doctor {
         #[arg(long)]
         at: Option<String>,
     },
-    /// Every named conflict, with a holder where one exists.
+    /// Every named conflict, with the lane to ask where one exists.
+    ///
+    /// For a refused claim, takeover, or replayed offline intent the holder is
+    /// the claim's real holder, and none for unheld work. Who made the
+    /// refused attempt is `attempted_by`, never the holder. For a journal
+    /// problem the holder is the lane to settle it with, usually whoever
+    /// wrote the offending event.
     Conflicts {
         #[arg(long)]
         at: Option<String>,
@@ -2023,6 +2135,7 @@ enum AssignmentObserveCommands {
 #[derive(Subcommand)]
 enum AssignmentDepCommands {
     /// Add a blocker. A cycle refuses, because edge admission is serialized on one machine; two machines that each admit one edge can still close a cycle after a merge, and `remove` ends that.
+    #[command(mut_arg("claim_generation", generation_help_coordinator))]
     Add {
         id: assignments::AssignmentId,
         blocker: assignments::AssignmentId,
@@ -2030,6 +2143,7 @@ enum AssignmentDepCommands {
         mutation: AssignmentMutationArgs,
     },
     /// Remove a blocker. Removing an absent edge writes nothing. This is how a coordinator ends a dependency cycle a merge brought in: doctor names the cycle and its edges, nothing in it is ready or claimable meanwhile, and removing exactly one edge ends it. Settle it on one machine and merge before another coordinator looks.
+    #[command(mut_arg("claim_generation", generation_help_coordinator))]
     Remove {
         id: assignments::AssignmentId,
         blocker: assignments::AssignmentId,
@@ -2047,6 +2161,7 @@ enum AssignmentOutboxCommands {
     /// Kinds: evidence, deliverable, deliverable-head, message, state,
     /// dependency-added, dependency-removed, report-finished, report-blocked,
     /// report-waiting. A claim is refused by name.
+    #[command(mut_arg("claim_generation", generation_help_outbox))]
     Queue {
         id: assignments::AssignmentId,
         #[arg(long, required = true)]
@@ -3452,8 +3567,11 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
             if json {
                 print_assignment_json(&report)?;
             } else {
+                // "queued" is also an assignment state, and a store can hold
+                // seven queued assignments with an empty outbox, so this
+                // count says which queue it is.
                 println!(
-                    "partition {}: {} assignments, {} events, {} observations, {} queued",
+                    "partition {}: {} assignments, {} events, {} observations, {} in the outbox",
                     report.partition,
                     report.assignments,
                     report.events,
@@ -3489,15 +3607,26 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                 print_assignment_json(&conflicts)
             } else {
                 for conflict in &conflicts {
+                    let who: Vec<String> = conflict
+                        .holder
+                        .iter()
+                        .map(|h| format!("holder: {h}"))
+                        .chain(
+                            conflict
+                                .attempted_by
+                                .iter()
+                                .map(|a| format!("attempted by: {a}")),
+                        )
+                        .collect();
                     println!(
                         "{}: {}{}",
                         conflict.name,
                         assignments::one_line(&conflict.detail),
-                        conflict
-                            .holder
-                            .as_ref()
-                            .map(|h| format!(" (holder: {h})"))
-                            .unwrap_or_default()
+                        if who.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", who.join("; "))
+                        }
                     );
                 }
                 if conflicts.is_empty() {
