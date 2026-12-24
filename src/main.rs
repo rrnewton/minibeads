@@ -1210,6 +1210,9 @@ struct AssignmentMutationArgs {
     op: String,
     /// Clock reading as RFC 3339, for example 2026-12-23T12:00:00Z.
     /// Defaults to now. It's for people and leases; the fold never orders by it.
+    /// It must sit within five minutes of this machine's clock, because lease
+    /// expiry and the counters read it; a fixture or drill that models time
+    /// on purpose sets MB_ASSIGNMENT_INJECTED_CLOCK=1.
     #[arg(long)]
     at: Option<String>,
     /// Claim generation the caller believes it holds, the number the claim
@@ -1232,7 +1235,10 @@ struct AssignmentObservationArgs {
     #[arg(long, required = true)]
     op: String,
     /// Recording clock as RFC 3339 (defaults to now). A capacity sample's
-    /// instant is this clock; there's no second field claiming another.
+    /// instant is this clock; there's no second field claiming another. Held
+    /// within five minutes of this machine's clock unless
+    /// MB_ASSIGNMENT_INJECTED_CLOCK=1; --occurred-at is how an earlier
+    /// moment is recorded.
     #[arg(long)]
     at: Option<String>,
     /// Earlier observation of the same kind this one corrects. The mistake
@@ -1352,7 +1358,8 @@ enum AssignmentCommands {
         /// a later merge keeps the original creation facts)
         #[arg(long)]
         op: Option<String>,
-        /// Clock reading (RFC 3339; defaults to now)
+        /// Clock reading (RFC 3339; defaults to now). Held within five minutes
+        /// of this machine's clock unless MB_ASSIGNMENT_INJECTED_CLOCK=1.
         #[arg(long)]
         at: Option<String>,
     },
@@ -1439,6 +1446,8 @@ enum AssignmentCommands {
         op: String,
         /// Clock reading as RFC 3339 (defaults to now). It's for people; the
         /// fold never orders by it, and it doesn't claim the work started now.
+        /// Held within five minutes of this machine's clock unless
+        /// MB_ASSIGNMENT_INJECTED_CLOCK=1.
         #[arg(long)]
         at: Option<String>,
         #[command(flatten)]
@@ -1810,7 +1819,8 @@ enum AssignmentCommands {
         /// changes. A rerun after an interruption reuses it.
         #[arg(long, required = true)]
         op: String,
-        /// Clock reading as RFC 3339 (defaults to now)
+        /// Clock reading as RFC 3339 (defaults to now). Held within five
+        /// minutes of this machine's clock unless MB_ASSIGNMENT_INJECTED_CLOCK=1.
         #[arg(long)]
         at: Option<String>,
         #[command(flatten)]
@@ -1998,6 +2008,9 @@ enum AssignmentOutboxCommands {
     Flush,
 }
 
+/// A reader's `--at`: the instant counters, doctor, and conflicts judge as
+/// "now". It records nothing, so "as of last Tuesday" is a fair question and
+/// it stays unbounded; every verb that writes `--at` down uses `recorded_at`.
 fn assignment_timestamp(value: &Option<String>) -> Result<assignments::Timestamp> {
     match value {
         Some(text) => Ok(assignments::Timestamp::parse(text)?),
@@ -2029,48 +2042,107 @@ fn assignment_actor(args: &AssignmentActorArgs) -> Result<assignments::Actor> {
     Ok(actor)
 }
 
-fn assignment_mutation(args: &AssignmentMutationArgs) -> Result<assignments::Mutation> {
+/// How far `--at` may sit from the machine clock. Expiry is judged against
+/// a lease verb's time, so one stray `--at 2099-01-01` took a live four-hour
+/// lease on the first try and a claim dated 1970 was born expired. Every
+/// other verb writes the same `--at` into the journal as when it happened, and
+/// the counters bucket by it, so one stray date moved a report out of the
+/// window it belonged to (or into a window it didn't) with no one lapsing a
+/// lease to explain it.
+const AT_CLOCK_BOUND_SECONDS: i64 = 300;
+/// Set to anything non-empty to lift the bound, which is what fixtures,
+/// drills, and replays that model time on purpose do.
+const AT_CLOCK_OVERRIDE_ENV: &str = "MB_ASSIGNMENT_INJECTED_CLOCK";
+
+/// What a caller's `--at` is about to be used for, which decides what the
+/// refusal tells them. The bound is the same for both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AtUse {
+    /// claim, renew, takeover: lease expiry is judged against it.
+    Lease,
+    /// Every other verb that writes it down as when something happened.
+    Record,
+}
+
+impl AtUse {
+    fn consequence(self) -> &'static str {
+        match self {
+            AtUse::Lease => "a claim, renewal, or takeover judges lease expiry against it",
+            AtUse::Record => {
+                "the journal records it as when this happened and the counters bucket by it"
+            }
+        }
+    }
+}
+
+/// Whether time is being modelled on purpose, read once from the environment.
+fn at_clock_bound_lifted() -> bool {
+    env::var_os(AT_CLOCK_OVERRIDE_ENV).is_some_and(|v| !v.is_empty())
+}
+
+/// A caller's `--at` for a verb that records it, held to `now` unless the
+/// bound is lifted. `now` and `lifted` are arguments so a test can put both
+/// anywhere without touching the machine clock or the process environment.
+/// An absent `--at` is the machine clock and needs no check.
+fn bounded_at(
+    value: &Option<String>,
+    now: assignments::Timestamp,
+    lifted: bool,
+    use_: AtUse,
+) -> Result<assignments::Timestamp> {
+    let Some(text) = value else {
+        return Ok(now);
+    };
+    let given = assignments::Timestamp::parse(text)?;
+    if !lifted {
+        let gap = now.seconds_until(given).abs();
+        anyhow::ensure!(
+            gap <= AT_CLOCK_BOUND_SECONDS,
+            "at-outside-clock-bound: --at {text} is {gap} seconds from this machine's clock, and {}; omit --at to use the machine clock, or set {AT_CLOCK_OVERRIDE_ENV}=1 when time is being modelled on purpose",
+            use_.consequence()
+        );
+    }
+    Ok(given)
+}
+
+/// `--at` for a verb that records it, against the machine clock.
+fn recorded_at(value: &Option<String>, use_: AtUse) -> Result<assignments::Timestamp> {
+    bounded_at(
+        value,
+        assignments::Timestamp::now(),
+        at_clock_bound_lifted(),
+        use_,
+    )
+}
+
+fn assignment_mutation_for(
+    args: &AssignmentMutationArgs,
+    use_: AtUse,
+) -> Result<assignments::Mutation> {
     let mut mutation = assignments::Mutation::new(
         assignments::OpId::parse(&args.op)?,
         assignment_actor(&args.actor)?,
-        assignment_timestamp(&args.at)?,
+        recorded_at(&args.at, use_)?,
     );
     mutation.expected_claim_generation = args.claim_generation.map(assignments::ClaimGeneration);
     Ok(mutation)
 }
 
-/// How far `--at` may sit from the machine clock on the verbs that decide
-/// who holds work. Expiry is judged against the mutation's time, so one
-/// stray `--at 2099-01-01` took a live four-hour lease on the first try and
-/// a claim dated 1970 was born expired; those are exactly what only a real
-/// lease lapse is supposed to allow.
-const LEASE_CLOCK_BOUND_SECONDS: i64 = 300;
-/// Set to anything non-empty to lift the bound, which is what fixtures,
-/// drills, and replays that model time on purpose do.
-const LEASE_CLOCK_OVERRIDE_ENV: &str = "MB_ASSIGNMENT_INJECTED_CLOCK";
+/// The mutation for every holder and coordinator verb but the lease three.
+fn assignment_mutation(args: &AssignmentMutationArgs) -> Result<assignments::Mutation> {
+    assignment_mutation_for(args, AtUse::Record)
+}
 
-/// The mutation for claim, renew, and takeover: `assignment_mutation` with
-/// `--at` held to the machine clock.
+/// The mutation for claim, renew, and takeover.
 fn assignment_lease_mutation(args: &AssignmentMutationArgs) -> Result<assignments::Mutation> {
-    let mutation = assignment_mutation(args)?;
-    if args.at.is_some() && env::var_os(LEASE_CLOCK_OVERRIDE_ENV).is_none_or(|v| v.is_empty()) {
-        let now = assignments::Timestamp::now().unix_seconds();
-        let given = mutation.at.unix_seconds();
-        anyhow::ensure!(
-            (given - now).abs() <= LEASE_CLOCK_BOUND_SECONDS,
-            "at-outside-clock-bound: --at {} is {} seconds from this machine's clock, and a claim, renewal, or takeover judges lease expiry against it; omit --at to use the machine clock, or set {LEASE_CLOCK_OVERRIDE_ENV}=1 when time is being modelled on purpose",
-            args.at.as_deref().unwrap_or_default(),
-            (given - now).abs()
-        );
-    }
-    Ok(mutation)
+    assignment_mutation_for(args, AtUse::Lease)
 }
 
 fn assignment_observation(args: &AssignmentObservationArgs) -> Result<assignments::Mutation> {
     Ok(assignments::Mutation::new(
         assignments::OpId::parse(&args.op)?,
         assignment_actor(&args.actor)?,
-        assignment_timestamp(&args.at)?,
+        recorded_at(&args.at, AtUse::Record)?,
     ))
 }
 
@@ -2409,7 +2481,7 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
             }
             let outcome = store.init(InitRequest {
                 partition: PartitionId::parse(&partition)?,
-                at: assignment_timestamp(&at)?,
+                at: recorded_at(&at, AtUse::Record)?,
                 op_id: op.map(|op| OpId::parse(&op)).transpose()?,
                 scratch_root,
                 lane_exemptions: exemptions,
@@ -2478,7 +2550,7 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
             let m = Mutation::new(
                 OpId::parse(&op)?,
                 assignment_actor(&actor)?,
-                assignment_timestamp(&at)?,
+                recorded_at(&at, AtUse::Record)?,
             );
             let (id, facts) = assignment_dispatch_facts(&store, dispatch)?;
             let view = store.backfill(
@@ -3078,7 +3150,7 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
             let mutation = assignments::Mutation::new(
                 assignments::OpId::parse(&op)?,
                 assignment_actor(&actor)?,
-                assignment_timestamp(&at)?,
+                recorded_at(&at, AtUse::Record)?,
             );
             let report = store.redact(&mutation, &events, apply, assert_unpublished)?;
             if json {
@@ -6369,5 +6441,106 @@ mod body_input_tests {
         );
         // No pointer at all isn't a dangling pointer, so it earns no note.
         assert_eq!(assignment_task_ref_label(None, false), None);
+    }
+
+    /// The machine clock is an argument to `bounded_at`, so these tests put
+    /// it where they like and never read a real one.
+    fn at_clock() -> assignments::Timestamp {
+        assignments::Timestamp::parse("2026-12-24T12:00:00Z").unwrap()
+    }
+
+    fn at_flag(text: &str) -> Option<String> {
+        Some(text.to_owned())
+    }
+
+    #[test]
+    fn an_absent_at_is_the_machine_clock_for_every_use() {
+        for use_ in [AtUse::Lease, AtUse::Record] {
+            assert_eq!(
+                bounded_at(&None, at_clock(), false, use_).unwrap(),
+                at_clock()
+            );
+        }
+    }
+
+    #[test]
+    fn at_is_held_to_the_bound_on_both_sides_and_the_edge_is_inside() {
+        for use_ in [AtUse::Lease, AtUse::Record] {
+            for inside in [
+                "2026-12-24T12:00:00Z",
+                "2026-12-24T12:05:00Z",
+                "2026-12-24T11:55:00Z",
+                // The same instant written in another zone.
+                "2026-12-24T07:04:00-05:00",
+            ] {
+                let given = bounded_at(&at_flag(inside), at_clock(), false, use_).unwrap();
+                assert_eq!(
+                    given,
+                    assignments::Timestamp::parse(inside).unwrap(),
+                    "{inside}"
+                );
+            }
+            for outside in [
+                "2026-12-24T12:05:01Z",
+                "2026-12-24T11:54:59Z",
+                "2099-01-01T00:00:00Z",
+                "1970-01-01T00:00:00Z",
+                // A stray date a day off is the skew the counters would show.
+                "2026-12-23T12:00:00Z",
+            ] {
+                let refused = bounded_at(&at_flag(outside), at_clock(), false, use_)
+                    .expect_err(outside)
+                    .to_string();
+                assert!(refused.starts_with("at-outside-clock-bound:"), "{refused}");
+                assert!(refused.contains(outside), "{refused}");
+                assert!(
+                    refused.contains("MB_ASSIGNMENT_INJECTED_CLOCK"),
+                    "{refused}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_refusal_names_what_the_time_is_used_for() {
+        let stray = at_flag("2099-01-01T00:00:00Z");
+        let lease = bounded_at(&stray, at_clock(), false, AtUse::Lease)
+            .unwrap_err()
+            .to_string();
+        let record = bounded_at(&stray, at_clock(), false, AtUse::Record)
+            .unwrap_err()
+            .to_string();
+        assert!(lease.contains("lease expiry"), "{lease}");
+        assert!(!record.contains("lease expiry"), "{record}");
+        assert!(record.contains("counters bucket by it"), "{record}");
+        // The gap is in the message so a caller sees how far off the date was.
+        let a_day_ahead = bounded_at(
+            &at_flag("2026-12-25T12:00:00Z"),
+            at_clock(),
+            false,
+            AtUse::Record,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            a_day_ahead.contains("is 86400 seconds from"),
+            "{a_day_ahead}"
+        );
+    }
+
+    #[test]
+    fn a_lifted_bound_takes_any_date_and_still_refuses_one_that_is_not_a_date() {
+        for use_ in [AtUse::Lease, AtUse::Record] {
+            for modelled in ["1970-01-01T00:00:00Z", "2099-01-01T00:00:00Z"] {
+                assert_eq!(
+                    bounded_at(&at_flag(modelled), at_clock(), true, use_).unwrap(),
+                    assignments::Timestamp::parse(modelled).unwrap()
+                );
+            }
+            let garbled = bounded_at(&at_flag("yesterday"), at_clock(), true, use_)
+                .unwrap_err()
+                .to_string();
+            assert!(garbled.contains("invalid timestamp"), "{garbled}");
+        }
     }
 }

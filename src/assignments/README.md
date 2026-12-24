@@ -607,10 +607,22 @@ someone's lease no longer grows the journal and the lock hold time with it. A
 renewal extends and never shortens a lease: a heartbeat asking for less than
 the lease already running returns the claim as it stands and writes nothing,
 and giving a lease up early is `release`. Zero-second leases are refused.
-`claim`, `renew`, and `takeover` hold `--at` within five minutes of the machine
-clock, because lease expiry is judged against it and one stray date used to take
-a live lease or hand out a born-expired one; time modelled on purpose (fixtures,
-drills, replays) sets `MB_ASSIGNMENT_INJECTED_CLOCK=1`. Operation ids are one
+Every verb that writes a caller's `--at` down holds it within five minutes of
+the machine clock, and refuses with `at-outside-clock-bound` before it touches
+the store, so the operation id isn't spent. For `claim`, `renew`, and `takeover`
+that's because lease expiry is judged against it and one stray date used to take
+a live lease or hand out a born-expired one. For the rest (release, report,
+close, dependencies, deliverables, evidence, create, backfill, redact, init, and
+the observation verbs) it's because the journal records it as when the thing
+happened and the counters bucket by it, so one stray date moved a record into
+the wrong window. The check is one function with the clock passed in
+(`bounded_at` in `main.rs`), tested against a fixed instant. Time modelled on
+purpose (fixtures, drills, replays) sets `MB_ASSIGNMENT_INJECTED_CLOCK=1`, which
+lifts it everywhere at once. Readers (`counters`, `doctor`, `conflicts`) record
+nothing, so their `--at` is unbounded ("as of last Tuesday" is a fair question),
+and `observe --occurred-at` is still how an earlier moment is recorded. A queued
+intent keeps the `--at` it was queued with; the bound is checked when it's
+queued, not when it's flushed. Operation ids are one
 namespace across the journal, the observations, and the outbox: queueing under
 an id the journal spent is refused, and a direct mutation under an id the outbox
 holds is refused.

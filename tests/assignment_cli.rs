@@ -1897,6 +1897,161 @@ fn lease_verbs_hold_at_to_the_machine_clock_and_refuse_zero_leases() {
 }
 
 #[test]
+fn every_verb_that_records_at_holds_it_to_the_machine_clock() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    setup(dir);
+    create(dir, "a", "c1", &[]);
+    run(
+        dir,
+        Some("w1"),
+        &[
+            "assignment",
+            "claim",
+            "a",
+            "--op",
+            "k1",
+            "--lease-seconds",
+            "3600",
+        ],
+    );
+    let unbounded = |lane: &str, args: &[&str]| {
+        let mut command = mb_command(dir, Some(lane), args);
+        command.env_remove("MB_ASSIGNMENT_INJECTED_CLOCK");
+        command.output().unwrap()
+    };
+    let journal = || {
+        json(&mb(
+            dir,
+            None,
+            &["--json", "assignment", "show", "a", "--events"],
+        ))["events"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let before = journal();
+
+    // A holder verb, a coordinator verb, and an observation all write `--at`
+    // down as when they happened, and the counters bucket by it. A stray date
+    // is refused before anything is written, whichever way it strays.
+    let stray_release = [
+        "assignment",
+        "release",
+        "a",
+        "--op",
+        "r-stray",
+        "--claim-generation",
+        "1",
+        "--at",
+        "2099-01-01T00:00:00Z",
+    ];
+    let stray_create = [
+        "assignment",
+        "create",
+        "b",
+        "--op",
+        "c-stray",
+        "--at",
+        "1970-01-01T00:00:00Z",
+    ];
+    let stray_observation = [
+        "assignment",
+        "observe",
+        "capacity",
+        "--op",
+        "s-stray",
+        "--idle-partition",
+        "other",
+        "--idle-lanes",
+        "3",
+        "--source",
+        "roster-command",
+        "--at",
+        "2099-01-01T00:00:00Z",
+    ];
+    for (lane, args) in [
+        ("w1", &stray_release[..]),
+        ("coord", &stray_create[..]),
+        ("coord", &stray_observation[..]),
+    ] {
+        let refused = unbounded(lane, args);
+        assert!(!refused.status.success(), "{args:?}: {}", text(&refused));
+        let message = text(&refused);
+        assert!(message.contains("at-outside-clock-bound"), "{message}");
+        assert!(message.contains("counters bucket by it"), "{message}");
+        assert!(!message.contains("lease expiry"), "{message}");
+    }
+    assert_eq!(journal(), before, "a refused stray date wrote nothing");
+    assert!(!mb(dir, None, &["assignment", "show", "b"]).status.success());
+    assert!(
+        !run(dir, None, &["assignment", "observe", "list"]).contains("s-stray"),
+        "the stray observation wasn't recorded"
+    );
+
+    // The refusal came before the store, so the operation id isn't spent: the
+    // same release without the stray date goes through on that id.
+    let released = unbounded(
+        "w1",
+        &[
+            "assignment",
+            "release",
+            "a",
+            "--op",
+            "r-stray",
+            "--claim-generation",
+            "1",
+        ],
+    );
+    assert!(released.status.success(), "{}", text(&released));
+    // A date near the machine clock is still welcome, so a script that read
+    // the clock a moment ago isn't turned away.
+    let near = (chrono::Utc::now() - chrono::Duration::seconds(30)).to_rfc3339();
+    let reclaimed = unbounded(
+        "w1",
+        &[
+            "assignment",
+            "claim",
+            "a",
+            "--op",
+            "k2",
+            "--lease-seconds",
+            "3600",
+            "--at",
+            &near,
+        ],
+    );
+    assert!(reclaimed.status.success(), "{}", text(&reclaimed));
+    let near_release = unbounded(
+        "w1",
+        &[
+            "assignment",
+            "release",
+            "a",
+            "--op",
+            "r-near",
+            "--claim-generation",
+            "2",
+            "--at",
+            &near,
+        ],
+    );
+    assert!(near_release.status.success(), "{}", text(&near_release));
+
+    // Time modelled on purpose lifts it for all of them, which is what the
+    // fixtures and drills set, and a reader's `--at` records nothing, so it
+    // was never bounded.
+    run(dir, Some("coord"), &stray_create);
+    for verb in ["counters", "doctor", "conflicts"] {
+        let read = unbounded(
+            "coord",
+            &["assignment", verb, "--at", "2099-01-01T00:00:00Z"],
+        );
+        assert!(read.status.success(), "{verb}: {}", text(&read));
+    }
+}
+
+#[test]
 fn a_lock_wait_that_elapses_exits_69_and_names_the_retry() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
