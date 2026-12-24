@@ -136,6 +136,20 @@ that one, when a 1 TiB sparse file among honest work made a plan read zeros for
 over six minutes before it reached the FIFO that would have kept the tree
 anyway.
 
+That budget belongs to the section, not to a tree. One recycle spends a single
+budget of a million entries and 2 GiB of hashed content across every allocation
+and build tree its assignment declares (`walk.rs`), in declared order, and a
+tree that arrives after it ran out is kept by name even if it is small, because
+an assignment could otherwise declare its way to any hold time it liked. A
+build tree is listed twice, to catch growth during its own measurement, and
+spends twice its size. Three sections run under that budget, each with a fresh
+one: the recycle plan, the recheck inside executing a recycle (which reads only
+what the plan chose to remove, so it can't run out on a tree the plan covered),
+and the finish door's measurement of the declared build trees. Removal has no
+budget of its own because only a tree a walk covered within its budget is ever
+removed. A tree too big for the budget alone stays kept for good; the budget is
+a bound on the hold, not a promise that every tree recycles.
+
 Assignment commands never run core transaction recovery. A pending core
 journal refuses reads and mutations alike by name, which is what keeps
 `--readonly` honest and human issues untouched; a core command recovers it.
@@ -422,15 +436,34 @@ older binary that creates the file and writes its PID a moment later, and are
 reclaimed after it, including one dated in the future by a stepped clock.
 
 The wait is measured in elapsed time, including the time its own attempts
-take, and the default is two minutes: past the longest bounded section any
-caller runs under the lock (a recycle walks each allocation twice, each walk
-bounded at 2 GiB of hashed content, and the finish door walks declared build
-trees), so a timeout means a holder is hung, not that a coordinator asked for
-a plan. `MB_LOCK_WAIT_MS` replaces it for one process. The read-only recycle
-plan takes only its snapshot under the lock and walks outside it. A wait that
-elapses exits 69, a status of its own, because nothing was written and the same
-operation id is safe to retry; every other failure keeps exit 1. A hard error,
-such as a permission problem, reports at once instead of waiting out the budget.
+take, and the default is two minutes. It is sized from the walk budget above:
+a recycle makes two budgeted walks and then removes only what they covered, so
+at the bound it holds the lock for about
+
+- 2 walks and a removal, at most 3 million entry operations at about 20
+  microseconds each: 60 seconds, and
+- 2 walks of up to 2 GiB of hashed content at 100 MiB/s, a cold disk: 41 seconds,
+
+which is about 100 seconds, and 120 is that with a margin. Those rates are
+rounded up from a measurement (2026-12-23_#255(b2bd698), debug build, load 37 of
+316 threads): an allocation of 30,000 entries plus a build tree of 30,000
+entries took 0.84 seconds to plan read-only and 2.81 seconds to recycle, about
+9 microseconds an entry visit and 18 an entry removed. The test
+`assignment_sections_fit_inside_the_lock_wait` holds the arithmetic to the
+constants, so raising a budget without raising the wait fails it.
+
+A timeout is therefore not proof of a hung holder. A recycle at the bound on a
+disk slower than those rates can outlast the wait while doing exactly what it
+should, and a person reading exit 69 should look at who holds the lock before
+removing it (the error names the holder). What the budget buys is that the
+answer is bounded, where before it depended on how many trees the work declared;
+exit 69 is the expected answer to a read that arrives behind a large recycle,
+and it is safe to retry. `MB_LOCK_WAIT_MS` replaces the default for one process.
+The read-only recycle plan takes only its snapshot under the lock and walks
+outside it. A wait that elapses exits 69, a status of its own, because nothing
+was written and the same operation id is safe to retry; every other failure
+keeps exit 1. A hard error, such as a permission problem, reports at once
+instead of waiting out the budget.
 
 Limits, stated plainly:
 
@@ -438,18 +471,34 @@ Limits, stated plainly:
   it. A lock written by a build with identity records its namespace, and a
   contender in a different one judges that holder as held rather than guessing
   from a number that may name nothing there, so the cold reviewer's reproduction
-  (a contender under `unshare -p` taking a live holder's lock) now exits 69. The
-  price is that a holder that crashes in another namespace keeps the lock until
-  a person removes the file. A lock without identity, from an older `mb`, can
-  still be misjudged by a contender in a different namespace. Nothing here
-  claims more than that.
+  (a contender under `unshare -p` taking a live holder's lock) now exits 69. A
+  contender that can't read its own namespace at all (a sandbox that masks
+  `/proc`) can't tell whether the number means anything where it stands, so it
+  judges a holder whose lock recorded a namespace as held too: unknown fails
+  closed. The price is that a holder that crashes in another namespace, or one
+  that an examiner can't place, keeps the lock until a person removes the file.
+  Identity protects a lock only from contenders new enough to read it: an older
+  `mb` in another namespace takes the bare PID line it was written to parse,
+  `kill`s that number where it stands, and can reclaim a live new holder's lock,
+  and no lock format can teach it otherwise. A lock without identity, from an
+  older `mb`, can likewise be misjudged by a contender in a different
+  namespace. Nothing here claims more than that.
 - **The lock covers one filesystem view.** It needs hard links and `flock`; a
   filesystem without them is outside what was tested. Git operations during a
   mutation aren't excluded by it.
 - **Drop** checks the lock's content and inode and then removes by path, so a
   replacement between the check and the removal still loses its lock.
-- **A lock timeout under a very long hold is a hung holder, not a wedged
-  file.** Nothing removes a live holder's lock, on purpose.
+- **A lock timeout can mean honest long work.** The sections that hold the lock
+  longest are budgeted, so the longest hold is bounded, but the bound is priced
+  at stated rates and a slower disk can exceed it. Exit 69 says the store was
+  busy and nothing was written, not that the holder is hung. Nothing removes a
+  live holder's lock, on purpose.
+- **A recycle killed inside its removal can leave an allocation only a person
+  can clear.** If the deletion takes the marker before the kill lands, the retry
+  finds a tree it can't prove it owns and keeps it by name, exiting 3 with
+  nothing recorded; a partial delete that keeps the marker recycles cleanly. It
+  is safe (unsure data is kept and named). The drill stages the crash after the
+  directory is gone, not the one inside `remove_dir_all`.
 
 Refused claims are journaled, but a lane refused for the same reason by the
 same claim is one fact however often it asks, so a retry loop waiting out

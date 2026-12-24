@@ -32,6 +32,7 @@ mod redact;
 mod store;
 #[cfg(test)]
 mod tests;
+mod walk;
 
 pub use fold::{
     fold_events, ready_ids, AssignmentView, BackfillVerification, Conflict, ConflictCategory,

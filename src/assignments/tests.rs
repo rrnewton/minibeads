@@ -2,6 +2,7 @@
 //! must-fix regression tests.
 //! Every clock reading is injected, so nothing here can flake on a hot machine.
 
+use super::walk::{WalkBudget, WalkLimits};
 use super::*;
 use crate::storage::{IssueStorageLayout, Storage};
 use crate::types::IssueType;
@@ -6382,14 +6383,20 @@ fn a_tree_that_grows_during_the_walk_fails_the_check() {
     for grow in [0, 1] {
         let mut seen = std::collections::BTreeSet::new();
         let work = f.work_root();
-        let walk =
-            super::build::walk_build_directory_between(&root, "target", &mut seen, &mut || {
+        let mut budget = WalkBudget::new(WalkLimits::SECTION);
+        let walk = super::build::walk_build_directory_between(
+            &root,
+            "target",
+            &mut seen,
+            &mut budget,
+            &mut || {
                 if grow == 0 {
                     fs::write(work.join("target/added.bin"), vec![7u8; 50_000]).unwrap();
                 } else {
                     fs::write(work.join("target/settled.bin"), vec![7u8; 90_000]).unwrap();
                 }
-            });
+            },
+        );
         assert!(
             walk.problems
                 .iter()
@@ -6402,13 +6409,14 @@ fn a_tree_that_grows_during_the_walk_fails_the_check() {
     // The settled tree measures cleanly, and a hand-written absolute
     // declaration never measures outside the worktree.
     let mut seen = std::collections::BTreeSet::new();
+    let mut budget = WalkBudget::new(WalkLimits::SECTION);
     assert!(
-        super::build::walk_build_directory(&root, "target", &mut seen)
+        super::build::walk_build_directory(&root, "target", &mut seen, &mut budget)
             .problems
             .is_empty()
     );
     let mut seen = std::collections::BTreeSet::new();
-    let outside = super::build::walk_build_directory(&root, "/etc", &mut seen);
+    let outside = super::build::walk_build_directory(&root, "/etc", &mut seen, &mut budget);
     assert!(!outside.problems.is_empty());
     assert_eq!(outside.measurement.allocated_bytes, 0);
 }
@@ -9845,4 +9853,207 @@ fn r4_op_ids_are_one_namespace_across_the_journal_and_the_outbox() {
         "o2",
     );
     assert!(f.store.outbox_list().unwrap().is_empty());
+}
+
+/// The recycle section's walk budget, shared across everything one recycle
+/// reads (`super::walk`). Every tree below fits the budget by itself, which
+/// is the case a per-tree bound passed; together they don't.
+impl Fixture {
+    fn with_walk_limits(mut self, limits: WalkLimits) -> Self {
+        self.store = AssignmentStore::new(self.beads.clone()).with_walk_limits(limits);
+        self
+    }
+    /// An assignment that is finished, collected, and closed, with
+    /// `files` plain files written into every allocation and build tree it
+    /// declared, ready for a recycle plan.
+    fn recyclable(&self, name: &str, allocations: &[&str], trees: &[&str], files: usize) {
+        self.dispatch_with(name, |facts| {
+            facts.allocations = allocations
+                .iter()
+                .map(|a| AllocationId::parse(a).unwrap())
+                .collect();
+            if !trees.is_empty() {
+                facts.build_output = Some(BuildOutput {
+                    directories: trees.iter().map(|t| BuildDirectory::new(*t)).collect(),
+                    byte_bound: 64 * 1024 * 1024,
+                    extra: Default::default(),
+                });
+            }
+        });
+        self.claim_worker(name);
+        for allocation in allocations {
+            for n in 0..files {
+                let path = self.scratch.join(allocation).join(format!("out-{n}.txt"));
+                fs::write(path, format!("{allocation} {n}\n").repeat(40)).unwrap();
+            }
+        }
+        for tree in trees {
+            for n in 0..files {
+                self.write_work(&format!("{tree}/out-{n}.o"), "object");
+            }
+        }
+        if !trees.is_empty() {
+            assert!(self.check(worker(), name, 25, &[]).passed);
+        }
+        let outcome = self.finish_build(name);
+        assert!(outcome.accepted, "{}", outcome.projection);
+        self.close(name);
+    }
+}
+
+#[test]
+fn one_recycle_spends_one_content_budget_across_its_allocations() {
+    let f = Fixture::new();
+    f.recyclable("a", &["s-1", "s-2", "s-3"], &[], 1);
+    let marker = fs::metadata(f.scratch.join("s-1/.mb-assignment-allocation.json"))
+        .unwrap()
+        .len();
+    let one = marker + fs::metadata(f.scratch.join("s-1/out-0.txt")).unwrap().len();
+    // Room for two allocations and a little over: each is far inside the
+    // budget alone, which is all the old per-allocation bound asked.
+    let f = f.with_walk_limits(WalkLimits {
+        entries: 10_000,
+        content_bytes: 2 * one + one / 2,
+    });
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    let actions: Vec<&str> = plan.entries.iter().map(|e| e.action.as_str()).collect();
+    assert_eq!(actions, ["remove", "remove", "keep"], "{plan:?}");
+    assert!(
+        plan.entries[2]
+            .reasons
+            .iter()
+            .any(|r| r.contains("content budget")),
+        "{:?}",
+        plan.entries[2].reasons
+    );
+    assert!(!plan.safe);
+    // Executing rechecks the two it removes under a budget of its own, which
+    // the plan's spending doesn't reduce, so the digests the plan covered
+    // still match and the third waits for a recycle of its own.
+    let report = f
+        .store
+        .recycle(&f.m(coord(), 60), &id("a"), Some(&plan.plan_hash))
+        .unwrap();
+    assert_eq!(report.removed.len(), 2, "{report:?}");
+    assert_eq!(report.kept.len(), 1, "{report:?}");
+    assert!(!f.scratch.join("s-1").exists() && !f.scratch.join("s-2").exists());
+    assert!(f.scratch.join("s-3").is_dir(), "unsure data is kept");
+    // What is left is now a section of its own.
+    let again = f.store.recycle_plan(&id("a")).unwrap();
+    assert_eq!(again.entries[2].action, "remove", "{again:?}");
+}
+
+#[test]
+fn allocations_and_build_trees_spend_one_entry_budget() {
+    let f = Fixture::new();
+    f.recyclable("a", &["s-1"], &["t-1", "t-2"], 20);
+    // The allocation costs about 22 entries and each tree about 21, listed
+    // twice (the second pass is what catches a tree growing mid-walk), so
+    // the three together come to about 90. 70 admits the allocation and the
+    // first tree and not the second, which fits the budget alone.
+    let f = f.with_walk_limits(WalkLimits {
+        entries: 70,
+        content_bytes: 64 * 1024 * 1024,
+    });
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    assert_eq!(plan.entries[0].action, "remove", "{plan:?}");
+    assert_eq!(plan.build_output[0].action, "remove", "{plan:?}");
+    assert_eq!(plan.build_output[1].action, "keep", "{plan:?}");
+    assert!(
+        plan.build_output[1]
+            .reasons
+            .iter()
+            .any(|r| r.contains("entry budget")),
+        "{:?}",
+        plan.build_output[1].reasons
+    );
+    // A section that ran out says so, and doesn't pass for a tree that moved.
+    assert!(
+        !plan.build_output[1]
+            .reasons
+            .iter()
+            .any(|r| r.contains("changed while")),
+        "{:?}",
+        plan.build_output[1].reasons
+    );
+    let report = f
+        .store
+        .recycle(&f.m(coord(), 60), &id("a"), Some(&plan.plan_hash))
+        .unwrap();
+    assert_eq!(report.removed, [AllocationId::parse("s-1").unwrap()]);
+    assert_eq!(report.build_output_removed.len(), 1, "{report:?}");
+    assert!(!f.work_root().join("t-1").exists());
+    assert!(
+        f.work_root().join("t-2").is_dir(),
+        "a tree the budget never covered is kept"
+    );
+}
+
+#[test]
+fn the_finish_door_measures_declared_trees_under_one_entry_budget() {
+    let f = Fixture::new();
+    f.dispatch_build("a", &["t-1", "t-2"], 64 * 1024 * 1024);
+    f.claim_worker("a");
+    for tree in ["t-1", "t-2"] {
+        for n in 0..20 {
+            f.write_work(&format!("{tree}/out-{n}.o"), "object");
+        }
+    }
+    // Each tree is about 42 entry visits, so 60 covers one and not both.
+    let f = f.with_walk_limits(WalkLimits {
+        entries: 60,
+        content_bytes: 64 * 1024 * 1024,
+    });
+    let check = f.check(worker(), "a", 25, &[]);
+    assert!(!check.passed, "{check:?}");
+    assert!(
+        check
+            .violations
+            .iter()
+            .any(|v| v.contains("build-output") && v.contains("entry budget")),
+        "{:?}",
+        check.violations
+    );
+    // The same trees under the production budget measure cleanly, so what
+    // failed was the section's bound and not the trees.
+    let g = Fixture::new();
+    g.dispatch_build("a", &["t-1", "t-2"], 64 * 1024 * 1024);
+    g.claim_worker("a");
+    for tree in ["t-1", "t-2"] {
+        for n in 0..20 {
+            g.write_work(&format!("{tree}/out-{n}.o"), "object");
+        }
+    }
+    assert!(g.check(worker(), "a", 25, &[]).passed);
+}
+
+#[test]
+fn assignment_sections_fit_inside_the_lock_wait() {
+    // What the locked sections may spend is the budget in `walk`, so the
+    // wait a contender gives a live holder is priced from it. The rates are
+    // the pessimistic ones the README states, and this is the arithmetic
+    // that the default wait has to clear: if either budget grows, so must
+    // the wait, or this fails.
+    let limits = WalkLimits::SECTION;
+    // Entries cost the same to visit and to delete on the rates measured at
+    // load 35 of 316 threads, rounded up to leave room for a hotter host.
+    let micros_per_entry_op: u64 = 20;
+    // A cold disk's hashing rate.
+    let hash_bytes_per_second: u64 = 100 * 1024 * 1024;
+    // A recycle makes at most two such sections (the plan, then the recheck
+    // inside execution), then removes only what those walked, which is
+    // bounded by the entries of one of them.
+    let walks = 2;
+    let removal_entries = limits.entries;
+    let entry_ops = walks * limits.entries + removal_entries;
+    let seconds = entry_ops * micros_per_entry_op / 1_000_000
+        + walks * limits.content_bytes / hash_bytes_per_second;
+    let wait = crate::lock::default_wait().as_secs();
+    assert!(
+        seconds < wait,
+        "a full recycle is priced at {seconds}s and the lock wait is {wait}s"
+    );
+    // And it isn't priced past the point of meaning anything: the wait is
+    // the pricing with a bounded margin, not an arbitrary large number.
+    assert!(wait <= 2 * seconds + 60, "{seconds}s against {wait}s");
 }

@@ -14,6 +14,7 @@
 //! because bytes parked elsewhere shouldn't pass a bound by pointing at
 //! them.
 
+use super::walk::{WalkBudget, WalkLimits};
 use super::*;
 use std::collections::BTreeSet;
 use std::fs;
@@ -96,13 +97,16 @@ fn measurement(path: &str, present: bool) -> BuildDirectoryMeasurement {
 /// Walk one declared directory under a canonical worktree root. `seen`
 /// carries hardlinked inodes across directories, in declared order, so
 /// a file linked into two trees counts in the first and the total stays
-/// the disk's actual spend.
+/// the disk's actual spend. `budget` is the section's, shared with every
+/// other walk it makes, and a walk it refuses stops with a named problem
+/// instead of running on under the store lock.
 pub(super) fn walk_build_directory(
     root: &Path,
     declared: &str,
     seen: &mut BTreeSet<(u64, u64)>,
+    budget: &mut WalkBudget,
 ) -> BuildWalk {
-    walk_build_directory_between(root, declared, seen, &mut || {})
+    walk_build_directory_between(root, declared, seen, budget, &mut || {})
 }
 
 /// The walk, with a seam between its two passes so a test can grow the
@@ -120,6 +124,7 @@ pub(super) fn walk_build_directory_between(
     root: &Path,
     declared: &str,
     seen: &mut BTreeSet<(u64, u64)>,
+    budget: &mut WalkBudget,
     between: &mut dyn FnMut(),
 ) -> BuildWalk {
     if let Some(problem) = lexical_path_problem("build directory", declared, false) {
@@ -135,10 +140,19 @@ pub(super) fn walk_build_directory_between(
     }
     let initial = seen.clone();
     let mut first_seen = initial.clone();
-    let first = walk_build_directory_once(root, declared, &mut first_seen);
+    let first = walk_build_directory_once(root, declared, &mut first_seen, budget);
+    // Both passes spend the budget, since both do the work. A section that
+    // ran out says so as itself: comparing a pass that finished with one
+    // that was cut off would report a tree that moved when it didn't.
+    if budget.spent_out() {
+        return first;
+    }
     between();
     let mut second_seen = initial;
-    let mut second = walk_build_directory_once(root, declared, &mut second_seen);
+    let mut second = walk_build_directory_once(root, declared, &mut second_seen, budget);
+    if budget.spent_out() {
+        return second;
+    }
     *seen = second_seen;
     if first.measurement != second.measurement
         || first.problems != second.problems
@@ -157,6 +171,7 @@ fn walk_build_directory_once(
     root: &Path,
     declared: &str,
     seen: &mut BTreeSet<(u64, u64)>,
+    budget: &mut WalkBudget,
 ) -> BuildWalk {
     let dir = root.join(declared);
     let root_meta = match fs::symlink_metadata(&dir) {
@@ -247,6 +262,16 @@ fn walk_build_directory_once(
             }
         };
         for entry in entries {
+            if let Err(refusal) = budget.visit(1) {
+                return BuildWalk {
+                    measurement: measurement(declared, true),
+                    problems: vec![format!(
+                        "build-output: {declared} couldn't be fully measured, so the measurement stops there: {refusal}"
+                    )],
+                    digest: None,
+                    uncoverable: Vec::new(),
+                };
+            }
             match entry {
                 Ok(entry) => {
                     let path = entry.path();
@@ -393,12 +418,17 @@ fn walk_build_directory_once(
 pub(super) fn measure_build_output(
     root: &Path,
     build: &BuildOutput,
+    limits: WalkLimits,
 ) -> (BuildOutputCheck, Vec<String>) {
+    // One budget for every declared directory: the finish door holds the
+    // store lock through this walk, and how many trees a dispatch declares
+    // is the caller's choice, not a bound.
+    let mut budget = WalkBudget::new(limits);
     let mut seen = BTreeSet::new();
     let mut directories = Vec::new();
     let mut problems = Vec::new();
     for directory in &build.directories {
-        let walk = walk_build_directory(root, &directory.path, &mut seen);
+        let walk = walk_build_directory(root, &directory.path, &mut seen, &mut budget);
         problems.extend(walk.problems);
         // Uncoverable entries measure honestly and only block recycling,
         // so they ride as a note here rather than failing a bound the

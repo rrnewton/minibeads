@@ -9,24 +9,38 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long a waiter gives a live holder before it reports that something
 /// is wrong. The wait is measured in elapsed time, so the time a poll spends
-/// inside its own attempt counts too, and it is sized past the longest
-/// bounded section any caller runs under the lock rather than past a
-/// typical one.
+/// inside its own attempt counts too.
 ///
-/// The long sections are the assignment store's recycle, which walks each
-/// allocation twice (the plan, then the last-moment recheck) before it
-/// deletes anything, and the finish door's walk of declared build trees.
-/// Each walk is bounded at 2 GiB of hashed content. A 1.5 GiB plan took 1.3
-/// seconds on a host at load 37 of 316 threads, but a hot machine or a cold
-/// disk at 100 MiB/s needs about 20 seconds for one full walk, so two walks
-/// and the removal come to roughly 45 seconds. Two minutes is well past
-/// that, and a timeout after it means a holder is hung rather than busy.
-/// Dead holders never wait this long: a stale lock is reclaimed on the first
-/// attempt that finds it.
+/// It is sized from the longest section a caller runs under the lock, and
+/// that section is bounded rather than guessed at. The assignment store walks
+/// scratch allocations and build trees under the lock (a recycle's plan, the
+/// recheck inside executing one, and the finish door's measurement), and
+/// each of those spends one shared budget of a million entries and 2 GiB of
+/// hashed content however many trees an assignment declares
+/// (`assignments::walk`). A recycle makes two such walks and then removes
+/// only what they covered. At the rates in the assignment README (about 20
+/// microseconds an entry, 100 MiB/s of hashing on a cold disk) that is about
+/// 100 seconds at the bound, and 120 is that with a margin. A section that
+/// finishes inside its budget on a faster disk takes far less, and dead
+/// holders never wait at all: a stale lock is reclaimed on the first attempt
+/// that finds it.
+///
+/// So a timeout is not proof that the holder is hung. A recycle of work at the
+/// bound on a disk slower than those rates can outlast the wait while doing
+/// exactly what it should. The failure is safe to retry (nothing was written,
+/// and the CLI exits 69 for it), which is the answer a caller gets while that
+/// work finishes; the budget keeps it from being the answer for minutes.
 ///
 /// `MB_LOCK_WAIT_MS` replaces it for one process, which is how tests and
 /// operators ask for a shorter or longer wait.
 const DEFAULT_WAIT: Duration = Duration::from_secs(120);
+
+/// The default wait, for the assignment store's test that prices its
+/// bounded sections against it.
+#[cfg(test)]
+pub(crate) fn default_wait() -> Duration {
+    DEFAULT_WAIT
+}
 const WAIT_ENV: &str = "MB_LOCK_WAIT_MS";
 const INITIAL_BACKOFF_MS: u64 = 5;
 /// Poll at least this often. Exponential sleeps that grow to seconds miss
@@ -123,8 +137,13 @@ fn is_transient(error: &anyhow::Error) -> bool {
 }
 
 fn wait_budget() -> Duration {
-    std::env::var(WAIT_ENV)
-        .ok()
+    wait_budget_from(std::env::var(WAIT_ENV).ok().as_deref())
+}
+
+/// The wait for an override of `MB_LOCK_WAIT_MS` (milliseconds), or the
+/// default when there is none or it isn't a number.
+fn wait_budget_from(override_ms: Option<&str>) -> Duration {
+    override_ms
         .and_then(|value| value.trim().parse::<u64>().ok())
         .map(Duration::from_millis)
         .unwrap_or(DEFAULT_WAIT)
@@ -459,6 +478,18 @@ fn process_stat(_pid: u32) -> Option<ProcessStat> {
     None
 }
 
+/// Whether a PID recorded in `recorded` means the same process to an
+/// examiner whose own namespace is `ours`. A holder that couldn't name its
+/// namespace recorded "0" and is judged by PID, which is all it can offer.
+/// Otherwise the numbers agree only when the examiner can read its own
+/// namespace and it matches. An examiner that can't (a `/proc` masked or
+/// replaced by a sandbox) doesn't know whether the number means anything
+/// where it stands, so the answer is no, and the holder reads as held: the
+/// same direction an unreadable `/proc/<pid>/stat` already takes below.
+fn same_pid_namespace(recorded: &str, ours: Option<&str>) -> bool {
+    recorded == "0" || ours == Some(recorded)
+}
+
 /// Whether the process a lock names is still the one that took it. Signal 0
 /// says only that some process owns the number, so this also refuses a
 /// zombie, which has exited and can't be inside a critical section, and,
@@ -472,19 +503,34 @@ fn process_stat(_pid: u32) -> Option<ProcessStat> {
 /// a container or `unshare --pid` took a live holder's lock. So a holder in
 /// another namespace is judged held unless its boot is over. The cost is
 /// that a holder that crashes in another namespace keeps the lock until the
-/// wait elapses and a person removes the file. Locks written without an
-/// identity (an older mb) can't say which namespace they came from, and a
-/// contender in a different namespace from such a holder can still misjudge
-/// it; that stays a limit of the lock.
+/// wait elapses and a person removes the file. The same goes for an examiner
+/// that can't read its own namespace: it can't tell whether the number
+/// names anything here, so it fails closed instead of falling through to
+/// `kill`. Identity protects a lock only from contenders new enough to read
+/// it. Locks written without an identity (an older mb) can't say which
+/// namespace they came from, and an older mb examining a lock in another
+/// namespace judges by the bare PID line it was written to parse, so either
+/// can still misjudge the other; that stays a limit of the lock.
 ///
 /// `inode` is the lock file's, when known. A lock naming this process's own
 /// PID is live only if this process holds exactly that inode.
 fn holder_alive(pid: u32, identity: Option<&HolderIdentity>, inode: Option<(u64, u64)>) -> bool {
+    holder_alive_seen_from(pid, identity, inode, current_pidns().as_deref())
+}
+
+/// `holder_alive` for an examiner whose own PID namespace is `ours`, so a
+/// test can stand in for one that can't read it.
+fn holder_alive_seen_from(
+    pid: u32,
+    identity: Option<&HolderIdentity>,
+    inode: Option<(u64, u64)>,
+    ours: Option<&str>,
+) -> bool {
     if let Some(recorded) = identity {
         if boot_id().is_some_and(|boot| boot != recorded.boot) {
             return false;
         }
-        if recorded.pidns != "0" && current_pidns().is_some_and(|ns| ns != recorded.pidns) {
+        if !same_pid_namespace(&recorded.pidns, ours) {
             return true;
         }
     }
@@ -1218,15 +1264,6 @@ mod tests {
         assert!(error.contains("Failed to acquire lock"), "{error}");
     }
 
-    #[test]
-    fn the_default_wait_is_sized_past_the_bounded_critical_sections() {
-        // Two full walks of the 2 GiB hashing bound at 100 MiB/s, plus the
-        // removal, are about 45 seconds; the default has to clear that with
-        // room, and an override has to be able to replace it.
-        assert!(DEFAULT_WAIT >= Duration::from_secs(90));
-        assert!(INVALID_GRACE >= Duration::from_secs(10));
-    }
-
     fn age(path: &Path, by: Duration, future: bool) {
         let now = SystemTime::now();
         let stamp = if future { now + by } else { now - by };
@@ -1321,6 +1358,88 @@ mod tests {
         drop(acquire_eventually(&lock_path));
         sleeper.kill().unwrap();
         sleeper.wait().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_examiner_that_cannot_name_its_own_namespace_reads_a_recorded_holder_as_held() {
+        let boot = boot_id().unwrap();
+        let mut sleeper = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        gone.wait().unwrap();
+        let identity = |pid: u32, pidns: &str| HolderIdentity {
+            pid,
+            start: process_stat(pid)
+                .map(|stat| stat.start)
+                .unwrap_or_else(|| "1".into()),
+            boot: boot.clone(),
+            pidns: pidns.to_owned(),
+        };
+        let recorded = "4026539999";
+        // With /proc masked the examiner has no namespace to compare, so
+        // whether the number names anything where it stands is unknown. The
+        // holder is held in both directions, as one in a known other
+        // namespace is, instead of the number being judged with `kill`.
+        for pid in [sleeper.id(), gone.id()] {
+            assert!(
+                holder_alive_seen_from(pid, Some(&identity(pid, recorded)), None, None),
+                "pid {pid} was judged by its number from a blind examiner"
+            );
+            assert!(
+                holder_alive_seen_from(pid, Some(&identity(pid, recorded)), None, Some("1")),
+                "pid {pid} was judged by its number from another namespace"
+            );
+        }
+        // A namespace that matches is the ordinary case and is judged by
+        // the PID: the sleeper is alive, the reaped child is not.
+        assert!(holder_alive_seen_from(
+            sleeper.id(),
+            Some(&identity(sleeper.id(), recorded)),
+            None,
+            Some(recorded)
+        ));
+        assert!(!holder_alive_seen_from(
+            gone.id(),
+            Some(&identity(gone.id(), recorded)),
+            None,
+            Some(recorded)
+        ));
+        // A holder that couldn't name its own namespace offers only its PID,
+        // so it is judged by that, whatever the examiner can see.
+        assert!(!holder_alive_seen_from(
+            gone.id(),
+            Some(&identity(gone.id(), "0")),
+            None,
+            None
+        ));
+        // And a boot that is over settles it before any namespace matters.
+        let mut old_boot = identity(sleeper.id(), recorded);
+        old_boot.boot = "0123456789abcdef0123456789abcdef".into();
+        assert!(!holder_alive_seen_from(
+            sleeper.id(),
+            Some(&old_boot),
+            None,
+            None
+        ));
+        sleeper.kill().unwrap();
+        sleeper.wait().unwrap();
+    }
+
+    #[test]
+    fn the_default_wait_is_what_the_assignment_section_bounds_add_up_to() {
+        // The assignment store bounds every long section it runs under the
+        // lock with one shared walk budget, and its own test prices that
+        // budget against this default (`crate::assignments`). All that
+        // belongs here is that the default is the number it priced, and
+        // that an override can replace it.
+        assert_eq!(DEFAULT_WAIT, Duration::from_secs(120));
+        assert!(INVALID_GRACE >= Duration::from_secs(10));
+        assert_eq!(wait_budget_from(Some("250")), Duration::from_millis(250));
+        assert_eq!(wait_budget_from(None), DEFAULT_WAIT);
+        assert_eq!(wait_budget_from(Some("not a number")), DEFAULT_WAIT);
     }
 
     #[test]

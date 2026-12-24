@@ -646,8 +646,9 @@ fn jsonl_sync_waits_for_the_database_lock_instead_of_writing_through_it() {
     let (_temp, storage) = fixture(IssueStorageLayout::Flat);
     create(&storage, "r-1", "keep").unwrap();
     let _lock = minibeads::lock::Lock::acquire(&storage.get_beads_dir()).unwrap();
-    // The default wait is two minutes, sized past the longest bounded
-    // section, so this test asks for a short one.
+    // The default wait is two minutes, priced from the walk budget the
+    // longest locked sections spend (`assignments::walk`), so this test
+    // asks for a short one.
     let output = Command::new(env!("CARGO_BIN_EXE_mb"))
         .env("MB_LOCK_WAIT_MS", "300")
         .args(["--mb-no-cmd-logging", "--json", "--mb-beads-dir"])

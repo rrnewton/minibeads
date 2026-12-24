@@ -12,6 +12,7 @@ use super::build::{
     BUILD_MARKER,
 };
 use super::fold::would_cycle;
+use super::walk::{WalkBudget, WalkLimits};
 use super::*;
 use crate::lock::Lock;
 use crate::transaction::atomic_write;
@@ -380,13 +381,25 @@ pub(super) struct Loaded {
 
 pub struct AssignmentStore {
     beads_dir: PathBuf,
+    /// What each locked section may spend walking trees outside the store
+    /// (`super::walk`). Fixed at the production bound; only a test asks for
+    /// a smaller one.
+    walk_limits: WalkLimits,
 }
 
 impl AssignmentStore {
     pub fn new(beads_dir: impl Into<PathBuf>) -> Self {
         Self {
             beads_dir: beads_dir.into(),
+            walk_limits: WalkLimits::SECTION,
         }
+    }
+    /// The same store with a smaller walk budget, so a test can prove the
+    /// bound holds without building a million-entry tree.
+    #[cfg(test)]
+    pub(super) fn with_walk_limits(mut self, limits: WalkLimits) -> Self {
+        self.walk_limits = limits;
+        self
     }
     pub fn beads_dir(&self) -> &Path {
         &self.beads_dir
@@ -3293,7 +3306,7 @@ impl AssignmentStore {
                     canonical.display()
                 ));
             }
-            let (measured, problems) = measure_build_output(&canonical, build);
+            let (measured, problems) = measure_build_output(&canonical, build, self.walk_limits);
             build_violations.extend(problems);
             measured
         });
@@ -3832,7 +3845,8 @@ impl AssignmentStore {
                     let canonical = work_root
                         .canonicalize()
                         .unwrap_or_else(|_| work_root.clone());
-                    let (fresh, fresh_problems) = measure_build_output(&canonical, build);
+                    let (fresh, fresh_problems) =
+                        measure_build_output(&canonical, build, self.walk_limits);
                     for problem in fresh_problems {
                         let named = format!("{problem} (rewalked at the finish door)");
                         if !problems.iter().any(|p| problem.starts_with(p.as_str())) {
@@ -4646,9 +4660,12 @@ enum FlushAttempt {
 /// allocated extents rather than its apparent size where the filesystem
 /// can name them, and keeps the allocation by name once the entry or byte
 /// budget runs out instead of taking unbounded time to prove a plan.
-fn allocation_digest(dir: &Path) -> std::result::Result<String, String> {
-    const MAX_ENTRIES: usize = 1_000_000;
-    const MAX_CONTENT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+///
+/// The budget isn't this allocation's own. It is the section's
+/// (`super::walk`), shared with every other allocation and build tree the
+/// same recycle reads, so an assignment can't buy more time under the lock
+/// by declaring more trees.
+fn allocation_digest(dir: &Path, budget: &mut WalkBudget) -> std::result::Result<String, String> {
     fn identity(meta: &fs::Metadata) -> String {
         #[cfg(unix)]
         {
@@ -4684,11 +4701,9 @@ fn allocation_digest(dir: &Path) -> std::result::Result<String, String> {
                 stack.push(path.clone());
             }
             found.push(path);
-            if found.len() > MAX_ENTRIES {
-                return Err(format!(
-                    "the allocation holds more than {MAX_ENTRIES} entries, so the plan keeps it by name rather than hashing without bound under the store lock"
-                ));
-            }
+            budget.visit(1).map_err(|refusal| {
+                format!("{} couldn't be listed in full: {refusal}", dir.display())
+            })?;
         }
     }
     found.sort();
@@ -4710,7 +4725,6 @@ fn allocation_digest(dir: &Path) -> std::result::Result<String, String> {
         classified.push((path, relative, meta));
     }
     let mut lines = vec![format!("dir . {}", identity(&root_meta))];
-    let mut budget = MAX_CONTENT_BYTES;
     for (path, relative, meta) in &classified {
         if meta.file_type().is_symlink() {
             let target = fs::read_link(path).map_err(|e| format!("{relative}: {e}"))?;
@@ -4722,7 +4736,7 @@ fn allocation_digest(dir: &Path) -> std::result::Result<String, String> {
         } else if meta.is_dir() {
             lines.push(format!("dir {relative} {}", identity(meta)));
         } else {
-            let hash = hash_file_contents(path, meta.len(), &mut budget)
+            let hash = hash_file_contents(path, meta.len(), budget)
                 .map_err(|e| format!("{relative}: {e}"))?;
             lines.push(format!(
                 "file {relative} {} {} {hash}",
@@ -4743,19 +4757,14 @@ fn allocation_digest(dir: &Path) -> std::result::Result<String, String> {
 fn hash_file_contents(
     path: &Path,
     len: u64,
-    budget: &mut u64,
+    budget: &mut WalkBudget,
 ) -> std::result::Result<String, String> {
     use sha2::{Digest, Sha256};
     use std::io::{Read, Seek, SeekFrom};
     let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
     let extents = data_extents(&file, len).unwrap_or_else(|| vec![(0, len)]);
     let total: u64 = extents.iter().map(|(start, end)| end - start).sum();
-    if total > *budget {
-        return Err(
-            "its contents would take the plan past its content budget, so the allocation is kept by name rather than hashed without bound under the store lock".to_string(),
-        );
-    }
-    *budget -= total;
+    budget.hash(total).map_err(|refusal| refusal.to_string())?;
     let mut hasher = Sha256::new();
     hasher.update(len.to_le_bytes());
     let mut buffer = [0u8; 65_536];
@@ -4848,6 +4857,7 @@ impl AssignmentStore {
         config: &Config,
         view: &AssignmentView,
         allocation: &AllocationId,
+        budget: &mut WalkBudget,
     ) -> (Option<PathBuf>, Vec<String>, Option<String>, MarkerState) {
         let Some(root) = self.scratch_root(config) else {
             return (
@@ -4909,7 +4919,7 @@ impl AssignmentStore {
                 path.display()
             ));
         }
-        let digest = match allocation_digest(&path) {
+        let digest = match allocation_digest(&path, budget) {
             Ok(digest) => Some(digest),
             Err(problem) => {
                 problems.push(format!(
@@ -4940,11 +4950,12 @@ impl AssignmentStore {
         declared: &str,
         keep: bool,
         seen: &mut std::collections::BTreeSet<(u64, u64)>,
+        budget: &mut WalkBudget,
     ) -> RecycleBuildEntry {
         let work_root = self.work_root();
         let root = work_root.canonicalize().unwrap_or(work_root);
         let dir = root.join(declared);
-        let walk = walk_build_directory(&root, declared, seen);
+        let walk = walk_build_directory(&root, declared, seen, budget);
         let mut problems = Vec::new();
         problems.extend(Self::backfill_hold_problem(view));
         if !matches!(view.state, State::Finished | State::Closed) {
@@ -5107,6 +5118,9 @@ impl AssignmentStore {
     }
 
     fn plan(&self, loaded: &Loaded, view: &AssignmentView, keep_build: bool) -> RecyclePlan {
+        // One budget for the whole plan, spent by every allocation and
+        // build tree it reads, in declared order.
+        let mut budget = WalkBudget::new(self.walk_limits);
         let mut entries = Vec::new();
         for allocation in &view.facts.allocations {
             // Keeping build output recycles the allocations beside it, so
@@ -5184,7 +5198,7 @@ impl AssignmentStore {
                 }
             }
             let (path, filesystem, digest, marker) =
-                self.inspect_allocation(&loaded.config, view, allocation);
+                self.inspect_allocation(&loaded.config, view, allocation, &mut budget);
             problems.extend(filesystem);
             let (action, reasons) = if problems.is_empty() {
                 let mut reasons = vec![
@@ -5221,7 +5235,14 @@ impl AssignmentStore {
                     .paths()
                     .into_iter()
                     .map(|declared| {
-                        self.plan_build_entry(loaded, view, declared, keep_build, &mut seen)
+                        self.plan_build_entry(
+                            loaded,
+                            view,
+                            declared,
+                            keep_build,
+                            &mut seen,
+                            &mut budget,
+                        )
                     })
                     .collect()
             })
@@ -5347,6 +5368,11 @@ impl AssignmentStore {
                 ));
             }
         }
+        // The recheck reads only what the plan chose to remove, a subset of
+        // what the plan read, so a fresh budget of the same size can't run
+        // out on a tree the plan covered. It is its own section's budget,
+        // not what the plan had left.
+        let mut recheck = WalkBudget::new(self.walk_limits);
         let mut removed = Vec::new();
         let mut kept = Vec::new();
         for entry in &plan.entries {
@@ -5373,7 +5399,7 @@ impl AssignmentStore {
             // process can still swap data after this; closing that window
             // needs a quarantine rename with its own crash states.
             let (_, problems, digest, _) =
-                self.inspect_allocation(&loaded.config, &view, &entry.allocation_id);
+                self.inspect_allocation(&loaded.config, &view, &entry.allocation_id, &mut recheck);
             if !problems.is_empty() || digest != entry.digest {
                 kept.push(format!(
                     "{}: the directory changed since the plan ({}), so unsure data is kept",
@@ -5413,8 +5439,14 @@ impl AssignmentStore {
             // still race the removal itself; build output is regenerable,
             // so that's the window this prototype accepts and names.
             let mut seen = std::collections::BTreeSet::new();
-            let now =
-                self.plan_build_entry(&loaded, &view, &entry.directory, keep_build, &mut seen);
+            let now = self.plan_build_entry(
+                &loaded,
+                &view,
+                &entry.directory,
+                keep_build,
+                &mut seen,
+                &mut recheck,
+            );
             if now.action != entry.action
                 || now.explicit_keep != entry.explicit_keep
                 || now.digest != entry.digest
