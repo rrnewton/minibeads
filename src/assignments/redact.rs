@@ -310,6 +310,27 @@ fn redact_kind(kind: &mut EventKind, bases: &[PathBuf]) -> Vec<RedactionChange> 
                 fix(format!("refusals[{index}]"), refusal, bases, &mut changes);
             }
         }
+        EventKind::WritableSetChecked {
+            violations,
+            source_violations,
+            build_violations,
+            ..
+        } => {
+            // A check's job is naming what it refused, but older code put
+            // the caller's absolute root in that sentence. The path itself
+            // stays; the root goes.
+            for (name, list) in [
+                ("violations", Some(violations)),
+                ("source_violations", source_violations.as_mut()),
+                ("build_violations", build_violations.as_mut()),
+            ] {
+                if let Some(list) = list {
+                    for (index, value) in list.iter_mut().enumerate() {
+                        fix(format!("{name}[{index}]"), value, bases, &mut changes);
+                    }
+                }
+            }
+        }
         _ => {}
     }
     changes

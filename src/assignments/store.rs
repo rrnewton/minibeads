@@ -3270,8 +3270,7 @@ fn measure_writable(set: &WritableSet, root: &Path, paths: &[String]) -> (Vec<St
             Ok(meta) => meta,
             Err(_) => {
                 violations.push(format!(
-                    "{path} doesn't exist under {}, so it can't be a declared output",
-                    root.display()
+                    "{path} doesn't exist under the worktree root, so it can't be a declared output"
                 ));
                 continue;
             }
