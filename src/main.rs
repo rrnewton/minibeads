@@ -1,3 +1,8 @@
+// First, so its print macros are in scope for every module below. They keep a
+// closed pipe (`mb list | head -1`) from panicking the process.
+#[macro_use]
+mod output;
+
 // The binary compiles the modules itself rather than linking the library,
 // so library-only public items look dead from here.
 #[allow(dead_code, unused_imports)]
