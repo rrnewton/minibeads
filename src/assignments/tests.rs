@@ -6422,6 +6422,81 @@ fn a_tree_that_grows_during_the_walk_fails_the_check() {
 }
 
 #[test]
+fn a_tree_that_outgrows_its_second_listing_is_blamed_on_itself_not_on_earlier_trees() {
+    // One declared tree alone in a 20-entry section: four entries on the first
+    // pass, thirty more between the passes, so the second pass runs out with
+    // sixteen left for the four the first one found. No tree came before it,
+    // and the words say the tree changed, which the walk already says for a
+    // tree two finished passes disagree on.
+    let limits = WalkLimits {
+        entries: 20,
+        content_bytes: 1 << 20,
+    };
+    for kind in [SectionKind::Recycle, SectionKind::Measure] {
+        let f = Fixture::new();
+        f.dispatch_build("a", &["target"], 64 * 1024 * 1024);
+        for n in 0..4 {
+            f.write_bytes(&format!("target/f-{n}.bin"), 100);
+        }
+        let root = f.work_root().canonicalize().unwrap();
+        let work = f.work_root();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut budget = WalkBudget::new(limits, kind);
+        let walk = super::build::walk_build_directory_between(
+            &root,
+            "target",
+            &mut seen,
+            &mut budget,
+            &mut || {
+                for n in 0..30 {
+                    fs::write(work.join(format!("target/added-{n}.bin")), "x").unwrap();
+                }
+            },
+        );
+        let problems = walk.problems.join("; ");
+        assert!(
+            problems.contains("it changed while it was being")
+                && !problems.contains("the trees before it left")
+                && !problems.contains("the trees before it had spent"),
+            "{kind:?}: {problems}"
+        );
+        assert!(walk.digest.is_none());
+        // And the refused tree is recorded as unmeasured, not as zero bytes.
+        assert!(
+            walk.measurement
+                .notes
+                .iter()
+                .any(|n| n.starts_with("not measured:")),
+            "{kind:?}: {:?}",
+            walk.measurement
+        );
+    }
+    // The control: the same four entries behind a tree that spent fourteen
+    // of the twenty are a tree whose room ran out, and the words still say so.
+    let f = Fixture::new();
+    f.dispatch_build("a", &["target"], 64 * 1024 * 1024);
+    for n in 0..4 {
+        f.write_bytes(&format!("target/f-{n}.bin"), 100);
+    }
+    let root = f.work_root().canonicalize().unwrap();
+    let mut budget = WalkBudget::new(limits, SectionKind::Recycle);
+    budget.begin_tree();
+    budget.visit(14).unwrap();
+    let walk = super::build::walk_build_directory(
+        &root,
+        "target",
+        &mut std::collections::BTreeSet::new(),
+        &mut budget,
+    );
+    let problems = walk.problems.join("; ");
+    assert!(
+        problems.contains("takes more entries than the trees before it left")
+            && !problems.contains("it changed while it was being"),
+        "{problems}"
+    );
+}
+
+#[test]
 fn a_planted_marker_doesnt_turn_a_shared_cache_deletable() {
     // The marker's binding hashes values that sit in the committed
     // config, so presence alone was never ownership. The journal records
@@ -10359,8 +10434,8 @@ fn two_honest_trees_that_each_need_most_of_the_section_recycle_one_per_recycle()
     // it costs and that a section of its own holds both listings.
     let reasons = first.build_output[1].reasons.join("; ");
     assert!(
-        reasons.contains("listing it twice needs")
-            && reasons.contains("which a section of its own has")
+        reasons.contains("listing it twice takes more entries than the trees before it left")
+            && reasons.contains("though a section of its own (70 entries) holds both listings")
             && !reasons.contains("can't tell"),
         "{reasons}"
     );
@@ -10443,6 +10518,60 @@ fn a_content_refusal_then_an_entry_refusal_leave_the_trees_behind_named_for_what
 }
 
 #[test]
+fn a_content_oversized_tree_with_many_entries_keeps_a_neighbour_that_fits_alone() {
+    // The cold delta review's third staging, at a scale a test can afford (60
+    // entries, 2,048 bytes). The first allocation lists 50 entries before its
+    // content is refused, 2,100 bytes of them in one file, and the listing is
+    // charged, which leaves ten. The second lists 21 and recycles alone, yet
+    // behind the first it is kept as "can't tell", recycle after recycle.
+    // Content never starves a neighbour's content; a tree that stays and was
+    // listed spends entries every plan, content-refused ones included, and
+    // the README says so rather than promising that content progresses.
+    let f = Fixture::new();
+    f.recyclable("a", &["s-1", "s-2"], &[], 1);
+    fs::write(f.scratch.join("s-1/big.bin"), vec![7u8; 2100]).unwrap();
+    for n in 0..47 {
+        fs::write(f.scratch.join("s-1").join(format!("small-{n}.txt")), "x").unwrap();
+    }
+    for n in 0..19 {
+        fs::write(f.scratch.join("s-2").join(format!("extra-{n}.txt")), "x").unwrap();
+    }
+    let f = f.with_walk_limits(WalkLimits {
+        entries: 60,
+        content_bytes: 2048,
+    });
+    for round in 0..3i64 {
+        let plan = f.store.recycle_plan(&id("a")).unwrap();
+        let actions: Vec<&str> = plan.entries.iter().map(|e| e.action.as_str()).collect();
+        assert_eq!(actions, ["keep", "keep"], "round {round}: {plan:?}");
+        let first = plan.entries[0].reasons.join("; ");
+        assert!(
+            first.contains("bigger than the whole content budget (2048 bytes")
+                && first.contains("listing it spent entries"),
+            "round {round}: {first}"
+        );
+        let behind = plan.entries[1].reasons.join("; ");
+        assert!(
+            behind.contains("can't tell whether the tree would fit a section of its own")
+                && behind.contains("only once they have gone or shrunk")
+                && !behind.contains("budget would"),
+            "round {round}: {behind}"
+        );
+        let report = f
+            .store
+            .recycle(&f.m(coord(), 60 + round), &id("a"), Some(&plan.plan_hash))
+            .unwrap();
+        assert!(report.removed.is_empty(), "round {round}: {report:?}");
+    }
+    assert!(f.scratch.join("s-2/extra-18.txt").is_file());
+    // The neighbour is not the problem: with the first tree gone it plans
+    // for removal on its own.
+    fs::remove_dir_all(f.scratch.join("s-1")).unwrap();
+    let alone = f.store.recycle_plan(&id("a")).unwrap();
+    assert_eq!(alone.entries[1].action, "remove", "{alone:?}");
+}
+
+#[test]
 fn a_build_tree_kept_whatever_it_holds_isnt_walked_unless_the_keep_is_explicit() {
     // An entry-heavy tree that is kept for another reason (here a missing
     // marker) used to use the section up and keep the owned tree behind it
@@ -10462,7 +10591,9 @@ fn a_build_tree_kept_whatever_it_holds_isnt_walked_unless_the_keep_is_explicit()
     assert_eq!(kept.action, "keep", "{plan:?}");
     let reasons = kept.reasons.join("; ");
     assert!(
-        reasons.contains("has no marker for this store's") && !reasons.contains("budget"),
+        reasons.contains("has no marker for this store's")
+            && !reasons.contains("budget")
+            && !reasons.contains("plan digest"),
         "{reasons}"
     );
     assert!(kept.digest.is_none());
@@ -10487,15 +10618,54 @@ fn a_build_tree_kept_whatever_it_holds_isnt_walked_unless_the_keep_is_explicit()
     // to the walk instead of passing it over.
     let keeping = f.store.recycle_plan_keeping(&id("a"), true).unwrap();
     let walked = keeping.build_output[0].reasons.join("; ");
+    let notes = &keeping.build_output[0].measurement.notes;
     assert!(
         walked.contains("bigger than the whole entry budget (60 entries")
-            && !keeping.build_output[0]
-                .measurement
-                .notes
+            && !notes
                 .iter()
-                .any(|n| n.contains("not measured")),
-        "{walked}"
+                .any(|n| n.contains("the plan keeps it whatever it holds"))
+            && notes
+                .iter()
+                .any(|n| n
+                    .contains("not measured: the section's entry budget turned its listing away")),
+        "{walked} / {notes:?}"
     );
+}
+
+#[test]
+fn a_kept_tree_gaining_a_file_doesnt_refuse_a_recycle_over_its_neighbour() {
+    // The review's staging: t-1 plans for removal and t-2 is kept because the
+    // section had spent its room, known to fit alone. A file lands in t-2
+    // between the plan and the recycle. The refusal's words once carried the
+    // tree's entry count, which is hashed, so the approved plan read as
+    // changed and nothing was removed, though t-1 was untouched and t-2 was
+    // never going to be removed.
+    let f = Fixture::new();
+    f.recyclable("a", &[], &["t-1", "t-2"], 20);
+    let f = f.with_walk_limits(WalkLimits {
+        entries: 70,
+        content_bytes: 64 * 1024 * 1024,
+    });
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    assert_eq!(plan.build_output[0].action, "remove", "{plan:?}");
+    assert_eq!(plan.build_output[1].action, "keep", "{plan:?}");
+    assert!(plan.build_output[1]
+        .reasons
+        .iter()
+        .any(|r| r.contains("takes more entries than the trees before it left")));
+    f.write_work("t-2/late.o", "object");
+    assert_eq!(
+        f.store.recycle_plan(&id("a")).unwrap().plan_hash,
+        plan.plan_hash,
+        "a tree that stays refused can grow without moving the plan hash"
+    );
+    let report = f
+        .store
+        .recycle(&f.m(coord(), 60), &id("a"), Some(&plan.plan_hash))
+        .unwrap();
+    assert_eq!(report.build_output_removed.len(), 1, "{report:?}");
+    assert!(!f.work_root().join("t-1").exists());
+    assert!(f.work_root().join("t-2/late.o").is_file());
 }
 
 #[test]
@@ -10568,6 +10738,33 @@ fn the_measuring_doors_name_an_oversized_tree_and_its_neighbour_without_a_recycl
             && !second.contains("recycle"),
         "{second}"
     );
+    // The wording doesn't claim what it can't know: an absent tree behind
+    // the refusal is measured, and the last tree has nothing after it.
+    for words in [first, second] {
+        assert!(
+            words.contains("any declared tree after it that needs a walk wasn't measured either")
+                && !words.contains("the declared trees after it"),
+            "{words}"
+        );
+    }
+    // And a tree the door refused isn't recorded as a clean zero: its
+    // verdict says it wasn't measured, in the words a plan's skipped tree
+    // uses.
+    let measured = check
+        .build_output
+        .as_ref()
+        .expect("the check measured the trees");
+    for directory in &measured.directories {
+        assert!(
+            directory.present
+                && directory.allocated_bytes == 0
+                && directory
+                    .notes
+                    .iter()
+                    .any(|n| n.starts_with("not measured:")),
+            "{directory:?}"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -10599,6 +10796,102 @@ fn naming_extents_stops_once_the_tree_is_over_the_whole_content_limit() {
             && !reasons.contains("Permission denied"),
         "{reasons}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn naming_extents_stops_inside_a_file_at_the_first_extent_past_the_allowance() {
+    // The stop between files didn't bound a file that is itself fragmented:
+    // as the first file, one with twenty thousand extents cost two syscalls
+    // each before the charge could refuse it. The stop is now inside the
+    // file, and it is seen in the extents that come back, so it proves
+    // itself whoever runs it, which a permission error on a later file
+    // can't. Three hundred one-byte extents a mebibyte apart.
+    use std::io::{Seek, SeekFrom, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fragmented.bin");
+    let mut file = fs::File::create(&path).unwrap();
+    for n in 0..300u64 {
+        file.seek(SeekFrom::Start(n * 1024 * 1024)).unwrap();
+        file.write_all(&[1u8]).unwrap();
+    }
+    file.sync_all().unwrap();
+    let len = 300 * 1024 * 1024;
+    let file = fs::File::open(&path).unwrap();
+    let Some(all) = super::store::data_extents(&file, len, u64::MAX) else {
+        // A filesystem that won't name extents has nothing to stop; the
+        // whole file is then one range, which the plan test below covers.
+        return;
+    };
+    assert!(
+        all.len() >= 100,
+        "the filesystem merged the extents, so this file proves nothing: {}",
+        all.len()
+    );
+    let past = 10_000;
+    let stopped = super::store::data_extents(&file, len, past).unwrap();
+    let mut running = 0;
+    let mut expected = Vec::new();
+    for &(start, end) in &all {
+        expected.push((start, end));
+        running += end - start;
+        if running > past {
+            break;
+        }
+    }
+    assert_eq!(stopped, expected, "the first extent that passes {past}");
+    assert!(
+        stopped.len() * 10 < all.len(),
+        "{} of {} named",
+        stopped.len(),
+        all.len()
+    );
+    // The boundary: `past` is passed, not reached, so an allowance equal to
+    // the whole file names all of it, and one byte under still ends at the
+    // last extent.
+    let total: u64 = all.iter().map(|(start, end)| end - start).sum();
+    assert_eq!(super::store::data_extents(&file, len, total).unwrap(), all);
+    assert_eq!(
+        super::store::data_extents(&file, len, total - 1).unwrap(),
+        all
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fragmented_file_over_the_limit_is_named_as_too_big_and_the_next_tree_recycles() {
+    // The plan-level twin: the first allocation's only large file is
+    // fragmented and over the whole content limit by its first extent. It is
+    // refused as too big, not as partly named, and the one behind it recycles.
+    use std::io::{Seek, SeekFrom, Write};
+    let f = Fixture::new();
+    f.recyclable("a", &["s-1", "s-2"], &[], 1);
+    let mut file = fs::File::create(f.scratch.join("s-1/fragmented.bin")).unwrap();
+    for n in 0..300u64 {
+        file.seek(SeekFrom::Start(n * 1024 * 1024)).unwrap();
+        file.write_all(&[1u8]).unwrap();
+    }
+    file.sync_all().unwrap();
+    drop(file);
+    let f = f.with_walk_limits(WalkLimits {
+        entries: 10_000,
+        content_bytes: 2048,
+    });
+    super::store::EXTENTS_NAMED.with(|count| count.set(0));
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    let named = super::store::EXTENTS_NAMED.with(|count| count.get());
+    let actions: Vec<&str> = plan.entries.iter().map(|e| e.action.as_str()).collect();
+    assert_eq!(actions, ["keep", "remove"], "{plan:?}");
+    let reasons = plan.entries[0].reasons.join("; ");
+    assert!(
+        reasons.contains("bigger than the whole content budget (2048 bytes")
+            && !reasons.contains("partly named"),
+        "{reasons}"
+    );
+    // The plan handed the file its allowance: three hundred extents sit in
+    // the file, a handful are named for it and for the two small files in
+    // each allocation. (A filesystem that won't name extents names none.)
+    assert!(named < 30, "{named} extents named, of 300 in one file");
 }
 
 #[test]

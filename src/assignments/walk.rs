@@ -49,7 +49,11 @@
 //! - Naming a tree's extents stops as soon as the running total passes the
 //!   whole content limit, because the tree is refused whatever the rest of
 //!   it holds, so a tree already over the limit doesn't enumerate the
-//!   fragments of its remaining files.
+//!   fragments of its remaining files, and a file that is itself over what
+//!   is left stops being named inside the file, at the first extent past it.
+//!   What the naming still costs is syscalls, not budget: a tree names at most
+//!   the limit's worth of extents, a filesystem block apiece at the least,
+//!   before it is refused, and the budget doesn't charge for that.
 //! - A tree that is skipped costs nothing. The recycle plan doesn't walk an
 //!   allocation or a build tree it is keeping whatever its contents say (the
 //!   assignment isn't finished, it is pinned, its marker is missing, another
@@ -58,17 +62,21 @@
 //!   coordinator's request is still walked: recording its cost is the point
 //!   of keeping it.
 //!
-//! One case stays as it was, on purpose: an entry-heavy tree has done its
-//! listing by the time it is refused, so that work is charged. It uses the
-//! section's entries up and keeps the trees behind it that need a walk,
-//! recycle after recycle, while it stays, and until a person clears it
-//! nothing the section does can change that. Capping what a tree may spend
-//! while others wait would stop it, and would also stop two honest trees
-//! that are each over half the section from ever recycling, where today
-//! they go one per recycle.
+//! One case stays as it was, on purpose: a tree that stays has done its
+//! listing by the time it is refused, and that work is charged, whether the
+//! refusal is for its entries or for its contents. An entry-heavy tree uses
+//! the section's entries up, and a content-oversized tree with many entries
+//! uses the share its listing took. Either keeps the trees behind it that
+//! need a walk and don't fit what it left, recycle after recycle, while it
+//! stays, and until a person clears it nothing the section does can change
+//! that. Capping what a tree may spend while others wait would stop it, and
+//! would also stop two honest trees that are each over half the section from
+//! ever recycling, where today they go one per recycle. What content alone
+//! never does is starve a neighbour's content: a refused tree's content is
+//! never charged.
 //!
 //! What the refusal can say about an entry-heavy tree is only what the
-//! section learned, in three states ([`EntryFit`]):
+//! section learned, in four states ([`EntryFit`]):
 //!
 //! - **Oversized**: the tree began with the whole section and ran it out, or
 //!   a build tree's first listing showed that its two listings need more
@@ -83,6 +91,10 @@
 //!   can't tell whether the tree fits alone, and the tree isn't covered
 //!   while the trees ahead of it keep spending the section. When one of
 //!   those is an oversized tree that stays, the unknown never resolves.
+//! - **Changed**: a build tree's first listing finished with room left for a
+//!   second of the same size, and the second ran out anyway, so the tree grew
+//!   between the two passes. The earlier trees spent nothing it needed; it
+//!   isn't covered while it keeps changing.
 //!
 //! Content is different, because the tree's total is known before it is
 //! charged: it is either bigger than the whole content budget or it fits a
@@ -140,8 +152,15 @@ pub(super) enum EntryFit {
     /// alone. Nothing here says it does.
     Unknown,
     /// The tree's size is known from a finished listing and a section of its
-    /// own holds all its passes, which need `needed` entries.
+    /// own holds all its passes, which need `needed` entries. The recycle
+    /// words leave the number out, because they land in a plan's hashed
+    /// reasons and a count there would move the hash whenever a tree that is
+    /// kept anyway gained a file.
     Fits { needed: u64 },
+    /// A first listing finished with room left for every later pass at the
+    /// same size, and a later pass ran out anyway: the tree grew while it was
+    /// being listed, and the trees before it spent nothing it needed.
+    Changed,
 }
 
 /// Whether a tree whose contents were refused fits a section of its own.
@@ -165,10 +184,33 @@ pub(super) struct WalkBudget {
     /// What the section had left when the tree being walked began, which
     /// is what tells a refusal whether the tree began with all of it.
     tree_start_entries: u64,
-    /// What every pass over the tree being walked needs, once a finished
-    /// listing has shown how big the tree is.
-    tree_needs: Option<u64>,
+    /// What a finished first listing showed about the tree being walked.
+    tree_listing: Option<TreeListing>,
     refusals: u64,
+}
+
+/// What a tree's finished first listing showed, kept so a later pass that is
+/// refused can say why.
+#[derive(Clone, Copy, Debug)]
+struct TreeListing {
+    /// Entries one listing of the tree took.
+    per_pass: u64,
+    /// Listings the walk makes in all, the first included.
+    passes: u64,
+    /// What the section had left once the first listing finished.
+    room_after_first: u64,
+}
+
+impl TreeListing {
+    /// What every pass needs together.
+    fn needed(self) -> u64 {
+        self.per_pass.saturating_mul(self.passes)
+    }
+
+    /// What the passes after the first need if the tree hasn't changed.
+    fn later_passes(self) -> u64 {
+        self.per_pass.saturating_mul(self.passes.saturating_sub(1))
+    }
 }
 
 /// Why a walk was refused more work, in words a plan can print.
@@ -204,13 +246,25 @@ impl fmt::Display for WalkRefusal {
                 f,
                 "the section's entry budget ({limit} entries, shared by every allocation and build tree it reads) ran out while it was being listed, after the trees before it had spent part of it; the walk stopped there rather than running without bound under the store lock, so this section can't tell whether the tree would fit a section of its own, and it won't be covered while the trees before it keep spending the section: a recycle covers it only once they have gone or shrunk, and only if it fits alone, and the trees after it that need a walk wait the same way"
             ),
+            // No count here: these words are part of a plan's hashed reasons,
+            // and a number would move the hash each time a tree that is kept
+            // anyway gained a file, refusing a recycle over a neighbour that
+            // was never going to be removed.
             Self::Entries {
                 limit,
-                fit: EntryFit::Fits { needed },
+                fit: EntryFit::Fits { .. },
                 kind: SectionKind::Recycle,
             } => write!(
                 f,
-                "listing it twice needs {needed} entries, which a section of its own has ({limit} entries), but the trees before it had spent the room this section had left, so a recycle covers it once they have gone or shrunk; the trees after it that need a walk wait the same way"
+                "listing it twice takes more entries than the trees before it left this section, though a section of its own ({limit} entries) holds both listings, so a recycle covers it once they have gone or shrunk; the trees after it that need a walk wait the same way"
+            ),
+            Self::Entries {
+                fit: EntryFit::Changed,
+                kind: SectionKind::Recycle,
+                ..
+            } => write!(
+                f,
+                "it changed while it was being listed (the first listing finished with room left for a second of the same size, and the second ran out), so no plan covers it while it keeps changing and the trees before it spent nothing it needed; a later plan covers it once it holds still, and the trees after it that need a walk wait for that plan too"
             ),
             Self::Entries {
                 limit,
@@ -218,7 +272,7 @@ impl fmt::Display for WalkRefusal {
                 kind: SectionKind::Measure,
             } => write!(
                 f,
-                "it is bigger than the whole entry budget ({limit} entries for a section, a build tree counted twice), so it can't be measured and the door can't pass until the tree shrinks or the dispatch stops declaring it; listing it used up the section, so the declared trees after it weren't measured either"
+                "it is bigger than the whole entry budget ({limit} entries for a section, a build tree counted twice), so it can't be measured and the door can't pass until the tree shrinks or the dispatch stops declaring it; listing it used up the section, so any declared tree after it that needs a walk wasn't measured either"
             ),
             Self::Entries {
                 limit,
@@ -226,7 +280,7 @@ impl fmt::Display for WalkRefusal {
                 kind: SectionKind::Measure,
             } => write!(
                 f,
-                "the section's entry budget ({limit} entries, shared by every declared build tree) ran out while it was being listed, after the trees before it had spent part of it, so this measurement can't tell whether the tree would fit a section of its own; the door can't pass while a declared tree goes unmeasured, until the trees before it shrink or the dispatch stops declaring some of them, and the declared trees after it weren't measured either"
+                "the section's entry budget ({limit} entries, shared by every declared build tree) ran out while it was being listed, after the trees before it had spent part of it, so this measurement can't tell whether the tree would fit a section of its own; the door can't pass while a declared tree goes unmeasured, until the trees before it shrink or the dispatch stops declaring some of them, and any declared tree after it that needs a walk wasn't measured either"
             ),
             Self::Entries {
                 limit,
@@ -234,7 +288,15 @@ impl fmt::Display for WalkRefusal {
                 kind: SectionKind::Measure,
             } => write!(
                 f,
-                "listing it twice needs {needed} entries, which a section of its own has ({limit} entries), but the trees before it had spent the room this measurement had left, so the door can't pass until they shrink or the dispatch stops declaring some of them; the declared trees after it weren't measured either"
+                "listing it twice needs {needed} entries, which a section of its own has ({limit} entries), but the trees before it had spent the room this measurement had left, so the door can't pass until they shrink or the dispatch stops declaring some of them; any declared tree after it that needs a walk wasn't measured either"
+            ),
+            Self::Entries {
+                fit: EntryFit::Changed,
+                kind: SectionKind::Measure,
+                ..
+            } => write!(
+                f,
+                "it changed while it was being measured (the first listing finished with room left for a second of the same size, and the second ran out), so rerun the check on a settled tree rather than trusting either pass; the door can't pass until it settles, and any declared tree after it that needs a walk wasn't measured either"
             ),
             Self::Content {
                 limit,
@@ -262,7 +324,7 @@ impl WalkBudget {
             entries_left: limits.entries,
             content_left: limits.content_bytes,
             tree_start_entries: limits.entries,
-            tree_needs: None,
+            tree_listing: None,
             refusals: 0,
         }
     }
@@ -272,15 +334,20 @@ impl WalkBudget {
     /// refusal can say whether the tree began with all of it.
     pub(super) fn begin_tree(&mut self) {
         self.tree_start_entries = self.entries_left;
-        self.tree_needs = None;
+        self.tree_listing = None;
     }
 
-    /// A finished listing of the tree being walked has shown its size, so a
-    /// later pass that is refused can say whether the whole tree, `passes`
-    /// listings of it, fits a section of its own. It takes nothing.
+    /// A finished first listing of the tree being walked has shown its size,
+    /// so a later pass that is refused can say whether the whole tree,
+    /// `passes` listings of it, fits a section of its own, and whether the
+    /// room the first listing left was enough for the passes still to come.
+    /// It takes nothing.
     pub(super) fn tree_listed(&mut self, passes: u64) {
-        let listed = self.tree_start_entries - self.entries_left;
-        self.tree_needs = Some(listed.saturating_mul(passes));
+        self.tree_listing = Some(TreeListing {
+            per_pass: self.tree_start_entries - self.entries_left,
+            passes,
+            room_after_first: self.entries_left,
+        });
     }
 
     /// Count `count` entries visited. Refused when fewer than that remain,
@@ -288,8 +355,20 @@ impl WalkBudget {
     pub(super) fn visit(&mut self, count: u64) -> Result<(), WalkRefusal> {
         if count > self.entries_left {
             self.refusals += 1;
-            let fit = match self.tree_needs {
-                Some(needed) if needed <= self.limits.entries => EntryFit::Fits { needed },
+            let fit = match self.tree_listing {
+                // The first listing left room for every pass still to come
+                // at its own size, so a pass that ran out found more entries
+                // than the first did: the tree changed, and nobody before it
+                // spent what it needed.
+                Some(listing)
+                    if listing.later_passes() > 0
+                        && listing.room_after_first >= listing.later_passes() =>
+                {
+                    EntryFit::Changed
+                }
+                Some(listing) if listing.needed() <= self.limits.entries => EntryFit::Fits {
+                    needed: listing.needed(),
+                },
                 Some(_) => EntryFit::Oversized,
                 None if self.tree_start_entries >= self.limits.entries => EntryFit::Oversized,
                 None => EntryFit::Unknown,
@@ -500,6 +579,49 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_that_runs_out_with_room_for_the_first_listing_means_the_tree_changed() {
+        // Four entries listed once, with six left: a second listing of four
+        // fits. A second pass that finds more than that and runs out saw a
+        // tree that grew, and nobody before it spent what it needed.
+        let mut budget = recycle();
+        budget.begin_tree();
+        assert!(budget.visit(4).is_ok());
+        budget.tree_listed(2);
+        for _ in 0..6 {
+            assert!(budget.visit(1).is_ok());
+        }
+        assert_eq!(
+            budget.visit(1),
+            Err(entries(EntryFit::Changed, SectionKind::Recycle))
+        );
+        // The same tree after earlier trees took four of the ten: two are
+        // left, which is less than the four a second listing needs, so it is
+        // the room that ran out and the tree is only known to fit.
+        let mut budget = recycle();
+        budget.begin_tree();
+        assert!(budget.visit(4).is_ok());
+        budget.begin_tree();
+        assert!(budget.visit(4).is_ok());
+        budget.tree_listed(2);
+        assert!(budget.visit(2).is_ok());
+        assert_eq!(
+            budget.visit(1),
+            Err(entries(EntryFit::Fits { needed: 8 }, SectionKind::Recycle))
+        );
+        // Exactly enough room is enough: the tree needed all of it and no
+        // more, so one entry past it is growth.
+        let mut budget = recycle();
+        budget.begin_tree();
+        assert!(budget.visit(5).is_ok());
+        budget.tree_listed(2);
+        assert!(budget.visit(5).is_ok());
+        assert_eq!(
+            budget.visit(1),
+            Err(entries(EntryFit::Changed, SectionKind::Recycle))
+        );
+    }
+
+    #[test]
     fn spending_never_passes_the_limits_however_requests_are_refused() {
         // The bound is on what is spent, so a refused request can't push a
         // section past it and a run of refusals can't use it up.
@@ -545,8 +667,23 @@ mod tests {
         );
         let fits = words(EntryFit::Fits { needed: 8 }, SectionKind::Recycle);
         assert!(
-            fits.contains("needs 8 entries, which a section of its own has"),
+            fits.contains("though a section of its own (10 entries) holds both listings"),
             "{fits}"
+        );
+        // A recycle's words land in a plan's hashed reasons, so they carry
+        // no count: a tree that is kept anyway can gain a file without the
+        // plan hash moving, whatever the number would have been.
+        assert_eq!(
+            fits,
+            words(EntryFit::Fits { needed: 9 }, SectionKind::Recycle)
+        );
+        let changed = words(EntryFit::Changed, SectionKind::Recycle);
+        assert!(
+            changed.contains("it changed while it was being listed")
+                && changed.contains("the trees before it spent nothing it needed")
+                && !changed.contains("the trees before it had spent")
+                && !changed.contains("no recycle will cover it"),
+            "{changed}"
         );
         let content = WalkRefusal::Content {
             limit: 9,
@@ -582,11 +719,21 @@ mod tests {
             EntryFit::Oversized,
             EntryFit::Unknown,
             EntryFit::Fits { needed: 8 },
+            EntryFit::Changed,
         ] {
             let text = entries(fit, SectionKind::Measure).to_string();
             assert!(text.contains("the door can't pass"), "{text}");
             assert!(!text.contains("recycle"), "{text}");
-            assert!(text.contains("weren't measured either"), "{text}");
+            // The last declared tree has nothing after it, and a tree after
+            // an absent one was measured, so the words say "any ... that
+            // needs a walk" and never claim the trees after it weren't.
+            assert!(
+                text.contains(
+                    "any declared tree after it that needs a walk wasn't measured either"
+                ),
+                "{text}"
+            );
+            assert!(!text.contains("the declared trees after it"), "{text}");
         }
     }
 

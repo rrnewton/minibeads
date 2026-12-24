@@ -170,37 +170,60 @@ trees behind it their turn, except for the work it really did:
   cover it) or, when earlier trees spent the room, as one that fits a section
   of its own and is covered once the trees before it that were read have gone.
   Naming a tree's extents stops once the running total passes the whole
-  content limit, since the tree is refused whatever the rest holds.
+  content limit, since the tree is refused whatever the rest holds: at the
+  first extent that passes it, inside a file as well as between files. The
+  naming is still work the budget doesn't charge (a syscall or two an extent),
+  so it is bounded for one tree, which names at most the limit's worth of
+  extents, a filesystem block apiece at the least, and not for a section of
+  many fragmented trees.
 - A tree the plan keeps whatever its contents say (the assignment isn't
   finished, it's pinned, its marker is missing or isn't its own, another
   dispatch still holds it) isn't walked, allocation or build tree alike,
   because the walk can't change the answer and would spend the neighbours'
-  section on it; the plan's measurement of such a tree says "not measured". A
-  build tree kept at the coordinator's request (`--keep-build-output`) is
-  still walked, because recording its cost is what keeping it is for.
+  section on it; the plan's measurement of such a tree says "not measured",
+  and so does the measurement of a tree whose listing the budget turned away,
+  since the zero in either is no measurement. A build tree kept at the
+  coordinator's request (`--keep-build-output`) is still walked, when the
+  assignment is finished and its outputs were collected, because recording
+  its cost is what keeping it is for; on an unfinished one nothing is
+  recorded, so nothing is walked.
 
-One starvation stays, on purpose: an entry-heavy tree. Listing it is work done
-by the time it is refused, so it is charged, and it uses the section's entries
-up and keeps every tree behind it that needs a walk, recycle after recycle,
-until a person clears it. A cap on what a tree may spend while others wait
-would stop that, and was tried on paper and refused: two build trees that each
-fit alone but are each over half the section would never recycle, where today
-they recycle one per recycle. So the trees behind an entry-heavy tree don't
-progress however many times a recycle runs, small ones included, while it
-stays. Content is different: repeated recycles do progress until only trees no
-section can cover are left. Whether a person should clear an entry-heavy tree
-before its neighbours can go is for the exit review to weigh, and a test pins
-each side.
+One starvation stays, on purpose: a tree that stays and has many entries.
+Listing a tree is work done by the time it is refused, so it is charged
+whichever way it is refused. An entry-heavy tree uses the section's entries up.
+A content-oversized tree is refused for its bytes, which are never charged, but
+its listing finished first and spent entries from the section, every plan, for
+as long as it stays. Either keeps the trees behind it that need a walk and
+don't fit what it left, recycle after recycle, until a person clears it. A cap
+on what a tree may spend while others wait would stop that, and was tried on
+paper and refused: two build trees that each fit alone but are each over half
+the section would never recycle, where today they recycle one per recycle. So
+a tree behind one of them that needs more than it left doesn't progress however
+many times a recycle runs, small ones included, while it stays: the staging is
+a content-oversized allocation that lists 50 entries of a 60-entry section,
+which keeps a 21-entry neighbour that recycles alone. What content alone never
+does is starve a neighbour's content: a refused tree's bytes are never charged,
+so repeated recycles progress on content until only trees no section can cover
+are left. Whether a person should clear a tree that stays before its neighbours
+can go is for the exit review to weigh, and a test pins each side.
 
 What the refusal says about such a tree is only what the section learned, in
-three states, and it never claims more:
+four states, and it never claims more:
 
 - **Oversized**: the tree began with the whole section and ran it out, or a
   build tree's first listing showed that its two listings need more than a
   whole section. No recycle will cover it.
 - **Fits**: a build tree's first listing finished, so its size is known and a
   section of its own holds both listings; the trees before it spent the room.
-  A recycle covers it once they have gone or shrunk.
+  A recycle covers it once they have gone or shrunk. A recycle's words give no
+  count here, because a plan's reasons are hashed and a count would move the
+  hash whenever a tree that is kept anyway gained a file, refusing a recycle
+  over a neighbour that was never going to be removed; a tree that stays
+  refused can grow without moving the plan hash, until it changes state.
+- **Changed**: a build tree's first listing finished with room left for a
+  second of the same size, and the second ran out anyway, so the tree grew
+  while it was being listed. The trees before it spent nothing it needed, and
+  the words say so, and that it isn't covered while it keeps changing.
 - **Unknown**: the tree began after earlier trees had spent part of the section
   and the walk stopped before learning its size. The plan says the budget ran
   out there, that it can't tell whether the tree fits alone, and that it isn't
@@ -212,8 +235,10 @@ three states, and it never claims more:
 
 The check-writable and finish doors measure declared build trees under the
 same budget, and their refusals use their own words: an unmeasured tree fails
-the door until it shrinks or the dispatch stops declaring it, and the trees
-after it weren't measured either. No recycle comes into it.
+the door until it shrinks or the dispatch stops declaring it, and any
+declared tree after it that needs a walk wasn't measured either. The tree the
+door refused is recorded as "not measured", not as zero bytes. No recycle
+comes into it.
 
 Assignment commands never run core transaction recovery. A pending core
 journal refuses reads and mutations alike by name, which is what keeps

@@ -44,20 +44,30 @@ pub(super) struct BuildWalk {
 }
 
 impl BuildWalk {
+    /// A present tree nobody measured. Its zero allocated bytes would pass
+    /// for a measurement, so the note says what happened instead, in one
+    /// spelling whether the plan chose not to walk the tree or the budget
+    /// turned its listing away.
+    fn not_measured(declared: &str, problems: Vec<String>, why: &str) -> Self {
+        let mut skipped = measurement(declared, true);
+        skipped.notes.push(format!("not measured: {why}"));
+        Self {
+            measurement: skipped,
+            problems,
+            digest: None,
+            uncoverable: Vec::new(),
+        }
+    }
+
     /// A present tree the plan chose not to walk, because it keeps the tree
     /// whatever it holds and a walk could only spend the section the trees
     /// after it share. The measurement says so instead of passing for zero.
     pub(super) fn unwalked(declared: &str) -> Self {
-        let mut skipped = measurement(declared, true);
-        skipped.notes.push(
-            "not measured: the plan keeps it whatever it holds, so walking it could only spend the section the trees after it share".into(),
-        );
-        Self {
-            measurement: skipped,
-            problems: Vec::new(),
-            digest: None,
-            uncoverable: Vec::new(),
-        }
+        Self::not_measured(
+            declared,
+            Vec::new(),
+            "the plan keeps it whatever it holds, so walking it could only spend the section the trees after it share",
+        )
     }
 }
 
@@ -289,14 +299,15 @@ fn walk_build_directory_once(
         };
         for entry in entries {
             if let Err(refusal) = budget.visit(1) {
-                return BuildWalk {
-                    measurement: measurement(declared, true),
-                    problems: vec![format!(
+                // The listing stopped, so the zero here isn't a measurement,
+                // and it says so the way a tree the plan never walked does.
+                return BuildWalk::not_measured(
+                    declared,
+                    vec![format!(
                         "build-output: {declared} couldn't be fully measured, so the measurement stops there: {refusal}"
                     )],
-                    digest: None,
-                    uncoverable: Vec::new(),
-                };
+                    "the section's entry budget turned its listing away, so the zero allocated bytes recorded here isn't what the tree holds",
+                );
             }
             match entry {
                 Ok(entry) => {

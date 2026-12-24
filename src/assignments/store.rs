@@ -4736,16 +4736,26 @@ fn allocation_digest(dir: &Path, budget: &mut WalkBudget) -> std::result::Result
         classified.push((path, relative, meta));
     }
     // Name every file's extents before reading any of them. That costs a
-    // syscall or two a file and no content, and it lets the tree's whole
+    // syscall or two an extent and no content, and it lets the tree's whole
     // content be charged, or refused for free, in one request.
     let mut extents: Vec<Option<Vec<(u64, u64)>>> = Vec::with_capacity(classified.len());
     let mut total: u64 = 0;
+    let mut complete = true;
     for (path, relative, meta) in &classified {
         if meta.file_type().is_symlink() || meta.is_dir() {
             extents.push(None);
             continue;
         }
-        let named = file_extents(path, meta.len()).map_err(|e| format!("{relative}: {e}"))?;
+        // The file stops being named at the first extent that takes the
+        // tree's total past the whole content limit, inside the file as well
+        // as between files, so one fragmented file can't cost a syscall for
+        // every extent it has under the lock.
+        let named = file_extents(
+            path,
+            meta.len(),
+            budget.content_limit().saturating_sub(total),
+        )
+        .map_err(|e| format!("{relative}: {e}"))?;
         total = total.saturating_add(named.iter().map(|(start, end)| end - start).sum());
         extents.push(Some(named));
         // Past the whole content limit the tree is refused whatever the
@@ -4753,11 +4763,12 @@ fn allocation_digest(dir: &Path, budget: &mut WalkBudget) -> std::result::Result
         // spend syscalls, unbudgeted, on a tree that is already named as
         // too big. The charge below refuses it with the total so far.
         if total > budget.content_limit() {
+            complete = false;
             break;
         }
     }
     budget.hash(total).map_err(|refusal| refusal.to_string())?;
-    if extents.len() != classified.len() {
+    if !complete {
         // The early stop above is always refused by the charge, so this is
         // unreachable; but a digest over a partly named tree must never be
         // returned, so a broken assumption keeps the tree instead.
@@ -4791,9 +4802,14 @@ fn allocation_digest(dir: &Path, budget: &mut WalkBudget) -> std::result::Result
 /// `SEEK_HOLE` name the allocated extents on Unix; a filesystem that won't
 /// name them gets the whole file as one range, so what is charged is what
 /// will be read either way.
-fn file_extents(path: &Path, len: u64) -> std::result::Result<Vec<(u64, u64)>, String> {
+///
+/// `past` is how many bytes of data the caller still has room for. Naming
+/// stops at the first extent that takes the running total past it, and what
+/// comes back is then a prefix the caller must not hash, only report as too
+/// big.
+fn file_extents(path: &Path, len: u64, past: u64) -> std::result::Result<Vec<(u64, u64)>, String> {
     let file = fs::File::open(path).map_err(|e| e.to_string())?;
-    Ok(data_extents(&file, len).unwrap_or_else(|| vec![(0, len)]))
+    Ok(data_extents(&file, len, past).unwrap_or_else(|| vec![(0, len)]))
 }
 
 /// One file's contents, hashed over the bytes the disk actually holds. The
@@ -4835,13 +4851,24 @@ fn hash_file_contents(
         .collect())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many extents `data_extents` named on this thread, so a test can see
+    /// where a stop landed, through the plan, without depending on who runs it.
+    pub(super) static EXTENTS_NAMED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The extents `SEEK_DATA` and `SEEK_HOLE` name, stopping at the first one
+/// that takes their running total past `past` bytes. A filesystem that won't
+/// name extents answers `None`.
 #[cfg(unix)]
-fn data_extents(file: &fs::File, len: u64) -> Option<Vec<(u64, u64)>> {
+pub(super) fn data_extents(file: &fs::File, len: u64, past: u64) -> Option<Vec<(u64, u64)>> {
     use std::os::unix::io::AsRawFd;
     if len == 0 {
         return Some(Vec::new());
     }
     let mut extents = Vec::new();
+    let mut named: u64 = 0;
     let mut offset: i64 = 0;
     let len_i64 = i64::try_from(len).ok()?;
     while offset < len_i64 {
@@ -4861,14 +4888,21 @@ fn data_extents(file: &fs::File, len: u64) -> Option<Vec<(u64, u64)>> {
         if hole <= data {
             return None;
         }
-        extents.push((data as u64, (hole.min(len_i64)) as u64));
+        let end = hole.min(len_i64) as u64;
+        extents.push((data as u64, end));
+        #[cfg(test)]
+        EXTENTS_NAMED.with(|count| count.set(count.get() + 1));
+        named = named.saturating_add(end.saturating_sub(data as u64));
+        if named > past {
+            return Some(extents);
+        }
         offset = hole;
     }
     Some(extents)
 }
 
 #[cfg(not(unix))]
-fn data_extents(_file: &fs::File, _len: u64) -> Option<Vec<(u64, u64)>> {
+pub(super) fn data_extents(_file: &fs::File, _len: u64, _past: u64) -> Option<Vec<(u64, u64)>> {
     None
 }
 
@@ -5180,7 +5214,10 @@ impl AssignmentStore {
                 .unwrap_or_else(|| self.build_removal_blockers(loaded, view, declared, &dir)),
         );
         problems.extend(walk.uncoverable.iter().cloned());
-        if walk.digest.is_none() && walk.problems.is_empty() {
+        // A tree the plan chose not to walk has no digest because nobody
+        // looked, and the reason it is kept is already in `problems`; saying
+        // a plan digest "couldn't" cover it reads as an attempt that failed.
+        if !skip_walk && walk.digest.is_none() && walk.problems.is_empty() {
             problems.push(format!(
                 "{} couldn't be covered by a plan digest",
                 dir.display()
