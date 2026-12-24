@@ -435,16 +435,21 @@ impl AssignmentStore {
     /// human issue: a pending core journal refuses by name until a core
     /// command recovers it.
     ///
-    /// What may run under it is bounded, because every other command waits
+    /// What may run under it is budgeted, because every other command waits
     /// behind the holder, reads included. Journal work is small. The long
     /// sections are filesystem walks of trees outside the store: executing
-    /// a recycle (two walks of each allocation, each bounded at 2 GiB of
-    /// hashed content, then the removal) and the finish and writable-set
-    /// guards over declared build trees. Those stay inside the lock because
-    /// their result is recorded against the journal state they read, so the
-    /// waiter's budget is sized past them instead (`crate::lock`); the
-    /// read-only recycle plan, which is the walk anyone can ask for at any
-    /// time, takes its snapshot under the lock and walks outside it.
+    /// a recycle (two walks, the plan's and the recheck's, each spending its
+    /// own section budget of a million entries and 2 GiB of hashed content
+    /// across every tree the assignment declares, then the removal of what
+    /// they covered) and the check-writable and finish doors' measurements
+    /// of declared build trees, each its own section of the same size
+    /// (`super::walk`). Those stay inside the lock because their result is
+    /// recorded against the journal state they read, so the waiter's budget
+    /// is sized past them instead (`crate::lock`); the read-only recycle
+    /// plan, which is the walk anyone can ask for at any time, takes its
+    /// snapshot under the lock and walks outside it. A few fixed costs sit
+    /// outside any budget (probing an absent tree, the writable paths a
+    /// caller lists, loading the journal), and the sizing doesn't price them.
     pub(super) fn lock(&self) -> Result<Lock> {
         if !self.is_initialized() {
             return Err(AssignmentError::NotInitialized(self.beads_dir.clone()));
@@ -4664,7 +4669,10 @@ enum FlushAttempt {
 /// The budget isn't this allocation's own. It is the section's
 /// (`super::walk`), shared with every other allocation and build tree the
 /// same recycle reads, so an assignment can't buy more time under the lock
-/// by declaring more trees.
+/// by declaring more trees. Content is charged for the whole tree at once,
+/// after every entry is classified and every file's extents are named and
+/// before any byte is read, so a tree whose contents don't fit is refused
+/// having spent no content at all and the trees after it keep the section.
 fn allocation_digest(dir: &Path, budget: &mut WalkBudget) -> std::result::Result<String, String> {
     fn identity(meta: &fs::Metadata) -> String {
         #[cfg(unix)]
@@ -4679,6 +4687,7 @@ fn allocation_digest(dir: &Path, budget: &mut WalkBudget) -> std::result::Result
         }
     }
     let root_meta = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    budget.begin_tree();
     let mut found: Vec<PathBuf> = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     let mut visited_dirs: std::collections::BTreeSet<String> =
@@ -4724,8 +4733,23 @@ fn allocation_digest(dir: &Path, budget: &mut WalkBudget) -> std::result::Result
         }
         classified.push((path, relative, meta));
     }
-    let mut lines = vec![format!("dir . {}", identity(&root_meta))];
+    // Name every file's extents before reading any of them. That costs a
+    // syscall or two a file and no content, and it lets the tree's whole
+    // content be charged, or refused for free, in one request.
+    let mut extents: Vec<Option<Vec<(u64, u64)>>> = Vec::with_capacity(classified.len());
+    let mut total: u64 = 0;
     for (path, relative, meta) in &classified {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            extents.push(None);
+            continue;
+        }
+        let named = file_extents(path, meta.len()).map_err(|e| format!("{relative}: {e}"))?;
+        total = total.saturating_add(named.iter().map(|(start, end)| end - start).sum());
+        extents.push(Some(named));
+    }
+    budget.hash(total).map_err(|refusal| refusal.to_string())?;
+    let mut lines = vec![format!("dir . {}", identity(&root_meta))];
+    for ((path, relative, meta), named) in classified.iter().zip(&extents) {
         if meta.file_type().is_symlink() {
             let target = fs::read_link(path).map_err(|e| format!("{relative}: {e}"))?;
             lines.push(format!(
@@ -4736,7 +4760,7 @@ fn allocation_digest(dir: &Path, budget: &mut WalkBudget) -> std::result::Result
         } else if meta.is_dir() {
             lines.push(format!("dir {relative} {}", identity(meta)));
         } else {
-            let hash = hash_file_contents(path, meta.len(), budget)
+            let hash = hash_file_contents(path, meta.len(), named.as_deref().unwrap_or(&[]))
                 .map_err(|e| format!("{relative}: {e}"))?;
             lines.push(format!(
                 "file {relative} {} {} {hash}",
@@ -4748,27 +4772,32 @@ fn allocation_digest(dir: &Path, budget: &mut WalkBudget) -> std::result::Result
     Ok(sha256_hex(lines.join("\n").as_bytes()))
 }
 
-/// One file's contents, hashed over the bytes the disk actually holds.
-/// `SEEK_DATA`/`SEEK_HOLE` name the allocated extents on Unix, and the
-/// offsets ride in the hash beside the bytes, so a sparse file costs its
-/// real data and a hole can't move without changing the digest. A
-/// filesystem that won't name extents gets the plain read, still under
-/// the caller's budget, which is checked before any read starts.
+/// The byte ranges of one file the disk actually holds. `SEEK_DATA` and
+/// `SEEK_HOLE` name the allocated extents on Unix; a filesystem that won't
+/// name them gets the whole file as one range, so what is charged is what
+/// will be read either way.
+fn file_extents(path: &Path, len: u64) -> std::result::Result<Vec<(u64, u64)>, String> {
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    Ok(data_extents(&file, len).unwrap_or_else(|| vec![(0, len)]))
+}
+
+/// One file's contents, hashed over the bytes the disk actually holds. The
+/// extents come from [`file_extents`], and their offsets ride in the hash
+/// beside the bytes, so a sparse file costs its real data and a hole can't
+/// move without changing the digest. The caller has already charged these
+/// bytes to its budget, before any read of the tree started.
 fn hash_file_contents(
     path: &Path,
     len: u64,
-    budget: &mut WalkBudget,
+    extents: &[(u64, u64)],
 ) -> std::result::Result<String, String> {
     use sha2::{Digest, Sha256};
     use std::io::{Read, Seek, SeekFrom};
     let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
-    let extents = data_extents(&file, len).unwrap_or_else(|| vec![(0, len)]);
-    let total: u64 = extents.iter().map(|(start, end)| end - start).sum();
-    budget.hash(total).map_err(|refusal| refusal.to_string())?;
     let mut hasher = Sha256::new();
     hasher.update(len.to_le_bytes());
     let mut buffer = [0u8; 65_536];
-    for (start, end) in extents {
+    for &(start, end) in extents {
         hasher.update(start.to_le_bytes());
         hasher.update(end.to_le_bytes());
         file.seek(SeekFrom::Start(start))
@@ -4852,12 +4881,18 @@ impl AssignmentStore {
         })
     }
 
+    /// `cover` says whether the caller could still remove this allocation.
+    /// The digest walk is the one costly step, and it only matters to a
+    /// removal, so an allocation that is kept regardless (already a problem
+    /// of the caller's, or one found here) isn't walked and spends nothing
+    /// from the section; the plan names why it stays without it.
     fn inspect_allocation(
         &self,
         config: &Config,
         view: &AssignmentView,
         allocation: &AllocationId,
         budget: &mut WalkBudget,
+        cover: bool,
     ) -> (Option<PathBuf>, Vec<String>, Option<String>, MarkerState) {
         let Some(root) = self.scratch_root(config) else {
             return (
@@ -4918,6 +4953,9 @@ impl AssignmentStore {
                 "{} doesn't resolve to exactly its own place under the prototype's scratch root",
                 path.display()
             ));
+        }
+        if !cover || !problems.is_empty() {
+            return (Some(path), problems, None, marker);
         }
         let digest = match allocation_digest(&path, budget) {
             Ok(digest) => Some(digest),
@@ -5197,8 +5235,18 @@ impl AssignmentStore {
                     continue;
                 }
             }
-            let (path, filesystem, digest, marker) =
-                self.inspect_allocation(&loaded.config, view, allocation, &mut budget);
+            // A tree that stays whatever its digest says isn't walked: the
+            // walk can't change the answer, and what it would spend is the
+            // neighbours' (a pinned or unfinished assignment's trees
+            // otherwise spend the section on data nothing was going to
+            // remove).
+            let (path, filesystem, digest, marker) = self.inspect_allocation(
+                &loaded.config,
+                view,
+                allocation,
+                &mut budget,
+                problems.is_empty(),
+            );
             problems.extend(filesystem);
             let (action, reasons) = if problems.is_empty() {
                 let mut reasons = vec![
@@ -5398,8 +5446,13 @@ impl AssignmentStore {
             // the directory once more at the last moment. A same-user
             // process can still swap data after this; closing that window
             // needs a quarantine rename with its own crash states.
-            let (_, problems, digest, _) =
-                self.inspect_allocation(&loaded.config, &view, &entry.allocation_id, &mut recheck);
+            let (_, problems, digest, _) = self.inspect_allocation(
+                &loaded.config,
+                &view,
+                &entry.allocation_id,
+                &mut recheck,
+                true,
+            );
             if !problems.is_empty() || digest != entry.digest {
                 kept.push(format!(
                     "{}: the directory changed since the plan ({}), so unsure data is kept",

@@ -138,19 +138,23 @@ pub(super) fn walk_build_directory_between(
             uncoverable: Vec::new(),
         };
     }
+    budget.begin_tree();
     let initial = seen.clone();
     let mut first_seen = initial.clone();
+    let refused_before = budget.refusals();
     let first = walk_build_directory_once(root, declared, &mut first_seen, budget);
-    // Both passes spend the budget, since both do the work. A section that
-    // ran out says so as itself: comparing a pass that finished with one
-    // that was cut off would report a tree that moved when it didn't.
-    if budget.spent_out() {
+    // Both passes spend the budget, since both do the work. A pass the
+    // budget turned away says so as itself: comparing one that finished
+    // with one that was cut off would report a tree that moved when it
+    // didn't. The count is taken against this walk's start, because a
+    // refusal an earlier tree met says nothing about this one.
+    if budget.refusals() != refused_before {
         return first;
     }
     between();
     let mut second_seen = initial;
     let mut second = walk_build_directory_once(root, declared, &mut second_seen, budget);
-    if budget.spent_out() {
+    if budget.refusals() != refused_before {
         return second;
     }
     *seen = second_seen;

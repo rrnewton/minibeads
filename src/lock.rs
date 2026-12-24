@@ -12,13 +12,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// inside its own attempt counts too.
 ///
 /// It is sized from the longest section a caller runs under the lock, and
-/// that section is bounded rather than guessed at. The assignment store walks
-/// scratch allocations and build trees under the lock (a recycle's plan, the
-/// recheck inside executing one, and the finish door's measurement), and
-/// each of those spends one shared budget of a million entries and 2 GiB of
-/// hashed content however many trees an assignment declares
-/// (`assignments::walk`). A recycle makes two such walks and then removes
-/// only what they covered. At the rates in the assignment README (about 20
+/// that section's walking is budgeted rather than guessed at. The assignment
+/// store walks scratch allocations and build trees under the lock (a
+/// recycle's plan, the recheck inside executing one, and the check-writable
+/// and finish doors' measurements), and each of those spends one shared
+/// budget of a million entries and 2 GiB of hashed content however many
+/// trees an assignment declares (`assignments::walk`). A recycle makes two
+/// such walks and then removes only what they covered. A few fixed costs sit
+/// outside any budget (an absent tree, the writable paths a caller lists,
+/// loading the journal), and this sizing doesn't price them. At the rates in the assignment README (about 20
 /// microseconds an entry, 100 MiB/s of hashing on a cold disk) that is about
 /// 100 seconds at the bound, and 120 is that with a margin. A section that
 /// finishes inside its budget on a faster disk takes far less, and dead

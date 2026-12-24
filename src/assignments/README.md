@@ -138,17 +138,52 @@ anyway.
 
 That budget belongs to the section, not to a tree. One recycle spends a single
 budget of a million entries and 2 GiB of hashed content across every allocation
-and build tree its assignment declares (`walk.rs`), in declared order, and a
-tree that arrives after it ran out is kept by name even if it is small, because
-an assignment could otherwise declare its way to any hold time it liked. A
-build tree is listed twice, to catch growth during its own measurement, and
-spends twice its size. Three sections run under that budget, each with a fresh
-one: the recycle plan, the recheck inside executing a recycle (which reads only
-what the plan chose to remove, so it can't run out on a tree the plan covered),
-and the finish door's measurement of the declared build trees. Removal has no
-budget of its own because only a tree a walk covered within its budget is ever
-removed. A tree too big for the budget alone stays kept for good; the budget is
-a bound on the hold, not a promise that every tree recycles.
+and build tree its assignment declares (`walk.rs`), in declared order, and an
+assignment can't declare its way to any hold time it likes, because what the
+section spends never passes those limits. A build tree is listed twice, to
+catch growth during its own measurement, and spends twice its size. Four
+sections run under that budget, each with a fresh one: the recycle plan, the
+recheck inside executing a recycle (which reads only what the plan chose to
+remove, so it can't run out on a tree the plan covered), and the declared build
+trees' measurement at each of two doors, check-writable and the finish door,
+which share one measuring function and each cost less than a recycle's two
+walks. Removal has no budget of its own because only a tree a walk covered
+within its budget is ever removed. The budget is a bound on the hold, not a
+promise that every tree recycles.
+
+What it charges is work done, so a tree that is turned away mustn't cost the
+trees behind it their turn:
+
+- A refused request takes nothing and doesn't stick. A tree the section can't
+  take is kept by name and the section carries on, so a small tree after a big
+  one is still covered.
+- A tree's content is charged once, before any of it is read, after every entry
+  is classified and every file's allocated extents are named. A tree whose
+  contents don't fit, however they are spread across its files, is refused
+  having read nothing and spent nothing. This is what the cold delta review
+  staged: one 2,100 MiB file in a first allocation and a line of text in a
+  second used to keep both, recycle after recycle, though the refusal had
+  spent almost nothing. Now the second recycles, and the first stays, named as
+  bigger than the whole content budget (so no recycle will cover it) or, when
+  earlier trees spent the room, as one a later recycle will cover.
+- An allocation the plan keeps whatever its contents say (the assignment isn't
+  finished, it's pinned, its marker is missing or isn't its own) isn't walked,
+  because the walk can't change the answer and would spend the neighbours'
+  section on it. Build trees are still measured, because a kept tree's cost is
+  recorded.
+
+One starvation stays, on purpose: an entry-heavy tree. Listing it is work done
+by the time it is refused, so it is charged, and a tree bigger than the whole
+entry budget uses the section up and keeps the trees behind it until a person
+clears it. The plan names it as bigger than the whole entry budget and the
+others as kept after the trees before them spent the section, so the cause is
+read off the plan, and nothing is lost. A cap on what a tree may spend while
+others wait would stop that, and was tried on paper and refused: two build trees
+that each fit alone but are each over half the section would never recycle,
+where today they recycle one per recycle. Repeated recycles progress either way
+until only trees no section can cover are left; what differs is whether the
+oversized tree is cleared by a person before its neighbours can go, which is
+for the exit review to weigh, and a test pins each side.
 
 Assignment commands never run core transaction recovery. A pending core
 journal refuses reads and mutations alike by name, which is what keeps
@@ -456,7 +491,7 @@ A timeout is therefore not proof of a hung holder. A recycle at the bound on a
 disk slower than those rates can outlast the wait while doing exactly what it
 should, and a person reading exit 69 should look at who holds the lock before
 removing it (the error names the holder). What the budget buys is that the
-answer is bounded, where before it depended on how many trees the work declared;
+answer doesn't depend on how many trees the work declared;
 exit 69 is the expected answer to a read that arrives behind a large recycle,
 and it is safe to retry. `MB_LOCK_WAIT_MS` replaces the default for one process.
 The read-only recycle plan takes only its snapshot under the lock and walks
@@ -488,11 +523,14 @@ Limits, stated plainly:
   mutation aren't excluded by it.
 - **Drop** checks the lock's content and inode and then removes by path, so a
   replacement between the check and the removal still loses its lock.
-- **A lock timeout can mean honest long work.** The sections that hold the lock
-  longest are budgeted, so the longest hold is bounded, but the bound is priced
-  at stated rates and a slower disk can exceed it. Exit 69 says the store was
-  busy and nothing was written, not that the holder is hung. Nothing removes a
-  live holder's lock, on purpose.
+- **A lock timeout can mean honest long work.** The walks that hold the lock
+  longest are budgeted, so what they spend is bounded, but the bound is priced
+  at stated rates and a slower disk can exceed it. Fixed costs sit outside any
+  budget and the pricing doesn't include them: probing a tree that is absent
+  (2,000 absent allocations recycled in 0.07 seconds in the cold review's
+  measurement), the writable paths a caller lists, and loading the journal. Exit
+  69 says the store was busy and nothing was written, not that the holder is
+  hung. Nothing removes a live holder's lock, on purpose.
 - **A recycle killed inside its removal can leave an allocation only a person
   can clear.** If the deletion takes the marker before the kill lands, the retry
   finds a tree it can't prove it owns and keeps it by name, exiting 3 with

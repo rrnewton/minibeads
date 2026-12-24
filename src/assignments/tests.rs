@@ -9990,7 +9990,7 @@ fn allocations_and_build_trees_spend_one_entry_budget() {
 }
 
 #[test]
-fn the_finish_door_measures_declared_trees_under_one_entry_budget() {
+fn the_check_door_measures_declared_trees_under_one_entry_budget() {
     let f = Fixture::new();
     f.dispatch_build("a", &["t-1", "t-2"], 64 * 1024 * 1024);
     f.claim_worker("a");
@@ -10025,6 +10025,303 @@ fn the_finish_door_measures_declared_trees_under_one_entry_budget() {
         }
     }
     assert!(g.check(worker(), "a", 25, &[]).passed);
+}
+
+#[test]
+fn the_finish_door_rewalks_declared_trees_under_one_entry_budget() {
+    // The finish door is its own section: it rewalks what the check
+    // measured, with a fresh budget, so this is the door itself and not
+    // the check door that shares its measuring function.
+    let f = Fixture::new();
+    f.dispatch_build("a", &["t-1", "t-2"], 64 * 1024 * 1024);
+    f.claim_worker("a");
+    for tree in ["t-1", "t-2"] {
+        for n in 0..20 {
+            f.write_work(&format!("{tree}/out-{n}.o"), "object");
+        }
+    }
+    // The check passes under the production budget and records its verdict.
+    assert!(f.check(worker(), "a", 25, &[]).passed);
+    // About 42 entry visits a tree, so 60 covers one and not both.
+    let f = f.with_walk_limits(WalkLimits {
+        entries: 60,
+        content_bytes: 64 * 1024 * 1024,
+    });
+    let outcome = f.finish_build("a");
+    assert!(!outcome.accepted, "{outcome:?}");
+    assert!(
+        outcome
+            .refusals
+            .iter()
+            .any(|r| r.contains("entry budget") && r.contains("rewalked at the finish door")),
+        "{:?}",
+        outcome.refusals
+    );
+}
+
+/// The bytes one allocation holds, the way the plan's content budget counts
+/// them for files that aren't sparse.
+fn allocation_bytes(f: &Fixture, allocation: &str) -> u64 {
+    fs::read_dir(f.scratch.join(allocation))
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap().len())
+        .sum()
+}
+
+#[test]
+fn an_oversized_first_allocation_doesnt_starve_a_one_line_second() {
+    // The cold review's staging at a scale a test can afford: a first
+    // allocation holding one file a little over the content budget (the
+    // review wrote 2,100 MiB against 2,048), and a second holding a line.
+    // The content check refuses before it reads anything, so it spent
+    // nothing, yet the second allocation was kept too, plan after plan.
+    let f = Fixture::new();
+    f.recyclable("a", &["s-1", "s-2"], &[], 1);
+    fs::write(f.scratch.join("s-1/big.bin"), vec![7u8; 2100]).unwrap();
+    assert!(allocation_bytes(&f, "s-2") < 2048);
+    let f = f.with_walk_limits(WalkLimits {
+        entries: 10_000,
+        content_bytes: 2048,
+    });
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    let actions: Vec<&str> = plan.entries.iter().map(|e| e.action.as_str()).collect();
+    assert_eq!(actions, ["keep", "remove"], "{plan:?}");
+    let reasons = plan.entries[0].reasons.join("; ");
+    assert!(
+        reasons.contains("bigger than the whole content budget (2048 bytes")
+            && reasons.contains("no recycle will cover it"),
+        "{reasons}"
+    );
+    let report = f
+        .store
+        .recycle(&f.m(coord(), 60), &id("a"), Some(&plan.plan_hash))
+        .unwrap();
+    assert_eq!(report.removed, [AllocationId::parse("s-2").unwrap()]);
+    assert_eq!(report.kept.len(), 1, "{report:?}");
+    assert!(!f.scratch.join("s-2").exists());
+    assert!(
+        f.scratch.join("s-1/big.bin").is_file(),
+        "the oversized tree is kept, whole"
+    );
+}
+
+#[test]
+fn repeated_recycles_progress_until_only_the_oversized_tree_stays_named() {
+    // Oversized first, then two neighbours that fit the section one at a
+    // time and not together. Each recycle covers what the budget allows and
+    // the next gets the rest, until the one tree no section can cover is
+    // all that is left, named, and the same plan keeps saying so.
+    let f = Fixture::new();
+    f.recyclable("a", &["s-1", "s-2", "s-3"], &[], 1);
+    fs::write(f.scratch.join("s-1/big.bin"), vec![7u8; 2100]).unwrap();
+    for neighbour in ["s-2", "s-3"] {
+        fs::write(f.scratch.join(neighbour).join("more.bin"), vec![3u8; 1100]).unwrap();
+    }
+    let one = allocation_bytes(&f, "s-2");
+    assert!(
+        one <= 2048 && 2 * one > 2048,
+        "the neighbours were meant to fit one a section: {one} bytes each"
+    );
+    let f = f.with_walk_limits(WalkLimits {
+        entries: 10_000,
+        content_bytes: 2048,
+    });
+    let mut removed = Vec::new();
+    for round in 0..4i64 {
+        let plan = f.store.recycle_plan(&id("a")).unwrap();
+        let report = f
+            .store
+            .recycle(&f.m(coord(), 60 + round), &id("a"), Some(&plan.plan_hash))
+            .unwrap();
+        removed.push(
+            report
+                .removed
+                .iter()
+                .map(|a| a.as_str().to_owned())
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(
+        removed,
+        [vec!["s-2"], vec!["s-3"], Vec::<&str>::new(), Vec::new()],
+        "each recycle that could cover a neighbour did, and then none had one to cover"
+    );
+    assert!(f.scratch.join("s-1/big.bin").is_file());
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    assert_eq!(plan.entries[0].action, "keep", "{plan:?}");
+    assert!(
+        plan.entries[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("bigger than the whole content budget")),
+        "{:?}",
+        plan.entries[0].reasons
+    );
+    assert!(
+        plan.entries[1..].iter().all(|e| e.action == "absent"),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn files_that_each_fit_but_not_together_are_refused_before_any_is_read() {
+    // Charging a file at a time read the first one and refused the second,
+    // so the tree spent most of the section and then kept everything behind
+    // it. The tree's content is charged once, up front.
+    let f = Fixture::new();
+    f.recyclable("a", &["s-1", "s-2", "s-3"], &[], 1);
+    for name in ["x.bin", "y.bin"] {
+        fs::write(f.scratch.join("s-1").join(name), vec![5u8; 1500]).unwrap();
+    }
+    assert!(allocation_bytes(&f, "s-2") + allocation_bytes(&f, "s-3") <= 2048);
+    let f = f.with_walk_limits(WalkLimits {
+        entries: 10_000,
+        content_bytes: 2048,
+    });
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    let actions: Vec<&str> = plan.entries.iter().map(|e| e.action.as_str()).collect();
+    assert_eq!(actions, ["keep", "remove", "remove"], "{plan:?}");
+    assert!(plan.entries[0].digest.is_none());
+}
+
+#[test]
+fn a_tree_that_fits_a_fresh_section_is_told_to_wait_for_one() {
+    // A tree the section can't take now, because earlier trees spent its
+    // room, isn't oversized: the refusal says a later recycle has the room,
+    // and the later recycle does.
+    let f = Fixture::new();
+    f.recyclable("a", &["s-1", "s-2"], &[], 1);
+    for neighbour in ["s-1", "s-2"] {
+        fs::write(f.scratch.join(neighbour).join("more.bin"), vec![3u8; 1100]).unwrap();
+    }
+    let f = f.with_walk_limits(WalkLimits {
+        entries: 10_000,
+        content_bytes: 2048,
+    });
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    let actions: Vec<&str> = plan.entries.iter().map(|e| e.action.as_str()).collect();
+    assert_eq!(actions, ["remove", "keep"], "{plan:?}");
+    let reasons = plan.entries[1].reasons.join("; ");
+    assert!(
+        reasons.contains("a recycle after the others have gone has the room")
+            && !reasons.contains("no recycle will cover it"),
+        "{reasons}"
+    );
+    let report = f
+        .store
+        .recycle(&f.m(coord(), 60), &id("a"), Some(&plan.plan_hash))
+        .unwrap();
+    assert_eq!(report.removed, [AllocationId::parse("s-1").unwrap()]);
+    let again = f.store.recycle_plan(&id("a")).unwrap();
+    assert_eq!(again.entries[1].action, "remove", "{again:?}");
+}
+
+#[test]
+fn a_tree_that_is_kept_whatever_it_holds_isnt_walked() {
+    // Walking an allocation can't change the answer when the assignment
+    // isn't finished, so it spends none of the section: the budget is for
+    // work that could end in a removal, not for data nothing was going to
+    // remove. Both allocations are kept for the real reason, and neither
+    // is blamed on the budget.
+    let f = Fixture::new();
+    f.dispatch_with("a", |facts| {
+        facts.allocations = ["s-1", "s-2"]
+            .iter()
+            .map(|a| AllocationId::parse(a).unwrap())
+            .collect();
+    });
+    f.claim_worker("a");
+    for allocation in ["s-1", "s-2"] {
+        for n in 0..30 {
+            fs::write(f.scratch.join(allocation).join(format!("out-{n}.txt")), "x").unwrap();
+        }
+    }
+    let f = f.with_walk_limits(WalkLimits {
+        entries: 40,
+        content_bytes: 64 * 1024 * 1024,
+    });
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    for entry in &plan.entries {
+        assert_eq!(entry.action, "keep", "{plan:?}");
+        assert!(entry.digest.is_none(), "{entry:?}");
+        let reasons = entry.reasons.join("; ");
+        assert!(
+            reasons.contains("not terminal in a recyclable way"),
+            "{reasons}"
+        );
+        assert!(!reasons.contains("budget"), "{reasons}");
+    }
+}
+
+#[test]
+fn an_entry_heavy_tree_that_runs_the_section_out_is_named_and_keeps_those_behind_it() {
+    // The one starvation that stays, on purpose (`walk`): listing a tree is
+    // work done by the time it is refused, so it is charged, and a tree
+    // bigger than the whole entry budget uses the section up. It is named
+    // as bigger than any section, the data is kept, and the neighbours wait
+    // for a person to clear it. Capping what a tree may spend while others
+    // wait would also strand honest trees, which the next test shows.
+    let f = Fixture::new();
+    f.recyclable("a", &["s-1", "s-2"], &[], 1);
+    for n in 0..100 {
+        fs::write(f.scratch.join("s-1").join(format!("extra-{n}.txt")), "x").unwrap();
+    }
+    let f = f.with_walk_limits(WalkLimits {
+        entries: 60,
+        content_bytes: 64 * 1024 * 1024,
+    });
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    let actions: Vec<&str> = plan.entries.iter().map(|e| e.action.as_str()).collect();
+    assert_eq!(actions, ["keep", "keep"], "{plan:?}");
+    assert!(
+        plan.entries[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("bigger than the whole entry budget (60 entries")),
+        "{:?}",
+        plan.entries[0].reasons
+    );
+    assert!(
+        plan.entries[1]
+            .reasons
+            .iter()
+            .any(|r| r.contains("after the trees before it")),
+        "{:?}",
+        plan.entries[1].reasons
+    );
+    // Nothing is lost, and once a person clears the oversized tree the
+    // neighbour recycles.
+    fs::remove_dir_all(f.scratch.join("s-1")).unwrap();
+    let after = f.store.recycle_plan(&id("a")).unwrap();
+    assert_eq!(after.entries[1].action, "remove", "{after:?}");
+}
+
+#[test]
+fn two_honest_trees_that_each_need_most_of_the_section_recycle_one_per_recycle() {
+    // Why a tree isn't capped at a share of the section while others wait:
+    // two build trees that each fit alone and are each more than half of it
+    // would never recycle. Walked in declared order, one goes per recycle.
+    let f = Fixture::new();
+    f.recyclable("a", &[], &["t-1", "t-2"], 20);
+    // About 42 entry visits a tree, listed twice, against a section of 70.
+    let f = f.with_walk_limits(WalkLimits {
+        entries: 70,
+        content_bytes: 64 * 1024 * 1024,
+    });
+    let first = f.store.recycle_plan(&id("a")).unwrap();
+    assert_eq!(first.build_output[0].action, "remove", "{first:?}");
+    assert_eq!(first.build_output[1].action, "keep", "{first:?}");
+    f.store
+        .recycle(&f.m(coord(), 60), &id("a"), Some(&first.plan_hash))
+        .unwrap();
+    assert!(!f.work_root().join("t-1").exists());
+    assert!(f.work_root().join("t-2").is_dir());
+    let second = f.store.recycle_plan(&id("a")).unwrap();
+    assert_eq!(second.build_output[1].action, "remove", "{second:?}");
+    f.store
+        .recycle(&f.m(coord(), 61), &id("a"), Some(&second.plan_hash))
+        .unwrap();
+    assert!(!f.work_root().join("t-2").exists());
 }
 
 #[test]
