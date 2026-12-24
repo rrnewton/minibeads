@@ -6,6 +6,16 @@ issue tracker; the binary is named `mb`.
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-24
+
+### Added
+
+- **`mb assignment amend` changes a live writable set by name.** A coordinator
+  can widen or narrow its prefixes for a recorded reason, and earlier checks
+  stop counting either way. An older `mb` reads the new event kind as
+  unreadable and fences mutations on that store, so rebuild every lane before
+  amending a shared store.
+
 ## [0.30.0] - 2026-12-24
 
 ### Added
