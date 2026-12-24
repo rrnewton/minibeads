@@ -1078,6 +1078,38 @@ fn value<T: Serialize>(item: &T) -> Value {
     serde_json::to_value(item).unwrap_or(Value::Null)
 }
 
+/// The fingerprint a creation admits under. The action names the door, so a
+/// backfill operation can't be acknowledged by an ordinary dispatch that
+/// happens to carry the same facts, or the other way round. Redaction shares
+/// this rather than spelling it again.
+pub(super) fn creation_fingerprint(
+    m: &Mutation,
+    id: &AssignmentId,
+    facts: &DispatchFacts,
+) -> String {
+    fp(
+        if facts.backfill.is_some() {
+            "backfill"
+        } else {
+            "create"
+        },
+        m,
+        id,
+        value(facts),
+    )
+}
+
+/// A backfill decision's fingerprint. The evidence record beside the decision
+/// derives from the operation and the reason, so the decision alone
+/// identifies the intent.
+pub(super) fn backfill_decision_fingerprint(
+    m: &Mutation,
+    id: &AssignmentId,
+    decision: &BackfillDecision,
+) -> String {
+    fp("backfill-decision", m, id, value(decision))
+}
+
 /// The fingerprint one queueable action admits under, shared by the direct
 /// doors and the outbox so flush can't drift from the doors it's replaying.
 /// That sharing is what lets flush tell its own acknowledged intent from a
@@ -1438,9 +1470,41 @@ impl AssignmentStore {
                 )
             } else {
                 format!(
-                    "{} isn't a declared coordinator for {}, and the config declares {}; a worker finishes its own work, while closing, abandoning, reopening, dependency edits, and recycling stay with the coordinator",
+                    "{} isn't a declared coordinator for {}, and the config declares {}; a worker finishes its own work, while closing, abandoning, reopening, dependency edits, backfill decisions, and recycling stay with the coordinator",
                     m.actor.label(),
                     view.assignment_id,
+                    declared.join(", ")
+                )
+            },
+        ))
+    }
+
+    /// A declared coordinator lane, without an assignment to check a
+    /// generation against. Backfilling creates the assignment, so there's
+    /// no claim to fence yet; the named lane and the evidence it has to
+    /// carry are the authority.
+    fn expect_backfiller(loaded: &Loaded, m: &Mutation) -> Result<()> {
+        if Self::is_coordinator(&loaded.config, &m.actor) {
+            return Ok(());
+        }
+        let declared: Vec<String> = loaded
+            .config
+            .lane_exemptions
+            .iter()
+            .filter(|e| e.kind == ExemptionKind::Coordinator)
+            .map(|e| e.lane_label())
+            .collect();
+        Err(conflict(
+            "not-the-coordinator",
+            if declared.is_empty() {
+                format!(
+                    "{} isn't a declared coordinator, and this store declares none yet; re-init with --coordinator-lane REGISTRY/LANE to add one, because backfilling asserts what the journal didn't watch and needs a named lane to stand behind the evidence",
+                    m.actor.label()
+                )
+            } else {
+                format!(
+                    "{} isn't a declared coordinator, and the config declares {}; a worker claims and finishes its own work, while recording work core created before the journal knew it stays with the coordinator who can name the evidence",
+                    m.actor.label(),
                     declared.join(", ")
                 )
             },
@@ -1802,8 +1866,64 @@ impl AssignmentStore {
         id: Option<AssignmentId>,
         facts: DispatchFacts,
     ) -> Result<AssignmentView> {
+        if facts.backfill.is_some() {
+            return Err(invalid(
+                "an ordinary dispatch can't carry backfill provenance, however it was spelled; `mb assignment backfill` is the named act, and it checks the coordinator lane and stamps who did it rather than taking the caller's word",
+            ));
+        }
         let _lock = self.lock()?;
-        self.create_inner(m, id, facts)
+        self.create_inner(m, id, facts, false)
+    }
+
+    /// Record work core created before the journal knew about it, as the
+    /// coordinator and with evidence.
+    ///
+    /// This is an explicit act rather than a dispatch dressed up as one.
+    /// The facts carry the provenance, who backfilled it, where they learned
+    /// it, and the registry, lane, and generation they assert, so the fold
+    /// can tell the record from code-watched work forever. Nobody claims
+    /// anything here: a claim by whoever does the paperwork would name the
+    /// wrong holder, and the subject becoming holder on somebody else's
+    /// say-so would be worse. The assignment starts queued and held, which
+    /// means it isn't ready work, no finish is accepted over it, and
+    /// recycling and pruning keep their hands off until the subject's
+    /// verified claim or a person's decision. An archived subject can't be
+    /// claimed at all while the hold stands, so backfilling one can't make
+    /// it finished.
+    ///
+    /// The rest follows the ordinary doors from there. Declaring
+    /// an allocation or a build tree prepares only what dispatch would have
+    /// prepared — a tree that already holds bytes is bound and never
+    /// claimed — and the hold is what keeps those declarations from making
+    /// core's work deletable on a coordinator's assertion alone.
+    pub fn backfill(
+        &self,
+        m: &Mutation,
+        id: Option<AssignmentId>,
+        mut facts: DispatchFacts,
+        request: BackfillRequest,
+    ) -> Result<AssignmentView> {
+        if m.expected_claim_generation.is_some() {
+            return Err(invalid(
+                "a backfill creates the assignment and holds no claim, so --claim-generation has nothing to fence; drop it and let the coordinator lane carry the authority",
+            ));
+        }
+        if facts.backfill.is_some() {
+            return Err(invalid(
+                "the dispatch facts already carry backfill provenance, and the backfill door stamps its own from the coordinator who is actually here",
+            ));
+        }
+        facts.backfill = Some(BackfillFacts {
+            provenance: BackfillProvenance::Backfilled,
+            backfilled_by: m.actor.clone(),
+            source: request.source,
+            subject: request.subject,
+            asserted_state: request.asserted_state,
+            evidence_refs: request.evidence_refs,
+            extra: Map::new(),
+        });
+        let _lock = self.lock()?;
+        self.create_inner(m, id, facts, true)
     }
 
     /// Create from raw JSON facts, which is where forbidden reuse keys get
@@ -1829,6 +1949,7 @@ impl AssignmentStore {
         m: &Mutation,
         id: Option<AssignmentId>,
         facts: DispatchFacts,
+        backfilling: bool,
     ) -> Result<AssignmentView> {
         let loaded = self.load_mutable()?;
         let id = match id {
@@ -1838,9 +1959,12 @@ impl AssignmentStore {
                 &sha256_hex(m.op_id.as_str().as_bytes())[..16]
             ))?,
         };
-        let fingerprint = fp("create", m, &id, value(&facts));
+        let fingerprint = creation_fingerprint(m, &id, &facts);
         if let Some(prior) = Self::prior(&loaded, m, &fingerprint)? {
             return Self::view_of(&loaded, &prior.assignment_id);
+        }
+        if backfilling {
+            Self::expect_backfiller(&loaded, m)?;
         }
         if let Some(existing) = loaded.folded.get(&id) {
             if existing.facts == facts {
@@ -1860,6 +1984,40 @@ impl AssignmentStore {
                     facts.partition, loaded.config.partition
                 ),
             ));
+        }
+        if let Some(backfill) = &facts.backfill {
+            // One live backfilled assignment per subject generation, unless
+            // the lane is declared exempt from the one-assignment default.
+            // Two live records for one core generation would leave a roster
+            // choosing which one the lane means, and a retry already has
+            // its operation id to be recognized by. Terminal work frees the
+            // subject, which is also the route out of a mistaken assertion:
+            // abandon it, then backfill what the evidence really says.
+            let exempt = loaded.config.lane_exemptions.iter().any(|e| {
+                e.registry == backfill.subject.registry && e.lane == backfill.subject.lane
+            });
+            if !exempt {
+                if let Some(existing) = loaded.folded.assignments.values().find(|view| {
+                    view.state.is_live()
+                        && view
+                            .facts
+                            .backfill
+                            .as_ref()
+                            .is_some_and(|other| other.subject.same_agent(&backfill.subject))
+                }) {
+                    return Err(conflict(
+                        "backfill-subject-already-recorded",
+                        format!(
+                            "{} already backfills {}/{} at generation {} and it's {}, so a second live record for one core generation won't be written; a retry reuses its operation id, and a mistaken record gets abandoned first",
+                            existing.assignment_id,
+                            backfill.subject.registry,
+                            backfill.subject.lane,
+                            backfill.subject.agent_generation_digest,
+                            existing.state
+                        ),
+                    ));
+                }
+            }
         }
         for referenced in facts.parent.iter().chain(facts.dependencies.iter()).chain(
             facts
@@ -2044,6 +2202,39 @@ impl AssignmentStore {
         })
     }
 
+    /// Why this caller can't establish a claim over held backfilled work.
+    ///
+    /// Only the front of the recovery is narrow. While the hold stands a
+    /// listed subject claims its own record — registry, lane, and generation
+    /// digest all matching, since the same lane at another generation is a
+    /// different session — and an archived record takes no claim at all,
+    /// because there's no live lane behind it to verify anything. Once a
+    /// verified claim or a person's decision clears the hold, ordinary
+    /// claim, takeover, and release rules apply again, so work the subject
+    /// verified and then gave up isn't stranded with one dead session.
+    fn backfill_claim_problem(view: &AssignmentView, m: &Mutation) -> Option<String> {
+        if !view.automation_held() {
+            return None;
+        }
+        let backfill = view.facts.backfill.as_ref()?;
+        match backfill.asserted_state {
+            AssertedSubjectState::Archived => Some(format!(
+                "{} backfills an archived {}/{} record, so nobody can claim it while the hold stands and backfilling it can't make it finished; a coordinator may record a person decision with `mb assignment backfill-decision`, abandon it, or dispatch fresh work",
+                view.assignment_id, backfill.subject.registry, backfill.subject.lane
+            )),
+            AssertedSubjectState::Listed if m.actor.same_agent(&backfill.subject) => None,
+            AssertedSubjectState::Listed => Some(format!(
+                "{} was backfilled for {}/{} at generation {} and the caller is {} at generation {}, so this claim would name the wrong holder; the subject verifies it by claiming it, or a coordinator records a person decision with `mb assignment backfill-decision`",
+                view.assignment_id,
+                backfill.subject.registry,
+                backfill.subject.lane,
+                backfill.subject.agent_generation_digest,
+                m.actor.label(),
+                m.actor.agent_generation_digest
+            )),
+        }
+    }
+
     /// Claim an unclaimed assignment. The claim is final inside the partition
     /// the moment the atomic write lands; another machine sees it only after
     /// a git push, which the CLI says plainly.
@@ -2096,6 +2287,14 @@ impl AssignmentStore {
                 self,
                 "claim-refused",
                 format!("{id} is {}, so there's nothing live to claim", view.state),
+                Some(m.actor.label()),
+            )?);
+        }
+        if let Some(problem) = Self::backfill_claim_problem(&view, m) {
+            return Err(refuse(
+                self,
+                "claim-refused",
+                problem,
                 Some(m.actor.label()),
             )?);
         }
@@ -2174,6 +2373,14 @@ impl AssignmentStore {
         if !claim.is_expired(m.at) {
             let holder = claim.holder.as_ref().map(Actor::label).unwrap_or_default();
             return Err(refuse(self, "claim-refused", format!("{id} is held by {holder} until {} and the lease hasn't expired, so it isn't contestable yet", claim.until.map(|t| t.to_string()).unwrap_or_default()), Some(holder))?);
+        }
+        if let Some(problem) = Self::backfill_claim_problem(&view, m) {
+            return Err(refuse(
+                self,
+                "claim-refused",
+                problem,
+                Some(m.actor.label()),
+            )?);
         }
         if let Some(busy) = Self::lane_busy(&loaded, m, id) {
             return Err(refuse(
@@ -2532,8 +2739,91 @@ impl AssignmentStore {
                 {
                     Err(conflict("missing-evidence", format!("evidence {} supersedes {}, which {id} never recorded", evidence.evidence_id, evidence.supersedes.as_ref().expect("checked"))))
                 }
-                None => Ok(Some(EventKind::EvidenceAdded { evidence , extra: Default::default(), })),
+                None => Ok(Some(EventKind::EvidenceAdded { evidence, backfill_decision: None, extra: Default::default(), })),
             }
+        })
+    }
+
+    /// Record a person's decision that a backfilled record is accurate, as
+    /// the coordinator and with evidence.
+    ///
+    /// Lifting the hold is all this does. The state doesn't move, an archived
+    /// lane doesn't become finished, and no output counts as collected;
+    /// ordinary claim, finish, close, and recycling bars simply apply again
+    /// on their own facts. That's what makes it the salvage route for work
+    /// whose subject can't claim it, rather than a second finish door with
+    /// weaker guards. A decision may land in any state, including after an
+    /// older binary finished the work for the wrong lane, because reviewing
+    /// that record is exactly when a coordinator needs it.
+    pub fn backfill_decision(
+        &self,
+        m: &Mutation,
+        id: &AssignmentId,
+        reason: &str,
+        evidence_refs: Vec<String>,
+    ) -> Result<AssignmentView> {
+        let decision = BackfillDecision {
+            decided_by: m.actor.clone(),
+            reason: reason.to_owned(),
+            evidence_refs,
+            extra: Map::new(),
+        };
+        decision.validate()?;
+        let evidence = Evidence {
+            evidence_id: EvidenceId::parse(&format!(
+                "ev-backfill-decision-{}",
+                &sha256_hex(m.op_id.as_str().as_bytes())[..12]
+            ))?,
+            kind: EvidenceKind::parse("backfill-decision")?,
+            // The pointers live on the decision itself. Copying one of them
+            // here would leave two records of the same fact to drift apart,
+            // and a reader of the evidence list still gets the reason.
+            reference: String::new(),
+            text: reason.to_owned(),
+            supersedes: None,
+            extra: Map::new(),
+        };
+        let _lock = self.lock()?;
+        let fingerprint = backfill_decision_fingerprint(m, id, &decision);
+        self.simple(m, id, fingerprint, Authority::Coordinator, |_, view| {
+            if view.facts.backfill.is_none() {
+                return Err(conflict(
+                    "not-backfilled",
+                    format!("{id} entered the journal as an ordinary dispatch, so there's no backfill hold for a person to lift"),
+                ));
+            }
+            if let Some(standing) = view
+                .backfill_verification
+                .as_ref()
+                .and_then(|v| v.person_decision.as_ref())
+            {
+                return Err(conflict(
+                    "backfill-already-decided",
+                    format!(
+                        "{} already decided {id} at {}, so a second decision won't replace the judgment that's standing; new evidence belongs in an ordinary evidence record",
+                        standing.decided_by.label(),
+                        standing.recorded_at
+                    ),
+                ));
+            }
+            if view
+                .evidence
+                .iter()
+                .any(|e| e.evidence_id == evidence.evidence_id)
+            {
+                return Err(conflict(
+                    "duplicate-evidence",
+                    format!(
+                        "evidence {} on {id} already exists, so this decision can't take its identity",
+                        evidence.evidence_id
+                    ),
+                ));
+            }
+            Ok(Some(EventKind::EvidenceAdded {
+                evidence,
+                backfill_decision: Some(decision),
+                extra: Default::default(),
+            }))
         })
     }
 
@@ -3152,6 +3442,53 @@ impl AssignmentStore {
                     error.to_string(),
                 ));
                 refusals.push(format!("claim-generation-current: {error}"));
+            }
+        }
+
+        // The backfill guard exists only where the facts carry provenance,
+        // so an ordinary assignment finishes with exactly the guard list it
+        // always had. A claim this door can see isn't enough on its own: an
+        // older binary could have admitted one for the wrong lane, and the
+        // fold already told that claim apart from the subject's.
+        if let Some(verification) = &view.backfill_verification {
+            if verification.automation_held {
+                let subject = view
+                    .facts
+                    .backfill
+                    .as_ref()
+                    .map(|b| b.subject.label())
+                    .unwrap_or_default();
+                guards.push(guard(
+                    "backfill_verification",
+                    GuardStatus::Failed,
+                    Some(&subject),
+                    "neither the subject's verified claim nor a person's decision has cleared this backfill",
+                ));
+                refusals.push(format!(
+                    "backfill-verification: {id} was backfilled for {subject} and neither that generation's claim nor a coordinator's `backfill-decision` has verified it, so this claim can't finish it"
+                ));
+            } else if let Some(claim) = &verification.verified_claim {
+                guards.push(guard(
+                    "backfill_verification",
+                    GuardStatus::Passed,
+                    None,
+                    format!(
+                        "the subject {} claimed it at generation {}",
+                        claim.actor.label(),
+                        claim.claim_generation
+                    ),
+                ));
+            } else if let Some(decision) = &verification.person_decision {
+                guards.push(guard(
+                    "backfill_verification",
+                    GuardStatus::Passed,
+                    None,
+                    format!(
+                        "{} decided it on evidence: {}",
+                        decision.decided_by.label(),
+                        decision.evidence_refs.join(", ")
+                    ),
+                ));
             }
         }
 
@@ -4378,6 +4715,25 @@ impl AssignmentStore {
     /// execution's recheck just before removal so the two can't drift. The
     /// store lock doesn't lock the scratch filesystem, which is why the
     /// digest is compared again at the last moment.
+    /// Why held backfilled work keeps its disk, in the words a plan shows.
+    /// One spelling for allocations and build trees, because a coordinator
+    /// reading either half shouldn't have to work out that they're the same
+    /// bar.
+    fn backfill_hold_problem(view: &AssignmentView) -> Option<String> {
+        view.automation_held().then(|| {
+            let subject = view
+                .facts
+                .backfill
+                .as_ref()
+                .map(|b| b.subject.label())
+                .unwrap_or_default();
+            format!(
+                "{} was backfilled for {subject} and neither that generation's verified claim nor a person's decision has cleared it, so it isn't eligible for recycling and its data is kept",
+                view.assignment_id
+            )
+        })
+    }
+
     fn inspect_allocation(
         &self,
         config: &Config,
@@ -4481,6 +4837,7 @@ impl AssignmentStore {
         let dir = root.join(declared);
         let walk = walk_build_directory(&root, declared, seen);
         let mut problems = Vec::new();
+        problems.extend(Self::backfill_hold_problem(view));
         if !matches!(view.state, State::Finished | State::Closed) {
             problems.push(format!(
                 "{} is {}, not terminal in a recyclable way; only finished or closed work whose outputs were collected recycles or keeps its build output",
@@ -4665,6 +5022,7 @@ impl AssignmentStore {
                 continue;
             }
             let mut problems = Vec::new();
+            problems.extend(Self::backfill_hold_problem(view));
             if view.facts.retention == Retention::Pinned {
                 problems.push(
                     "pinned: quarantined with its holder alarmed, never salvaged or deleted".into(),
@@ -4984,7 +5342,9 @@ impl AssignmentStore {
             .assignments
             .values()
             .filter(|v| {
-                v.state == State::Closed && v.closed_at.is_some_and(|at| at < closed_before)
+                v.state == State::Closed
+                    && !v.automation_held()
+                    && v.closed_at.is_some_and(|at| at < closed_before)
             })
             .map(|v| v.assignment_id.clone())
             .collect();
@@ -5236,6 +5596,23 @@ impl AssignmentStore {
         if let Some((schema, location, _)) = &loaded.newer {
             notes.push(format!("mutations refuse while {location} uses {schema}"));
         }
+        // Held backfills aren't trouble — they're the honest state of work
+        // nobody has verified yet — so doctor names them as a note rather
+        // than failing the store until a coordinator gets to them.
+        let held: Vec<String> = loaded
+            .folded
+            .assignments
+            .values()
+            .filter(|v| v.automation_held())
+            .map(|v| v.assignment_id.to_string())
+            .collect();
+        if !held.is_empty() {
+            notes.push(format!(
+                "{} backfilled assignment(s) are held from automation until the subject's verified claim or a person's decision: {}",
+                held.len(),
+                held.join(", ")
+            ));
+        }
         Ok(DoctorReport {
             partition: loaded.config.partition.clone(),
             assignments: loaded.folded.assignments.len(),
@@ -5273,6 +5650,13 @@ impl AssignmentStore {
         };
         let mut ready_to_claim = Vec::new();
         for view in loaded.folded.assignments.values() {
+            // Backfilled work was never in the ready pool. The lag between a
+            // coordinator writing it down and its subject claiming it is
+            // paperwork time, and counting it as ready work sitting beside
+            // idle lanes would bill the team for adopting the journal.
+            if view.facts.backfill.is_some() {
+                continue;
+            }
             let Some(claimed_at) = loaded
                 .folded
                 .events

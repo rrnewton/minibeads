@@ -639,6 +639,7 @@ fn law08_conflicts_are_named_and_timestamps_settle_nothing() {
             supersedes: None,
             extra: Default::default(),
         },
+        backfill_decision: None,
         extra: Default::default(),
     };
     duplicate.seal().unwrap();
@@ -655,6 +656,7 @@ fn law08_conflicts_are_named_and_timestamps_settle_nothing() {
             supersedes: None,
             extra: Default::default(),
         },
+        backfill_decision: None,
         extra: Default::default(),
     };
     gap.seal().unwrap();
@@ -2926,6 +2928,7 @@ fn sequence_max_event(f: &Fixture, op: &str) -> Event {
     event.sequence = Some(Sequence(u64::MAX));
     event.event = EventKind::EvidenceAdded {
         evidence: note("e-max", "note", "at the ceiling"),
+        backfill_decision: None,
         extra: Default::default(),
     };
     event
@@ -7337,6 +7340,7 @@ fn a_record_written_before_the_reference_rule_stays_readable() {
     event.claim_generation = view.claim_generation();
     event.event = EventKind::EvidenceAdded {
         evidence: evidence_ref("old", "/home/someone/scratch/eval.log"),
+        backfill_decision: None,
         extra: Default::default(),
     };
     event.seal().unwrap();
@@ -8188,4 +8192,1164 @@ fn redaction_cleans_a_refused_finish_and_its_non_code_output() {
     assert_eq!(view.finish_refusals, 1);
     assert!(view.finish.is_none());
     assert_eq!(view.state, State::Working);
+}
+
+// Backfilling work core created first, and the hold it starts under.
+
+fn backfill_request(subject: Actor, asserted_state: AssertedSubjectState) -> BackfillRequest {
+    BackfillRequest {
+        subject,
+        asserted_state,
+        source: BackfillSource::parse("agentctl-list").unwrap(),
+        evidence_refs: vec!["rosters/2026-12-23.json".into()],
+    }
+}
+
+impl Fixture {
+    fn backfill_with(
+        &self,
+        name: &str,
+        subject: Actor,
+        asserted_state: AssertedSubjectState,
+        change: impl FnOnce(&mut DispatchFacts),
+    ) -> AssignmentView {
+        let mut facts = self.facts();
+        change(&mut facts);
+        self.store
+            .backfill(
+                &self.m(coord(), 10),
+                Some(id(name)),
+                facts,
+                backfill_request(subject, asserted_state),
+            )
+            .unwrap()
+    }
+    fn backfilled(&self, name: &str) -> AssignmentView {
+        self.backfill_with(name, worker(), AssertedSubjectState::Listed, |_| {})
+    }
+}
+
+#[test]
+fn listed_backfill_records_provenance_and_waits_for_its_subject() {
+    let f = Fixture::new();
+    f.dispatch("ordinary");
+    let view = f.backfill_with("core", worker(), AssertedSubjectState::Listed, |facts| {
+        facts.summary = "fix the parser".into();
+        facts.allocations = vec![AllocationId::parse("scratch-core").unwrap()];
+    });
+
+    // Provenance lives in the facts, and nobody holds the work. A claim by
+    // the coordinator here would have named exactly the wrong holder.
+    let backfill = view.facts.backfill.as_ref().unwrap();
+    assert_eq!(backfill.provenance, BackfillProvenance::Backfilled);
+    assert!(backfill.backfilled_by.same_agent(&coord()));
+    assert_eq!(backfill.source.as_str(), "agentctl-list");
+    assert!(backfill.subject.same_agent(&worker()));
+    assert_eq!(backfill.asserted_state, AssertedSubjectState::Listed);
+    assert_eq!(backfill.evidence_refs, ["rosters/2026-12-23.json"]);
+    assert_eq!(view.state, State::Queued);
+    assert!(view.claim.is_none());
+    assert!(view.automation_held());
+    // An ordinary assignment keeps its exact view shape.
+    let ordinary = serde_json::to_value(f.store.show(&id("ordinary")).unwrap()).unwrap();
+    assert!(ordinary.get("backfill_verification").is_none());
+    assert!(ordinary["facts"].get("backfill").is_none());
+
+    // Held work isn't a pool, its disk isn't eligible, and doctor names the
+    // hold without calling the store unhealthy.
+    let ready: Vec<String> = f
+        .store
+        .ready()
+        .unwrap()
+        .into_iter()
+        .map(|v| v.assignment_id.to_string())
+        .collect();
+    assert_eq!(ready, ["ordinary"]);
+    let plan = f.store.recycle_plan(&id("core")).unwrap();
+    assert!(!plan.safe && plan.entries[0].action == "keep");
+    assert!(
+        plan.entries[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("isn't eligible for recycling")),
+        "{:?}",
+        plan.entries[0].reasons
+    );
+    let doctor = f.store.doctor(at(60)).unwrap();
+    assert!(!doctor.needs_attention(), "{:?}", doctor.conflicts);
+    assert!(doctor
+        .notes
+        .iter()
+        .any(|n| n.contains("held from automation") && n.contains("core")));
+
+    // Neither another lane nor the next session under the subject's lane
+    // name can claim it, and the refusals stay in history.
+    error_named(
+        f.store.claim(&f.m(worker2(), 20), &id("core"), 3_600),
+        "claim-refused",
+    );
+    let next = actor("w1", "digest-next");
+    let error = error_named(
+        f.store.claim(&f.m(next, 21), &id("core"), 3_600),
+        "digest-next",
+    );
+    assert!(error.contains("wrong holder"), "{error}");
+    assert_eq!(
+        conflict_names(&f)
+            .iter()
+            .filter(|n| *n == "claim-refused")
+            .count(),
+        2
+    );
+    assert!(f.store.show(&id("core")).unwrap().automation_held());
+
+    // The subject verifies it by claiming it, and from there the ordinary
+    // bars decide: a typed finish, then a recycling plan that can remove.
+    let claimed = f
+        .store
+        .claim(&manual("claim-core", worker(), 30), &id("core"), 3_600)
+        .unwrap();
+    assert_eq!(claimed.state, State::Working);
+    assert!(!claimed.automation_held());
+    let verification = claimed.backfill_verification.as_ref().unwrap();
+    let verified = verification.verified_claim.as_ref().unwrap();
+    assert!(verified.actor.same_agent(&worker()));
+    assert_eq!(verified.claim_generation, ClaimGeneration(1));
+    assert!(verification.person_decision.is_none());
+    // Paperwork lag isn't ready work sitting beside idle lanes.
+    assert!(f.store.counters(at(100)).unwrap().ready_to_claim.is_empty());
+
+    f.deliverable("core", "d1");
+    let outcome = f.finish("core", "d1");
+    assert!(outcome.accepted, "{}", outcome.projection);
+    let guard = outcome
+        .assignment
+        .finish
+        .as_ref()
+        .unwrap()
+        .guards
+        .iter()
+        .find(|g| g.name == "backfill_verification")
+        .unwrap()
+        .clone();
+    assert_eq!(guard.status, GuardStatus::Passed);
+    assert!(
+        guard.detail.contains("claimed it at generation 1"),
+        "{guard:?}"
+    );
+    fs::write(f.scratch.join("scratch-core/output.txt"), "work").unwrap();
+    let plan = f.store.recycle_plan(&id("core")).unwrap();
+    assert!(plan.safe, "{plan:?}");
+    let report = f
+        .store
+        .recycle(&f.m(coord(), 60), &id("core"), Some(&plan.plan_hash))
+        .unwrap();
+    assert_eq!(report.removed.len(), 1);
+    assert!(!f.scratch.join("scratch-core").exists());
+}
+
+#[test]
+fn archived_backfill_never_becomes_finished_by_backfilling_it() {
+    let f = Fixture::new();
+    let view = f.backfill_with("old", worker(), AssertedSubjectState::Archived, |facts| {
+        facts.allocations = vec![AllocationId::parse("scratch-old").unwrap()];
+        facts.build_output = Some(BuildOutput {
+            directories: vec![BuildDirectory::new("target")],
+            byte_bound: 1_000_000,
+            extra: Default::default(),
+        });
+    });
+    // Queued and held, whatever the core record looked like. A stopped lane
+    // and an old DONE: line aren't a finish guard.
+    assert_eq!(view.state, State::Queued);
+    assert!(view.finish.is_none() && view.automation_held());
+    assert!(f.store.ready().unwrap().is_empty());
+    let plan = f.store.recycle_plan(&id("old")).unwrap();
+    assert!(!plan.safe);
+    assert_eq!(plan.entries[0].action, "keep");
+    assert_eq!(plan.build_output[0].action, "keep");
+    for reasons in [&plan.entries[0].reasons, &plan.build_output[0].reasons] {
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.contains("isn't eligible for recycling")),
+            "{reasons:?}"
+        );
+    }
+    // Keeping build output on purpose is recycling's accounting, so the
+    // hold refuses that too rather than recording a cost automation may act on.
+    let keeping = f.store.recycle_plan_keeping(&id("old"), true).unwrap();
+    assert!(!keeping.build_output[0].explicit_keep);
+
+    // Nobody claims it while the hold stands, its own subject included, and
+    // the finish door has no claim to accept a finish over.
+    for who in [worker(), worker2(), coord()] {
+        let error = error_named(f.store.claim(&f.m(who, 20), &id("old"), 3_600), "archived");
+        assert!(error.contains("can't make it finished"), "{error}");
+    }
+    let outcome = f
+        .store
+        .report_finished(&f.mg(worker(), 30, 0), &id("old"), finish_request("d1"))
+        .unwrap();
+    assert!(!outcome.accepted);
+    assert!(outcome
+        .refusals
+        .iter()
+        .any(|r| r.starts_with("backfill-verification:")));
+
+    // A coordinator may still abandon and close the record, but closing
+    // paperwork doesn't verify it: the hold stays up, pruning doesn't offer
+    // it, and its disk stays where it is.
+    f.store
+        .abandon(&f.m(coord(), 40), &id("old"), "the lane is gone")
+        .unwrap();
+    f.store
+        .close(&f.m(coord(), 50), &id("old"), "recorded for history")
+        .unwrap();
+    let closed = f.store.show(&id("old")).unwrap();
+    assert_eq!(closed.state, State::Closed);
+    assert!(closed.automation_held() && closed.finish.is_none());
+    assert!(f.store.prune(at(1_000_000)).unwrap().candidates.is_empty());
+    assert_eq!(
+        f.store.recycle_plan(&id("old")).unwrap().entries[0].action,
+        "keep"
+    );
+    assert!(f.scratch.join("scratch-old").is_dir());
+
+    // A person's decision lifts the hold without moving the state or
+    // inventing a harvest, so the allocation still isn't deletable.
+    let decided = f
+        .store
+        .backfill_decision(
+            &manual("decide-old", coord(), 60),
+            &id("old"),
+            "the handoff and the archive record agree",
+            vec!["handoffs/old.md".into()],
+        )
+        .unwrap();
+    assert_eq!(decided.state, State::Closed);
+    assert!(!decided.automation_held() && decided.finish.is_none());
+    let plan = f.store.recycle_plan(&id("old")).unwrap();
+    assert_eq!(plan.entries[0].action, "keep");
+    assert!(plan.entries[0]
+        .reasons
+        .iter()
+        .any(|r| r.contains("no accepted finish collected")));
+    assert!(!plan.entries[0]
+        .reasons
+        .iter()
+        .any(|r| r.contains("isn't eligible for recycling")));
+    assert_eq!(
+        f.store.prune(at(1_000_000)).unwrap().candidates,
+        [id("old")],
+        "a decided record is ordinary closed history again"
+    );
+}
+
+#[test]
+fn person_decision_lifts_the_hold_and_nothing_else() {
+    let f = Fixture::new();
+    f.dispatch("ordinary");
+    f.backfill_with("core", worker(), AssertedSubjectState::Listed, |facts| {
+        facts.allocations = vec![AllocationId::parse("scratch-core").unwrap()];
+    });
+
+    // Only the coordinator decides, only over backfilled work, and only
+    // with a reason and evidence.
+    error_named(
+        f.store.backfill_decision(
+            &f.m(worker(), 20),
+            &id("core"),
+            "looks right to me",
+            vec!["handoffs/core.md".into()],
+        ),
+        "not-the-coordinator",
+    );
+    error_named(
+        f.store.backfill_decision(
+            &f.m(coord(), 21),
+            &id("ordinary"),
+            "nothing to lift",
+            vec!["handoffs/core.md".into()],
+        ),
+        "not-backfilled",
+    );
+    error_named(
+        f.store
+            .backfill_decision(&f.m(coord(), 22), &id("core"), "  ", vec!["h.md".into()]),
+        "needs a reason",
+    );
+    error_named(
+        f.store
+            .backfill_decision(&f.m(coord(), 23), &id("core"), "checked", Vec::new()),
+        "at least one evidence pointer",
+    );
+    error_named(
+        f.store.backfill_decision(
+            &f.m(coord(), 24),
+            &id("core"),
+            "checked",
+            vec!["/home/someone/handoff.md".into()],
+        ),
+        "absolute local path",
+    );
+    assert!(f.store.show(&id("core")).unwrap().automation_held());
+
+    let decide = manual("decide-core", coord(), 30);
+    let decided = f
+        .store
+        .backfill_decision(
+            &decide,
+            &id("core"),
+            "the subject session is gone and the handoff agrees with the roster",
+            vec!["handoffs/core.md".into(), "rosters/2026-12-23.json".into()],
+        )
+        .unwrap();
+    // The state didn't move and nobody holds it; the record is simply
+    // ordinary work again, ready list included.
+    assert_eq!(decided.state, State::Queued);
+    assert!(decided.claim.is_none() && !decided.automation_held());
+    let decision = decided
+        .backfill_verification
+        .as_ref()
+        .unwrap()
+        .person_decision
+        .as_ref()
+        .unwrap()
+        .clone();
+    assert!(decision.decided_by.same_agent(&coord()));
+    assert_eq!(decision.evidence_refs.len(), 2);
+    assert!(decided
+        .evidence
+        .iter()
+        .any(|e| e.kind.as_str() == "backfill-decision"));
+    assert!(f
+        .store
+        .ready()
+        .unwrap()
+        .iter()
+        .any(|v| v.assignment_id == id("core")));
+
+    // The same operation retries as itself at a later clock, a different
+    // payload under it is spent, and a second decision doesn't replace the
+    // judgment that's standing.
+    let retry = f
+        .store
+        .backfill_decision(
+            &manual("decide-core", coord(), 999),
+            &id("core"),
+            "the subject session is gone and the handoff agrees with the roster",
+            vec!["handoffs/core.md".into(), "rosters/2026-12-23.json".into()],
+        )
+        .unwrap();
+    assert_eq!(retry, decided);
+    error_named(
+        f.store.backfill_decision(
+            &manual("decide-core", coord(), 31),
+            &id("core"),
+            "a different judgment",
+            vec!["handoffs/core.md".into()],
+        ),
+        "spent-op",
+    );
+    error_named(
+        f.store.backfill_decision(
+            &manual("decide-again", coord(), 32),
+            &id("core"),
+            "checked twice",
+            vec!["handoffs/core.md".into()],
+        ),
+        "backfill-already-decided",
+    );
+
+    // Salvage still passes every ordinary bar: another lane claims it, the
+    // typed finish accepts it, and only then may recycling remove what this
+    // store prepared.
+    f.store
+        .claim(&f.m(worker2(), 40), &id("core"), 3_600)
+        .unwrap();
+    f.store
+        .add_deliverable(&f.mg(worker2(), 41, 1), &id("core"), {
+            let mut record = deliverable_record("d1");
+            record.heads = vec![DeliverableHead {
+                head: "abc123".into(),
+                note: String::new(),
+                extra: Default::default(),
+            }];
+            record
+        })
+        .unwrap();
+    let outcome = f
+        .store
+        .report_finished(&f.mg(worker2(), 42, 1), &id("core"), finish_request("d1"))
+        .unwrap();
+    assert!(outcome.accepted, "{}", outcome.projection);
+    assert!(outcome
+        .assignment
+        .finish
+        .as_ref()
+        .unwrap()
+        .guards
+        .iter()
+        .any(|g| g.name == "backfill_verification"
+            && g.status == GuardStatus::Passed
+            && g.detail.contains("decided it on evidence")));
+    // The verified-claim half stays empty, because the subject never claimed it.
+    assert!(outcome
+        .assignment
+        .backfill_verification
+        .as_ref()
+        .unwrap()
+        .verified_claim
+        .is_none());
+    let plan = f.store.recycle_plan(&id("core")).unwrap();
+    assert!(plan.safe, "{plan:?}");
+}
+
+#[test]
+fn backfill_is_coordinator_only_evidence_bearing_and_idempotent() {
+    let f = Fixture::new();
+    // A worker can't backfill its own work into existence.
+    error_named(
+        f.store.backfill(
+            &f.m(worker(), 10),
+            Some(id("core")),
+            f.facts(),
+            backfill_request(worker(), AssertedSubjectState::Listed),
+        ),
+        "not-the-coordinator",
+    );
+    assert!(f.store.list().unwrap().is_empty());
+
+    // Evidence and a source are the act, not decoration on it, and a refused
+    // pointer leaves no prepared allocation behind.
+    for (name, request, expected) in [
+        (
+            "none",
+            BackfillRequest {
+                evidence_refs: Vec::new(),
+                ..backfill_request(worker(), AssertedSubjectState::Listed)
+            },
+            "at least one evidence pointer",
+        ),
+        (
+            "blank",
+            BackfillRequest {
+                evidence_refs: vec!["  ".into()],
+                ..backfill_request(worker(), AssertedSubjectState::Listed)
+            },
+            "blank evidence pointer",
+        ),
+        (
+            "repeated",
+            BackfillRequest {
+                evidence_refs: vec!["a.json".into(), "a.json".into()],
+                ..backfill_request(worker(), AssertedSubjectState::Listed)
+            },
+            "more than once",
+        ),
+        (
+            "absolute",
+            BackfillRequest {
+                evidence_refs: vec!["/home/someone/roster.json".into()],
+                ..backfill_request(worker(), AssertedSubjectState::Listed)
+            },
+            "absolute local path",
+        ),
+        (
+            "sourceless",
+            BackfillRequest {
+                source: BackfillSource::parse(" ").unwrap(),
+                ..backfill_request(worker(), AssertedSubjectState::Listed)
+            },
+            "needs a source",
+        ),
+    ] {
+        let mut facts = f.facts();
+        facts.allocations = vec![AllocationId::parse(&format!("scratch-{name}")).unwrap()];
+        error_named(
+            f.store
+                .backfill(&f.m(coord(), 11), Some(id(name)), facts, request),
+            expected,
+        );
+        assert!(
+            !f.scratch.join(format!("scratch-{name}")).exists(),
+            "a refused backfill prepared disk for {name}"
+        );
+    }
+    assert!(f.store.list().unwrap().is_empty());
+
+    // Ordinary dispatch can't carry the provenance, spelled as flags facts
+    // or as raw JSON, and the backfill door stamps its own.
+    let mut dressed = f.facts();
+    dressed.backfill = Some(BackfillFacts {
+        provenance: BackfillProvenance::Backfilled,
+        backfilled_by: coord(),
+        source: BackfillSource::parse("agentctl-list").unwrap(),
+        subject: worker(),
+        asserted_state: AssertedSubjectState::Listed,
+        evidence_refs: vec!["rosters/a.json".into()],
+        extra: Default::default(),
+    });
+    error_named(
+        f.store
+            .create(&f.m(coord(), 12), Some(id("dressed")), dressed.clone()),
+        "named act",
+    );
+    error_named(
+        f.store.create_from_json(
+            &f.m(coord(), 13),
+            Some(id("dressed-json")),
+            serde_json::to_value(&dressed).unwrap(),
+        ),
+        "named act",
+    );
+    error_named(
+        f.store.backfill(
+            &f.mg(coord(), 14, 0),
+            Some(id("fenced")),
+            f.facts(),
+            backfill_request(worker(), AssertedSubjectState::Listed),
+        ),
+        "nothing to fence",
+    );
+
+    let first = f
+        .store
+        .backfill(
+            &manual("backfill-core", coord(), 20),
+            Some(id("core")),
+            f.facts(),
+            backfill_request(worker(), AssertedSubjectState::Listed),
+        )
+        .unwrap();
+    // Exact retry at a later clock, then the same facts under a new operation.
+    assert_eq!(
+        f.store
+            .backfill(
+                &manual("backfill-core", coord(), 999),
+                Some(id("core")),
+                f.facts(),
+                backfill_request(worker(), AssertedSubjectState::Listed),
+            )
+            .unwrap(),
+        first
+    );
+    assert_eq!(f.store.events(None).unwrap().len(), 1);
+    // A different subject, source, or pointer list under the spent operation
+    // is a different act, and so is an ordinary dispatch of the same facts.
+    for request in [
+        backfill_request(worker2(), AssertedSubjectState::Listed),
+        backfill_request(worker(), AssertedSubjectState::Archived),
+        BackfillRequest {
+            source: BackfillSource::parse("roster-command").unwrap(),
+            ..backfill_request(worker(), AssertedSubjectState::Listed)
+        },
+        BackfillRequest {
+            evidence_refs: vec!["rosters/other.json".into()],
+            ..backfill_request(worker(), AssertedSubjectState::Listed)
+        },
+    ] {
+        error_named(
+            f.store.backfill(
+                &manual("backfill-core", coord(), 30),
+                Some(id("core")),
+                f.facts(),
+                request,
+            ),
+            "spent-op",
+        );
+    }
+    error_named(
+        f.store.create(
+            &manual("backfill-core", coord(), 31),
+            Some(id("core")),
+            f.facts(),
+        ),
+        "spent-op",
+    );
+
+    // One live record per core generation. Terminal work frees the subject,
+    // which is how a mistaken assertion gets corrected.
+    error_named(
+        f.store.backfill(
+            &f.m(coord(), 40),
+            Some(id("core-again")),
+            f.facts(),
+            backfill_request(worker(), AssertedSubjectState::Listed),
+        ),
+        "backfill-subject-already-recorded",
+    );
+    f.store
+        .abandon(
+            &f.m(coord(), 50),
+            &id("core"),
+            "asserted the wrong unit of work",
+        )
+        .unwrap();
+    let corrected = f
+        .store
+        .backfill(
+            &f.m(coord(), 60),
+            Some(id("core-again")),
+            f.facts(),
+            backfill_request(worker(), AssertedSubjectState::Listed),
+        )
+        .unwrap();
+    assert!(corrected.automation_held());
+
+    // A store with no coordinator declared says so rather than letting the
+    // first caller become one by asking.
+    let bare = Fixture::bare();
+    bare.store
+        .init(InitRequest {
+            partition: PartitionId::parse("p1").unwrap(),
+            at: at(0),
+            op_id: None,
+            scratch_root: None,
+            lane_exemptions: Vec::new(),
+        })
+        .unwrap();
+    let error = error_named(
+        bare.store.backfill(
+            &bare.m(coord(), 10),
+            Some(id("core")),
+            bare.facts(),
+            backfill_request(worker(), AssertedSubjectState::Listed),
+        ),
+        "declares none yet",
+    );
+    assert!(error.contains("--coordinator-lane"), "{error}");
+}
+
+#[test]
+fn older_binaries_read_a_backfill_as_unknown_fields_in_known_kinds() {
+    // A reader from before this verb existed, written out here rather than
+    // borrowed: it knows `created` and `evidence-added`, captures what it
+    // doesn't know at every depth, and hashes all of it. A new event kind
+    // would have failed this deserialize instead, losing the assignment and
+    // fencing every mutation in the store behind an unreadable event.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct OldFacts {
+        partition: String,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    }
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[serde(tag = "kind", content = "payload", rename_all = "kebab-case")]
+    enum OldKind {
+        Created {
+            facts: OldFacts,
+            #[serde(flatten)]
+            extra: Map<String, Value>,
+        },
+        EvidenceAdded {
+            evidence: Value,
+            #[serde(flatten)]
+            extra: Map<String, Value>,
+        },
+    }
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct OldEvent {
+        event: OldKind,
+        hash: String,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    }
+
+    let f = Fixture::new();
+    f.backfilled("core");
+    f.store
+        .backfill_decision(
+            &manual("decide-core", coord(), 30),
+            &id("core"),
+            "the handoff agrees",
+            vec!["handoffs/core.md".into()],
+        )
+        .unwrap();
+    let events = f.store.events(Some(&id("core"))).unwrap();
+    assert_eq!(
+        events.iter().map(|e| e.event.name()).collect::<Vec<_>>(),
+        ["created", "evidence-added"]
+    );
+    for event in &events {
+        let old: OldEvent = serde_json::from_value(serde_json::to_value(event).unwrap()).unwrap();
+        assert_eq!(
+            canonical_hash(&serde_json::to_value(&old).unwrap()),
+            event.hash,
+            "an older reader dropped something the hash covers in {}",
+            event.event.name()
+        );
+        match &old.event {
+            OldKind::Created { facts, .. } => {
+                assert_eq!(facts.extra["backfill"]["provenance"], "backfilled");
+                assert_eq!(facts.extra["backfill"]["subject"]["lane"], "w1");
+            }
+            OldKind::EvidenceAdded { extra, .. } => {
+                assert_eq!(
+                    extra["backfill_decision"]["evidence_refs"][0],
+                    "handoffs/core.md"
+                );
+            }
+        }
+    }
+
+    // Unknown fields inside the new records survive too, and editing the
+    // evidence a backfill stands on breaks its hash instead of passing.
+    let mut created = events[0].clone();
+    if let EventKind::Created { facts, .. } = &mut created.event {
+        facts
+            .backfill
+            .as_mut()
+            .unwrap()
+            .extra
+            .insert("future_hint".into(), serde_json::json!({"n": 1}));
+    }
+    created.seal().unwrap();
+    let round_trip: Event =
+        serde_json::from_value(serde_json::to_value(&created).unwrap()).unwrap();
+    assert_eq!(round_trip, created);
+    let mut tampered = created.clone();
+    if let EventKind::Created { facts, .. } = &mut tampered.event {
+        facts.backfill.as_mut().unwrap().evidence_refs = vec!["rosters/forged.json".into()];
+    }
+    let folded = fold_events(vec![tampered]);
+    assert!(folded.assignments.is_empty());
+    assert_eq!(folded.conflicts[0].name, "altered-event-hash");
+}
+
+#[test]
+fn a_claim_an_older_binary_admitted_verifies_nothing() {
+    // Preservation isn't enforcement. A binary that doesn't know the hold
+    // lists backfilled work as ready, claims it for anybody, and accepts a
+    // finish over that claim. This fold is where that stops being true, and
+    // it's the reason verification is derived here rather than stamped by
+    // whichever door happened to admit the claim.
+    let f = Fixture::new();
+    f.backfill_with("core", worker(), AssertedSubjectState::Archived, |facts| {
+        facts.allocations = vec![AllocationId::parse("scratch-core").unwrap()];
+    });
+    let created = f.store.events(None).unwrap()[0].clone();
+
+    let mut claim = f.craft(&created, "old-claim");
+    claim.actor = worker2();
+    claim.claim_generation = ClaimGeneration(1);
+    claim.causal_predecessors = Some(vec![created.event_id.clone()]);
+    claim.event = EventKind::Claimed {
+        claim: Box::new(Claim {
+            schema: CLAIM_SCHEMA.into(),
+            assignment_id: id("core"),
+            holder: Some(worker2()),
+            generation: ClaimGeneration(1),
+            claimed_at: Some(at(20)),
+            until: Some(at(3_620)),
+            op_id: OpId::parse("old-claim").unwrap(),
+            extra: Default::default(),
+        }),
+        to_state: Some(State::Working),
+        extra: Default::default(),
+    };
+    claim.seal().unwrap();
+    f.hand_write(&claim);
+    let view = f.store.show(&id("core")).unwrap();
+    assert_eq!(view.state, State::Working, "the claim applies as a claim");
+    assert!(view.automation_held(), "and verifies nothing");
+
+    // This binary's finish door refuses it, and so does the fold when the
+    // older binary already wrote an accepted finish.
+    let mut request = finish_request("d1");
+    request.deliverables = Vec::new();
+    request.non_code_output = Some("reports/core.md".into());
+    let outcome = f
+        .store
+        .report_finished(&f.mg(worker2(), 30, 1), &id("core"), request.clone())
+        .unwrap();
+    assert!(!outcome.accepted);
+    assert!(outcome
+        .refusals
+        .iter()
+        .any(|r| r.starts_with("backfill-verification:")));
+
+    let mut finish = f.craft(&created, "old-finish");
+    finish.actor = worker2();
+    finish.claim_generation = ClaimGeneration(1);
+    finish.event = EventKind::FinishClaimed {
+        request,
+        guards: Vec::new(),
+        accepted: true,
+        refusals: Vec::new(),
+        extra: Default::default(),
+    };
+    finish.seal().unwrap();
+    f.hand_write(&finish);
+    let view = f.store.show(&id("core")).unwrap();
+    assert_eq!(view.state, State::Working);
+    assert!(view.finish.is_none() && view.automation_held());
+    assert!(conflict_names(&f).contains(&"backfill-unverified-finish".to_owned()));
+    assert_eq!(
+        f.store.recycle_plan(&id("core")).unwrap().entries[0].action,
+        "keep"
+    );
+    assert!(f.scratch.join("scratch-core").is_dir());
+
+    // Reviewing that record is what a decision is for, even in this state.
+    let decided = f
+        .store
+        .backfill_decision(
+            &manual("decide-core", coord(), 60),
+            &id("core"),
+            "an older binary claimed it; the handoff says the salvage is real",
+            vec!["handoffs/core.md".into()],
+        )
+        .unwrap();
+    assert!(!decided.automation_held());
+    assert_eq!(decided.state, State::Working);
+}
+
+#[test]
+fn fold_quarantines_a_backfill_or_decision_no_door_substantiated() {
+    let f = Fixture::new();
+    f.backfilled("core");
+    let created = f.store.events(None).unwrap()[0].clone();
+    // No evidence, and provenance naming somebody other than the actor.
+    for (name, op, change) in [("bare", "hand-bare", 0), ("forged", "hand-forged", 1)] {
+        let mut event = f.craft(&created, op);
+        event.assignment_id = id(name);
+        event.sequence = Some(Sequence(f.next_sequence()));
+        if let EventKind::Created { facts, .. } = &mut event.event {
+            let backfill = facts.backfill.as_mut().unwrap();
+            if change == 0 {
+                backfill.evidence_refs = Vec::new();
+            } else {
+                backfill.backfilled_by = worker();
+            }
+        }
+        event.seal().unwrap();
+        f.hand_write(&event);
+    }
+    let names: Vec<String> = f
+        .store
+        .list()
+        .unwrap()
+        .into_iter()
+        .map(|v| v.assignment_id.to_string())
+        .collect();
+    assert_eq!(names, ["core"]);
+    assert_eq!(
+        conflict_names(&f)
+            .iter()
+            .filter(|n| *n == "backfill-unsubstantiated")
+            .count(),
+        2
+    );
+
+    // A decision with no evidence, and one on ordinary work, lift nothing.
+    f.dispatch("ordinary");
+    for (name, op, refs) in [
+        ("core", "hand-decide-bare", Vec::new()),
+        ("ordinary", "hand-decide-ordinary", vec!["h.md".into()]),
+    ] {
+        let mut event = f.craft(&created, op);
+        event.assignment_id = id(name);
+        event.sequence = Some(Sequence(f.next_sequence()));
+        event.claim_generation = ClaimGeneration(0);
+        event.event = EventKind::EvidenceAdded {
+            evidence: note(&format!("e-{op}"), "backfill-decision", "trust me"),
+            backfill_decision: Some(BackfillDecision {
+                decided_by: coord(),
+                reason: "trust me".into(),
+                evidence_refs: refs,
+                extra: Default::default(),
+            }),
+            extra: Default::default(),
+        };
+        event.seal().unwrap();
+        f.hand_write(&event);
+    }
+    assert!(f.store.show(&id("core")).unwrap().automation_held());
+    assert_eq!(
+        conflict_names(&f)
+            .iter()
+            .filter(|n| *n == "backfill-decision-unsubstantiated")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn ordinary_recovery_applies_once_the_subject_has_verified() {
+    // Only the front of the recovery is narrow. Work the subject verified
+    // and then gave up shouldn't be stranded with one dead session, so
+    // release, reclaim, and takeover go back to being ordinary.
+    let f = Fixture::new();
+    f.backfilled("core");
+    f.store
+        .claim(&f.m(worker(), 20), &id("core"), 3_600)
+        .unwrap();
+    f.store
+        .release_claim(&f.mg(worker(), 30, 1), &id("core"), "session ending")
+        .unwrap();
+    let view = f.store.show(&id("core")).unwrap();
+    assert_eq!(view.state, State::Queued);
+    assert!(!view.automation_held());
+    assert!(f
+        .store
+        .ready()
+        .unwrap()
+        .iter()
+        .any(|v| v.assignment_id == id("core")));
+    f.store
+        .claim(&f.m(worker2(), 40), &id("core"), 3_600)
+        .unwrap();
+    let taken = f
+        .store
+        .takeover(
+            &f.m(actor("w3", "digest-w3"), 10_000),
+            &id("core"),
+            ClaimGeneration(2),
+            3_600,
+        )
+        .unwrap();
+    assert_eq!(taken.claim_generation(), ClaimGeneration(3));
+    // The first verified claim is the one history keeps.
+    assert_eq!(
+        taken
+            .backfill_verification
+            .as_ref()
+            .unwrap()
+            .verified_claim
+            .as_ref()
+            .unwrap()
+            .claim_generation,
+        ClaimGeneration(1)
+    );
+
+    // A reopening doesn't put the hold back either, because what was
+    // verified was the record rather than one life of it.
+    f.store
+        .abandon(&f.m(coord(), 10_100), &id("core"), "superseded")
+        .unwrap();
+    let reopened = f
+        .store
+        .reopen(&f.m(coord(), 10_200), &id("core"), "the work came back")
+        .unwrap();
+    assert_eq!(reopened.epoch, Epoch(2));
+    assert!(!reopened.automation_held());
+}
+
+#[test]
+fn subject_takeover_verifies_and_a_losing_decision_quarantines() {
+    // An older binary's paperwork claim, expired: the subject taking its own
+    // work back is a verified claim, and nobody else may take it over.
+    let f = Fixture::new();
+    f.backfilled("core");
+    let created = f.store.events(None).unwrap()[0].clone();
+    let mut claim = f.craft(&created, "old-claim");
+    claim.actor = worker2();
+    claim.claim_generation = ClaimGeneration(1);
+    claim.event = EventKind::Claimed {
+        claim: Box::new(Claim {
+            schema: CLAIM_SCHEMA.into(),
+            assignment_id: id("core"),
+            holder: Some(worker2()),
+            generation: ClaimGeneration(1),
+            claimed_at: Some(at(20)),
+            until: Some(at(100)),
+            op_id: OpId::parse("old-claim").unwrap(),
+            extra: Default::default(),
+        }),
+        to_state: Some(State::Working),
+        extra: Default::default(),
+    };
+    claim.seal().unwrap();
+    f.hand_write(&claim);
+    error_named(
+        f.store.takeover(
+            &f.m(actor("w3", "digest-w3"), 200),
+            &id("core"),
+            ClaimGeneration(1),
+            3_600,
+        ),
+        "wrong holder",
+    );
+    let taken = f
+        .store
+        .takeover(&f.m(worker(), 201), &id("core"), ClaimGeneration(1), 3_600)
+        .unwrap();
+    assert!(!taken.automation_held());
+    assert_eq!(
+        taken
+            .backfill_verification
+            .as_ref()
+            .unwrap()
+            .verified_claim
+            .as_ref()
+            .unwrap()
+            .claim_generation,
+        ClaimGeneration(2)
+    );
+
+    // Two machines from one base: one where the subject claims its work, one
+    // where a coordinator decides it and another lane salvages it. The claims
+    // compete, and the decision belongs to the lineage that didn't stand —
+    // it's authority, so it doesn't replay the way ordinary evidence does.
+    let a = Fixture::new();
+    a.backfilled("core");
+    let b = clone_store(&a);
+    a.store
+        .claim(&manual("claim-a", worker(), 20), &id("core"), 3_600)
+        .unwrap();
+    b.store
+        .backfill_decision(
+            &manual("decide-b", coord(), 20),
+            &id("core"),
+            "the subject looks gone from here",
+            vec!["handoffs/core.md".into()],
+        )
+        .unwrap();
+    b.store
+        .claim(&manual("claim-b", worker2(), 30), &id("core"), 3_600)
+        .unwrap();
+    b.store
+        .add_evidence(
+            &manualg("ev-b", worker2(), 40, 1),
+            &id("core"),
+            note("e-b", "note", "b"),
+        )
+        .unwrap();
+    merge_records(&b, &a);
+    let frozen = a.store.show(&id("core")).unwrap();
+    assert!(frozen.merge_conflict.is_some(), "{frozen:?}");
+    error_named(
+        a.store.backfill_decision(
+            &manual("decide-frozen", coord(), 50),
+            &id("core"),
+            "while it's frozen",
+            vec!["handoffs/core.md".into()],
+        ),
+        "merge-claim-conflict",
+    );
+    let resolved = a
+        .store
+        .resolve_merge(
+            &manual("resolve-core", coord(), 60),
+            &id("core"),
+            &OpId::parse("claim-a").unwrap(),
+            3_600,
+            "the subject had it all along",
+        )
+        .unwrap();
+    let verification = resolved.backfill_verification.as_ref().unwrap();
+    assert!(verification.verified_claim.is_some());
+    assert!(
+        verification.person_decision.is_none(),
+        "a decision from the losing lineage lifted the hold: {verification:?}"
+    );
+    assert!(
+        resolved
+            .evidence
+            .iter()
+            .any(|e| e.evidence_id.as_str() == "e-b"),
+        "ordinary evidence from that lineage is still evidence"
+    );
+    assert!(conflict_names(&a).contains(&"merge-quarantined-event".to_owned()));
+}
+
+#[test]
+fn redaction_cleans_backfill_pointers_it_can_reproduce() {
+    // The doors refuse an absolute pointer today, so this crafts the record
+    // a binary from before the rule would have admitted: the same fingerprint
+    // over the absolute payload, then a fresh seal.
+    let f = Fixture::new();
+    f.store
+        .backfill(
+            &manual("backfill-core", coord(), 10),
+            Some(id("core")),
+            f.facts(),
+            backfill_request(worker(), AssertedSubjectState::Listed),
+        )
+        .unwrap();
+    f.store
+        .backfill_decision(
+            &manual("decide-core", coord(), 30),
+            &id("core"),
+            "the handoff agrees",
+            vec!["handoffs/core.md".into()],
+        )
+        .unwrap();
+    let mut named = Vec::new();
+    for op in ["backfill-core", "decide-core"] {
+        let mut event = f
+            .store
+            .events(None)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.op_id.as_str() == op)
+            .unwrap();
+        match &mut event.event {
+            EventKind::Created { facts, .. } => {
+                facts.backfill.as_mut().unwrap().evidence_refs =
+                    vec!["/home/someone/secret/roster.json".into()];
+                event.op_fingerprint = super::store::creation_fingerprint(
+                    &manual(op, coord(), 10),
+                    &event.assignment_id,
+                    facts,
+                );
+            }
+            EventKind::EvidenceAdded {
+                backfill_decision: Some(decision),
+                ..
+            } => {
+                decision.evidence_refs = vec!["/home/someone/secret/handoff.md".into()];
+                event.op_fingerprint = super::store::backfill_decision_fingerprint(
+                    &manual(op, coord(), 30),
+                    &event.assignment_id,
+                    decision,
+                );
+            }
+            other => panic!("{} wasn't one of the two", other.name()),
+        }
+        event.seal().unwrap();
+        f.hand_write(&event);
+        named.push(event.event_id.clone());
+    }
+    // Reading doesn't judge what the door refused to store, and the inventory
+    // doesn't quietly exclude the newest pointers.
+    assert!(!f.store.show(&id("core")).unwrap().automation_held());
+    let inventory = f
+        .store
+        .redact(&manual("redact-look", coord(), 100), &[], false, false)
+        .unwrap();
+    let fields: Vec<&str> = inventory
+        .events
+        .iter()
+        .flat_map(|e| e.changes.iter().map(|c| c.field.as_str()))
+        .collect();
+    assert!(
+        fields.contains(&"facts.backfill.evidence_refs[0]"),
+        "{fields:?}"
+    );
+    assert!(
+        fields.contains(&"backfill_decision.evidence_refs[0]"),
+        "{fields:?}"
+    );
+    f.store
+        .redact(&manual("redact-1", coord(), 101), &named, true, true)
+        .unwrap();
+    let view = f.store.show(&id("core")).unwrap();
+    assert_eq!(
+        view.facts.backfill.as_ref().unwrap().evidence_refs,
+        ["redacted-local-path/roster.json"]
+    );
+    assert_eq!(
+        view.backfill_verification
+            .as_ref()
+            .unwrap()
+            .person_decision
+            .as_ref()
+            .unwrap()
+            .evidence_refs,
+        ["redacted-local-path/handoff.md"]
+    );
+    assert!(!view.automation_held());
 }

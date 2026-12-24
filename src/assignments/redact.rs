@@ -30,7 +30,8 @@
 
 use super::fold::event_rejection;
 use super::store::{
-    absolute_path, action_fingerprint, lexical_path, resolved_path, write_json, Loaded,
+    absolute_path, action_fingerprint, backfill_decision_fingerprint, creation_fingerprint,
+    lexical_path, resolved_path, write_json, Loaded,
 };
 use super::*;
 use serde_json::json;
@@ -218,13 +219,43 @@ fn fix(field: String, value: &mut String, bases: &[PathBuf], changes: &mut Vec<R
 fn redact_kind(kind: &mut EventKind, bases: &[PathBuf]) -> Vec<RedactionChange> {
     let mut changes = Vec::new();
     match kind {
-        EventKind::EvidenceAdded { evidence, .. } => {
+        EventKind::Created { facts, .. } => {
+            // Only a backfill puts a typed reference in a creation. The
+            // door refuses an absolute one today, but this verb's whole job
+            // is records written before a rule, and a clean inventory
+            // shouldn't quietly exclude the newest pointers.
+            if let Some(backfill) = &mut facts.backfill {
+                for (index, reference) in backfill.evidence_refs.iter_mut().enumerate() {
+                    fix(
+                        format!("facts.backfill.evidence_refs[{index}]"),
+                        reference,
+                        bases,
+                        &mut changes,
+                    );
+                }
+            }
+        }
+        EventKind::EvidenceAdded {
+            evidence,
+            backfill_decision,
+            ..
+        } => {
             fix(
                 "evidence.reference".into(),
                 &mut evidence.reference,
                 bases,
                 &mut changes,
             );
+            if let Some(decision) = backfill_decision {
+                for (index, reference) in decision.evidence_refs.iter_mut().enumerate() {
+                    fix(
+                        format!("backfill_decision.evidence_refs[{index}]"),
+                        reference,
+                        bases,
+                        &mut changes,
+                    );
+                }
+            }
         }
         EventKind::DeliverableAdded { deliverable, .. } => {
             for (index, head) in deliverable.heads.iter_mut().enumerate() {
@@ -284,32 +315,40 @@ fn redact_kind(kind: &mut EventKind, bases: &[PathBuf]) -> Vec<RedactionChange> 
     changes
 }
 
-/// The queueable action one event was admitted under, where it has one.
-/// These four kinds are exactly the ones carrying a typed reference, and
-/// they all came through the shared action fingerprint whether the caller
-/// used the direct door or the outbox flushed them later.
-fn admitted_action(kind: &EventKind) -> Option<OfflineAction> {
-    match kind {
-        EventKind::EvidenceAdded { evidence, .. } => {
-            Some(OfflineAction::Evidence(evidence.clone()))
+/// The fingerprint one event was admitted under, where this verb knows it.
+/// The queueable kinds all came through the shared action fingerprint whether
+/// the caller used the direct door or the outbox flushed them later. A
+/// backfill and its decision aren't queueable — neither belongs in an offline
+/// intent — so they carry their own shared fingerprints instead.
+fn admitted_fingerprint(m: &Mutation, id: &AssignmentId, kind: &EventKind) -> Option<String> {
+    let action = match kind {
+        EventKind::Created { facts, .. } => {
+            return facts
+                .backfill
+                .as_ref()
+                .map(|_| creation_fingerprint(m, id, facts));
         }
+        EventKind::EvidenceAdded {
+            backfill_decision: Some(decision),
+            ..
+        } => return Some(backfill_decision_fingerprint(m, id, decision)),
+        EventKind::EvidenceAdded { evidence, .. } => OfflineAction::Evidence(evidence.clone()),
         EventKind::DeliverableAdded { deliverable, .. } => {
-            Some(OfflineAction::Deliverable(deliverable.clone()))
+            OfflineAction::Deliverable(deliverable.clone())
         }
         EventKind::DeliverableHeadAdded {
             deliverable_id,
             head,
             extra,
-        } => Some(OfflineAction::DeliverableHead {
+        } => OfflineAction::DeliverableHead {
             deliverable_id: deliverable_id.clone(),
             head: head.clone(),
             extra: extra.clone(),
-        }),
-        EventKind::FinishClaimed { request, .. } => {
-            Some(OfflineAction::ReportFinished(request.clone()))
-        }
-        _ => None,
-    }
+        },
+        EventKind::FinishClaimed { request, .. } => OfflineAction::ReportFinished(request.clone()),
+        _ => return None,
+    };
+    Some(action_fingerprint(m, id, &action))
 }
 
 /// The mutation an event's fingerprint was taken over, apart from the one
@@ -339,7 +378,13 @@ fn original_mutation(event: &Event, expected: Option<ClaimGeneration>) -> Mutati
 /// binary doesn't spell the way the admitting one did — refuses by name
 /// instead of getting a plausible new fingerprint invented for it.
 fn expected_generation(event: &Event) -> Result<Option<ClaimGeneration>> {
-    let Some(action) = admitted_action(&event.event) else {
+    if admitted_fingerprint(
+        &original_mutation(event, None),
+        &event.assignment_id,
+        &event.event,
+    )
+    .is_none()
+    {
         return Err(conflict(
             "redaction-unreproducible",
             format!(
@@ -351,7 +396,9 @@ fn expected_generation(event: &Event) -> Result<Option<ClaimGeneration>> {
     };
     for expected in [None, Some(event.claim_generation)] {
         let mutation = original_mutation(event, expected);
-        if action_fingerprint(&mutation, &event.assignment_id, &action) == event.op_fingerprint {
+        if admitted_fingerprint(&mutation, &event.assignment_id, &event.event).as_deref()
+            == Some(event.op_fingerprint.as_str())
+        {
             return Ok(expected);
         }
     }
@@ -373,6 +420,16 @@ fn masked(view: &AssignmentView) -> AssignmentView {
     let mut view = view.clone();
     for evidence in &mut view.evidence {
         evidence.reference.clear();
+    }
+    if let Some(backfill) = &mut view.facts.backfill {
+        backfill.evidence_refs.iter_mut().for_each(String::clear);
+    }
+    if let Some(decision) = view
+        .backfill_verification
+        .as_mut()
+        .and_then(|v| v.person_decision.as_mut())
+    {
+        decision.evidence_refs.iter_mut().for_each(String::clear);
     }
     for deliverable in &mut view.deliverables {
         for head in &mut deliverable.heads {
@@ -705,11 +762,10 @@ impl AssignmentStore {
                 let mut rewritten = event.clone();
                 rewritten.event = kind;
                 rewritten.event.check_refs()?;
-                let action =
-                    admitted_action(&rewritten.event).expect("a changed kind has an action");
                 let mutation = original_mutation(&event, expected);
                 rewritten.op_fingerprint =
-                    action_fingerprint(&mutation, &event.assignment_id, &action);
+                    admitted_fingerprint(&mutation, &event.assignment_id, &rewritten.event)
+                        .expect("a changed kind has a fingerprint");
                 add_provenance(&mut rewritten, m, &changes)?;
                 rewritten.seal()?;
                 let row = RedactedEvent {

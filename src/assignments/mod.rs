@@ -34,8 +34,9 @@ mod store;
 mod tests;
 
 pub use fold::{
-    fold_events, ready_ids, AssignmentView, Conflict, ConflictCategory, FoldedStore,
-    MergeClaimConflict, MergeContender, WritableCheck,
+    fold_events, ready_ids, AssignmentView, BackfillVerification, Conflict, ConflictCategory,
+    FoldedStore, MergeClaimConflict, MergeContender, RecordedBackfillDecision,
+    VerifiedBackfillClaim, WritableCheck,
 };
 pub use observations::{
     AttentionCounter, AttentionIntervention, AttentionRequest, CapacityCounter, CapacityRequest,
@@ -316,6 +317,12 @@ string_id!(
 );
 string_id!(ObservationId, "observation id", validate_portable,
     "Identity of one admitted observation, derived from the operation id alone so a retry is the same observation.");
+string_id!(
+    BackfillSource,
+    "backfill source",
+    validate_opaque,
+    "Where a coordinator learned what a backfill asserts, for example an agent registry listing, an archived record, or a named roster command. Provenance without a source can't be weighed."
+);
 string_id!(
     ObservationSource,
     "observation source",
@@ -1271,6 +1278,205 @@ pub struct BuildOutputCheck {
     pub extra: Map<String, Value>,
 }
 
+/// How an assignment entered the journal when core created the work first.
+/// The field exists only inside [`BackfillFacts`], and it says the provenance
+/// in the facts themselves rather than leaving a reader to infer it from
+/// which optional fields happen to be present.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BackfillProvenance {
+    Backfilled,
+}
+
+/// What state the subject's core record was in when a coordinator backfilled
+/// it. This deliberately isn't an assignment [`State`]: a listed lane may be
+/// working or blocked, and an archived record doesn't say whether its work
+/// finished, so asserting a journal state here would invent the fact the
+/// backfill is supposed to leave unverified. The assignment itself starts
+/// queued either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AssertedSubjectState {
+    Listed,
+    Archived,
+}
+
+impl AssertedSubjectState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Listed => "listed",
+            Self::Archived => "archived",
+        }
+    }
+}
+
+impl fmt::Display for AssertedSubjectState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AssertedSubjectState {
+    type Err = AssignmentError;
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "listed" => Ok(Self::Listed),
+            "archived" => Ok(Self::Archived),
+            _ => Err(invalid(format!(
+                "invalid asserted subject state {value:?}; expected listed or archived, which name the core record rather than a journal state a backfill can't verify"
+            ))),
+        }
+    }
+}
+
+/// Evidence pointers a named act has to carry. At least one real, portable
+/// pointer is the bar: an act with none asks later readers to trust a
+/// conclusion whose grounds nobody recorded, and a blank or repeated pointer
+/// only makes the list look longer than the evidence is.
+pub(crate) fn validate_evidence_refs(what: &str, references: &[String]) -> Result<()> {
+    if references.is_empty() {
+        return Err(invalid(format!(
+            "{what} needs at least one evidence pointer, because a person asserting what the journal didn't watch has to record what they read"
+        )));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for reference in references {
+        if reference.trim().is_empty() {
+            return Err(invalid(format!(
+                "{what} carries a blank evidence pointer, which points at nothing"
+            )));
+        }
+        if !seen.insert(reference) {
+            return Err(invalid(format!(
+                "{what} lists evidence pointer {reference:?} more than once"
+            )));
+        }
+        check_portable_ref("evidence reference", reference)?;
+    }
+    Ok(())
+}
+
+/// Provenance for work core created before the journal knew about it.
+///
+/// The subject is a full [`Actor`] — registry, lane, and generation digest —
+/// because a lane name alone can't tell the generations under it apart, and a
+/// verified claim has to match all three. The store stamps `backfilled_by`
+/// from the mutation's own actor, so the paperwork can't name somebody else,
+/// and the subject never becomes the holder just because a coordinator wrote
+/// the record down. That's the whole reason this isn't an ordinary dispatch
+/// plus a claim.
+///
+/// The facts nest inside `created` rather than arriving as a new event kind.
+/// An older binary captures `backfill` as an unknown field in the dispatch
+/// facts, hashes it, and folds the assignment as queued, while a new kind
+/// would read as `unreadable-event`, lose the assignment from its view, and
+/// fence every mutation in the store. Preservation still isn't enforcement,
+/// since that binary doesn't know the claim or automation bars beneath it;
+/// the README names that gap exactly.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BackfillFacts {
+    pub provenance: BackfillProvenance,
+    pub backfilled_by: Actor,
+    pub source: BackfillSource,
+    pub subject: Actor,
+    pub asserted_state: AssertedSubjectState,
+    pub evidence_refs: Vec<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl BackfillFacts {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.source.as_str().trim().is_empty() {
+            return Err(invalid(
+                "a backfill needs a source naming where the coordinator learned what it asserts",
+            ));
+        }
+        validate_evidence_refs("a backfill", &self.evidence_refs)
+    }
+
+    /// Why these facts can't substantiate a backfill in the fold, if they
+    /// can't. The door checks this at admission, but a sealed event can
+    /// still be hand-written, and the hash is unkeyed — so the fold asks
+    /// again rather than holding automation over a record with no evidence.
+    /// Absolute references stay readable here for the usual reason: reading
+    /// never judges what the door refused to store.
+    pub(crate) fn unsubstantiated(&self, actor: &Actor) -> Option<String> {
+        if !self.backfilled_by.same_agent(actor) {
+            return Some(format!(
+                "the facts name {} as who backfilled it and the event's actor is {}",
+                self.backfilled_by.label(),
+                actor.label()
+            ));
+        }
+        if self.source.as_str().trim().is_empty() {
+            return Some("the facts name no source".into());
+        }
+        if self.evidence_refs.is_empty() || self.evidence_refs.iter().any(|r| r.trim().is_empty()) {
+            return Some("the facts carry no evidence pointer".into());
+        }
+        None
+    }
+}
+
+/// What a coordinator asserts at the backfill door. Provenance and who did
+/// the backfilling aren't in here, because the store stamps both itself.
+#[derive(Clone, Debug)]
+pub struct BackfillRequest {
+    pub subject: Actor,
+    pub asserted_state: AssertedSubjectState,
+    pub source: BackfillSource,
+    pub evidence_refs: Vec<String>,
+}
+
+/// A person's decision that a backfilled record is accurate enough for
+/// ordinary automation bars to apply again.
+///
+/// The decision changes no assignment state by itself. It doesn't finish an
+/// archived lane, claim anything, or collect outputs; it only lifts the hold
+/// a backfill starts under, after which the ordinary claim, finish, and
+/// recycling guards still have to pass on their own facts. The record rides
+/// in an `evidence-added` payload rather than a new event kind for the same
+/// older-binary reason the backfill facts nest in `created`, but the fold
+/// doesn't treat it as an ordinary growing record: a decision is authority,
+/// so a merge quarantines one written under a claim that didn't stand.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BackfillDecision {
+    pub decided_by: Actor,
+    pub reason: String,
+    pub evidence_refs: Vec<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl BackfillDecision {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.reason.trim().is_empty() {
+            return Err(invalid(
+                "a backfill decision needs a reason, because lifting the hold is a person's judgment and later readers need to know what settled it",
+            ));
+        }
+        validate_evidence_refs("a backfill decision", &self.evidence_refs)
+    }
+
+    pub(crate) fn unsubstantiated(&self, actor: &Actor) -> Option<String> {
+        if !self.decided_by.same_agent(actor) {
+            return Some(format!(
+                "the decision names {} and the event's actor is {}",
+                self.decided_by.label(),
+                actor.label()
+            ));
+        }
+        if self.reason.trim().is_empty() {
+            return Some("the decision gives no reason".into());
+        }
+        if self.evidence_refs.is_empty() || self.evidence_refs.iter().any(|r| r.trim().is_empty()) {
+            return Some("the decision carries no evidence pointer".into());
+        }
+        None
+    }
+}
+
 /// The dispatch facts carried by `created`. There's no topic key, successor,
 /// reuse flag, or donation field, and the door refuses those keys by name in
 /// raw input so unknown-field capture can't smuggle them in.
@@ -1310,6 +1516,13 @@ pub struct DispatchFacts {
     pub allocation_lease_until: Option<Timestamp>,
     #[serde(default)]
     pub dependencies: Vec<AssignmentId>,
+    /// Provenance when core created the work before the journal knew it.
+    /// Only the backfill door writes this, and an ordinary dispatch carrying
+    /// one refuses rather than dressing itself up as a named act. Absent on
+    /// every ordinary record and skipped when absent, so old records and old
+    /// views keep their exact shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfill: Option<BackfillFacts>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -1336,6 +1549,7 @@ impl DispatchFacts {
             allocations: Vec::new(),
             allocation_lease_until: None,
             dependencies: Vec::new(),
+            backfill: None,
             extra: Map::new(),
         }
     }
@@ -1345,6 +1559,12 @@ impl DispatchFacts {
     pub(crate) fn validate(&self) -> Result<()> {
         if self.role.trim().is_empty() {
             return Err(invalid("a dispatch needs a role"));
+        }
+        // Before any disk preparation, because the store validates the
+        // facts before it creates an allocation or marks a build tree: a
+        // refused evidence pointer shouldn't leave a directory behind.
+        if let Some(backfill) = &self.backfill {
+            backfill.validate()?;
         }
         if let Some(set) = &self.writable_set {
             set.validate()?;
@@ -1643,6 +1863,15 @@ pub enum EventKind {
     },
     EvidenceAdded {
         evidence: Evidence,
+        /// A coordinator's decision lifting a backfill hold, when this
+        /// evidence records one. Nested in a kind that already existed, so
+        /// an older binary captures it as an unknown payload field — hashed
+        /// and preserved — instead of quarantining the event. The evidence
+        /// record beside it keeps the decision readable as history either
+        /// way, and an ordinary evidence intent can't carry the field at
+        /// all, which keeps the offline outbox out of this door.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backfill_decision: Option<BackfillDecision>,
         #[serde(flatten)]
         extra: Map<String, Value>,
     },
@@ -1781,7 +2010,19 @@ impl EventKind {
     /// a check refused is that event's whole job.
     pub(crate) fn check_refs(&self) -> Result<()> {
         match self {
-            Self::EvidenceAdded { evidence, .. } => evidence.check_refs(),
+            Self::Created { facts, .. } => facts.backfill.as_ref().map_or(Ok(()), |backfill| {
+                validate_evidence_refs("a backfill", &backfill.evidence_refs)
+            }),
+            Self::EvidenceAdded {
+                evidence,
+                backfill_decision,
+                ..
+            } => {
+                evidence.check_refs()?;
+                backfill_decision.as_ref().map_or(Ok(()), |decision| {
+                    validate_evidence_refs("a backfill decision", &decision.evidence_refs)
+                })
+            }
             Self::DeliverableAdded { deliverable, .. } => deliverable.check_refs(),
             Self::DeliverableHeadAdded { head, .. } => {
                 check_portable_ref("deliverable head", &head.head)

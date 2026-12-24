@@ -1483,3 +1483,274 @@ fn redaction_runs_through_the_real_binary_as_the_coordinator_only() {
     assert!(help.contains("Dry run by default"), "{help}");
     assert!(help.contains("it doesn't run git"), "{help}");
 }
+
+#[test]
+fn backfill_runs_through_the_real_binary_as_a_named_act() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    setup(dir);
+    let backfill = [
+        "assignment",
+        "backfill",
+        "core",
+        "--op",
+        "bf-1",
+        "--subject-registry",
+        "reg",
+        "--subject-lane",
+        "w1",
+        "--subject-generation-digest",
+        "digest-w1",
+        "--asserted-state",
+        "listed",
+        "--source",
+        "agentctl-list",
+        "--evidence-ref",
+        "rosters/2026-12-23.json",
+        "--summary",
+        "fix the parser",
+        "--allocation",
+        "scratch-core",
+    ];
+    // A worker can't record its own work into existence, and the evidence
+    // flags aren't optional decoration.
+    let refused = mb(dir, Some("w1"), &backfill);
+    assert!(!refused.status.success() && text(&refused).contains("not-the-coordinator"));
+    let bare = mb(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "backfill",
+            "core",
+            "--op",
+            "bf-0",
+            "--subject-registry",
+            "reg",
+            "--subject-lane",
+            "w1",
+            "--subject-generation-digest",
+            "digest-w1",
+            "--asserted-state",
+            "listed",
+            "--source",
+            "agentctl-list",
+        ],
+    );
+    assert!(!bare.status.success() && text(&bare).contains("--evidence-ref"));
+    let journal_state = mb(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "backfill",
+            "core",
+            "--op",
+            "bf-0",
+            "--subject-registry",
+            "reg",
+            "--subject-lane",
+            "w1",
+            "--subject-generation-digest",
+            "digest-w1",
+            "--asserted-state",
+            "finished",
+            "--source",
+            "agentctl-list",
+            "--evidence-ref",
+            "rosters/a.json",
+        ],
+    );
+    assert!(
+        !journal_state.status.success()
+            && text(&journal_state).contains("rather than a journal state"),
+        "{}",
+        text(&journal_state)
+    );
+
+    let receipt = run(dir, Some("coord"), &backfill);
+    assert!(
+        receipt.contains("core [queued]")
+            && receipt.contains("backfilled=listed subject=reg/w1 (automation-held)")
+            && receipt.contains("not dispatched and not claimed")
+            && receipt.contains("auto-retire"),
+        "{receipt}"
+    );
+    // An exact retry returns the original record rather than a second one.
+    assert_eq!(run(dir, Some("coord"), &backfill), receipt);
+    let shown = json(&mb(dir, None, &["--json", "assignment", "show", "core"]));
+    assert_eq!(shown["facts"]["backfill"]["provenance"], "backfilled");
+    assert_eq!(shown["facts"]["backfill"]["backfilled_by"]["lane"], "coord");
+    assert_eq!(shown["facts"]["backfill"]["subject"]["lane"], "w1");
+    assert_eq!(
+        shown["facts"]["backfill"]["subject"]["agent_generation_digest"],
+        "digest-w1"
+    );
+    assert_eq!(shown["backfill_verification"]["automation_held"], true);
+    assert!(shown.get("claim").is_none(), "{shown}");
+    assert_eq!(
+        run(dir, None, &["assignment", "ready"]),
+        "No assignments.\n"
+    );
+
+    // The paperwork lane and another worker both name the wrong holder.
+    for lane in ["coord", "w2"] {
+        let claim = mb(
+            dir,
+            Some(lane),
+            &[
+                "assignment",
+                "claim",
+                "core",
+                "--op",
+                &format!("claim-{lane}"),
+            ],
+        );
+        assert!(
+            !claim.status.success() && text(&claim).contains("wrong holder"),
+            "{}",
+            text(&claim)
+        );
+    }
+    let plan = run(dir, Some("coord"), &["assignment", "recycle-plan", "core"]);
+    assert!(plan.contains("isn't eligible for recycling"), "{plan}");
+
+    // An archived lane arrives queued and unclaimable, and a decision lifts
+    // the hold without finishing it.
+    let archived = run(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "backfill",
+            "old",
+            "--op",
+            "bf-2",
+            "--subject-registry",
+            "reg",
+            "--subject-lane",
+            "old",
+            "--subject-generation-digest",
+            "digest-old",
+            "--asserted-state",
+            "archived",
+            "--source",
+            "archive-record",
+            "--evidence-ref",
+            "archive/old.json",
+        ],
+    );
+    assert!(
+        archived.contains("old [queued]") && archived.contains("didn't make it finished"),
+        "{archived}"
+    );
+    let claim = mb(
+        dir,
+        Some("old"),
+        &["assignment", "claim", "old", "--op", "claim-old"],
+    );
+    assert!(!claim.status.success() && text(&claim).contains("archived"));
+    let decided = run(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "backfill-decision",
+            "old",
+            "--op",
+            "decide-old",
+            "--reason",
+            "the handoff and the archive record agree",
+            "--evidence-ref",
+            "handoffs/old.md",
+        ],
+    );
+    assert!(
+        decided.contains("old [queued]")
+            && decided.contains("(person-decision)")
+            && decided.contains("moved nothing else"),
+        "{decided}"
+    );
+
+    // The listed subject verifies its own record, and only a typed finish
+    // makes its allocation recyclable.
+    run(
+        dir,
+        Some("w1"),
+        &["assignment", "claim", "core", "--op", "claim-core"],
+    );
+    run(
+        dir,
+        Some("w1"),
+        &[
+            "assignment",
+            "deliverable",
+            "core",
+            "--op",
+            "d-1",
+            "--claim-generation",
+            "1",
+            "--deliverable",
+            "fix",
+            "--kind",
+            "code",
+            "--head",
+            "abc123",
+        ],
+    );
+    let done = run(
+        dir,
+        Some("w1"),
+        &[
+            "assignment",
+            "report",
+            "core",
+            "--kind",
+            "finished",
+            "--op",
+            "f-1",
+            "--claim-generation",
+            "1",
+            "--deliverable",
+            "fix",
+            "--handoff-ref",
+            "handoffs/core.md",
+            "--validation-ref",
+            "cargo test",
+            "--declared-outputs-collected",
+        ],
+    );
+    assert!(done.starts_with("DONE: core"), "{done}");
+    assert!(done.contains("(verified-claim)"), "{done}");
+    let recycled = run(
+        dir,
+        Some("coord"),
+        &["assignment", "recycle", "core", "--op", "r-1"],
+    );
+    assert!(recycled.contains("removed scratch-core"), "{recycled}");
+    run(dir, None, &["assignment", "doctor"]);
+
+    // The journal kinds are ones older binaries already know, which is the
+    // compatibility choice in one assertion.
+    let events = json(&mb(
+        dir,
+        None,
+        &["--json", "assignment", "show", "old", "--events"],
+    ));
+    let kinds: Vec<&str> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["event"]["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["created", "conflict-recorded", "evidence-added"]);
+
+    let help = run(dir, None, &["assignment", "backfill", "--help"]);
+    assert!(help.contains("name the wrong holder"), "{help}");
+    assert!(help.contains("rather than a journal state"), "{help}");
+    let help = run(dir, None, &["assignment", "backfill-decision", "--help"]);
+    assert!(
+        help.contains("still have to pass on their own facts"),
+        "{help}"
+    );
+}

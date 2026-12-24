@@ -140,6 +140,61 @@ pub struct MergeClaimConflict {
     pub competing_resolutions: Vec<OpId>,
 }
 
+/// The subject's own claim, matched against every part of the identity a
+/// backfill asserted. A claim by the same lane at another generation is a
+/// different session, and the paperwork lane claiming its own record proves
+/// nothing about the work, so neither one appears here.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VerifiedBackfillClaim {
+    pub actor: Actor,
+    pub claim_generation: ClaimGeneration,
+    pub recorded_at: Timestamp,
+    pub event_id: EventId,
+}
+
+/// A coordinator's decision as the fold recorded it, with the event that
+/// carries the evidence record beside it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecordedBackfillDecision {
+    pub decided_by: Actor,
+    pub reason: String,
+    pub evidence_refs: Vec<String>,
+    pub recorded_at: Timestamp,
+    pub event_id: EventId,
+}
+
+/// Whether automation may act on backfilled work yet.
+///
+/// `automation_held` is the field a roster or a stricter level reads: while
+/// it holds, the assignment isn't ready work, a finish won't be accepted,
+/// recycling keeps every allocation and build tree, pruning doesn't offer
+/// it, and nothing should auto-retire its lane. Only the subject's verified
+/// claim or a person's recorded decision clears it. Clearing the hold
+/// doesn't satisfy any of those bars by itself, though — a verified claim
+/// still has to finish through the typed door, and a decision over archived
+/// work doesn't collect outputs nobody collected.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BackfillVerification {
+    pub automation_held: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_claim: Option<VerifiedBackfillClaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_decision: Option<RecordedBackfillDecision>,
+}
+
+impl BackfillVerification {
+    fn held() -> Self {
+        Self {
+            automation_held: true,
+            verified_claim: None,
+            person_decision: None,
+        }
+    }
+    fn refresh(&mut self) {
+        self.automation_held = self.verified_claim.is_none() && self.person_decision.is_none();
+    }
+}
+
 /// One assignment as the fold sees it. Readiness isn't stored here, because
 /// it's derived from the blockers' states at query time.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -180,6 +235,11 @@ pub struct AssignmentView {
     pub prepared_build_directories: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_conflict: Option<MergeClaimConflict>,
+    /// Present only for backfilled work, so an ordinary assignment's view
+    /// keeps its exact shape and a reader doesn't have to guess what an
+    /// absent hold means.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfill_verification: Option<BackfillVerification>,
     pub history: Vec<EventId>,
     pub created_at: Timestamp,
     pub created_by: Actor,
@@ -204,6 +264,15 @@ impl AssignmentView {
     /// Harvest means an accepted finish that collected the declared outputs.
     /// Evidence whose kind merely says "harvest" is a note about collection,
     /// not the fact of it, so recycling won't run on the word alone.
+    /// Backfilled work nobody has verified yet. Consumers read this rather
+    /// than re-deriving it from claims, because the fold is where a claim
+    /// an older binary admitted for the wrong lane gets told apart from the
+    /// subject's own.
+    pub fn automation_held(&self) -> bool {
+        self.backfill_verification
+            .as_ref()
+            .is_some_and(|verification| verification.automation_held)
+    }
     pub fn harvested(&self) -> bool {
         self.finish
             .as_ref()
@@ -230,6 +299,11 @@ impl FoldedStore {
     /// ready for a third lane to claim.
     pub fn is_ready(&self, view: &AssignmentView) -> bool {
         view.state == State::Queued
+            // Backfilled work isn't a pool a dispatcher can hand to
+            // anybody: a listed subject already has it, and an archived
+            // record is history. It joins the ready list only once a
+            // person's decision makes ordinary claim rules apply again.
+            && !view.automation_held()
             && view.merge_conflict.is_none()
             && view.active_claim().is_none()
             && view.dependencies.iter().all(|blocker| {
@@ -596,10 +670,17 @@ impl<'a> CausalGraph<'a> {
 }
 
 fn growing_record(event: &Event) -> bool {
+    // Evidence carrying a backfill decision isn't in here. Ordinary evidence
+    // replays from a lineage that didn't stand because it isn't authority,
+    // while a decision lifts an automation hold — so one written under a
+    // losing claim quarantines with the other coordinator verbs, and a
+    // coordinator who still means it reissues it over the settled history.
     matches!(
         event.event,
-        EventKind::EvidenceAdded { .. }
-            | EventKind::DeliverableAdded { .. }
+        EventKind::EvidenceAdded {
+            backfill_decision: None,
+            ..
+        } | EventKind::DeliverableAdded { .. }
             | EventKind::DeliverableHeadAdded { .. }
             | EventKind::MessageLinked { .. }
     )
@@ -1294,6 +1375,27 @@ fn apply(
             );
             return;
         }
+        // The door stamps who backfilled the work and requires a source and
+        // evidence, but a sealed hand-written event can skip the door. A
+        // backfill the fold can't substantiate doesn't become an assignment
+        // at all, the same way an accepted finish without its pointers
+        // doesn't finish anything.
+        if let Some(problem) = facts
+            .backfill
+            .as_ref()
+            .and_then(|backfill| backfill.unsubstantiated(&event.actor))
+        {
+            conflicts.push(
+                Conflict::new(
+                    "backfill-unsubstantiated",
+                    ConflictCategory::Illegal,
+                    format!("{} claims backfilled provenance and {problem}, so the fold won't record work nobody named evidence for", event.assignment_id),
+                )
+                .on(event)
+                .held_by(event.actor.label()),
+            );
+            return;
+        }
         let mut view = AssignmentView {
             assignment_id: event.assignment_id.clone(),
             state: State::Queued,
@@ -1314,6 +1416,14 @@ fn apply(
             build_output_kept: Vec::new(),
             prepared_build_directories: prepared_build_directories.clone(),
             merge_conflict: None,
+            // Queued and held, whatever core said about the lane. An
+            // archived record in particular can't arrive finished, because
+            // a stopped lane, an old DONE: line, and a clean slot are core
+            // facts and none of them passed a finish guard.
+            backfill_verification: facts
+                .backfill
+                .as_ref()
+                .map(|_| BackfillVerification::held()),
             history: vec![event.event_id.clone()],
             created_at: event.recorded_at,
             created_by: event.actor.clone(),
@@ -1429,6 +1539,39 @@ fn move_to(
     true
 }
 
+/// Record the subject's own claim when a claim-establishing event really is
+/// one. Both the holder and the event's actor have to match the asserted
+/// registry, lane, and generation digest, because an older binary doesn't
+/// know the backfill bar and can admit a claim for anybody — that claim still
+/// applies as a claim, the same way a merged double occupancy does, but it
+/// verifies nothing and the hold stays up. A takeover counts too, since the
+/// subject taking its own work back from an expired paperwork claim is
+/// exactly the recovery this has to allow.
+fn record_verified_claim(view: &mut AssignmentView, event: &Event, claim: &Claim) {
+    let Some(backfill) = &view.facts.backfill else {
+        return;
+    };
+    if !claim
+        .holder
+        .as_ref()
+        .is_some_and(|holder| holder.same_agent(&backfill.subject))
+        || !event.actor.same_agent(&backfill.subject)
+    {
+        return;
+    }
+    if let Some(verification) = &mut view.backfill_verification {
+        if verification.verified_claim.is_none() {
+            verification.verified_claim = Some(VerifiedBackfillClaim {
+                actor: event.actor.clone(),
+                claim_generation: claim.generation,
+                recorded_at: event.recorded_at,
+                event_id: event.event_id.clone(),
+            });
+            verification.refresh();
+        }
+    }
+}
+
 fn apply_event(
     view: &mut AssignmentView,
     graph: &mut BTreeMap<AssignmentId, BTreeSet<AssignmentId>>,
@@ -1452,6 +1595,7 @@ fn apply_event(
                 }
             }
             view.claim = Some((**claim).clone());
+            record_verified_claim(view, event, claim);
             true
         }
         EventKind::ClaimTakenOver {
@@ -1467,6 +1611,7 @@ fn apply_event(
                 return false;
             }
             view.claim = Some((**claim).clone());
+            record_verified_claim(view, event, claim);
             true
         }
         EventKind::ClaimRenewed { until, .. } => match holder_ok(view, event) {
@@ -1572,6 +1717,19 @@ fn apply_event(
             if view.finish.is_some() {
                 conflicts.push(
                     Conflict::new("duplicate-finish", ConflictCategory::Duplicate, format!("{} already finished in epoch {}, so a second finish needs a person to settle it", view.assignment_id, view.epoch))
+                        .on(event)
+                        .held_by(event.actor.label()),
+                );
+                return false;
+            }
+            if view.automation_held() {
+                // An older binary can claim backfilled work for the wrong
+                // lane and accept its finish, because it never knew the
+                // hold. This fold does, so that finish doesn't land here:
+                // the work stays where it was until the subject claims it
+                // or a person records a decision.
+                conflicts.push(
+                    Conflict::new("backfill-unverified-finish", ConflictCategory::Illegal, format!("{} was backfilled and neither its subject's verified claim nor a person's decision has cleared it, so the fold won't finish it on this claim", view.assignment_id))
                         .on(event)
                         .held_by(event.actor.label()),
                 );
@@ -1739,6 +1897,57 @@ fn apply_growing(
     }
     if growing_record(event) {
         return apply_growing_record(view, conflicts, event);
+    }
+    if let EventKind::EvidenceAdded {
+        backfill_decision: Some(decision),
+        ..
+    } = kind
+    {
+        // The fold can't check that the actor is a declared coordinator,
+        // because it doesn't see the config — the same limit merge
+        // resolutions carry, and actors are self-asserted either way. What
+        // it can check, it does: backfilled work, a decision its own actor
+        // made, a reason, evidence, and no decision already standing.
+        let problem = if view.facts.backfill.is_none() {
+            Some("the assignment wasn't backfilled".to_owned())
+        } else if view
+            .backfill_verification
+            .as_ref()
+            .is_some_and(|v| v.person_decision.is_some())
+        {
+            Some("a person's decision already stands".to_owned())
+        } else {
+            decision.unsubstantiated(&event.actor)
+        };
+        if let Some(problem) = problem {
+            conflicts.push(
+                Conflict::new(
+                    "backfill-decision-unsubstantiated",
+                    ConflictCategory::Illegal,
+                    format!(
+                        "{} carries a backfill decision and {problem}, so the fold won't lift anything on it",
+                        view.assignment_id
+                    ),
+                )
+                .on(event)
+                .held_by(event.actor.label()),
+            );
+            return false;
+        }
+        if !apply_growing_record(view, conflicts, event) {
+            return false;
+        }
+        if let Some(verification) = &mut view.backfill_verification {
+            verification.person_decision = Some(RecordedBackfillDecision {
+                decided_by: decision.decided_by.clone(),
+                reason: decision.reason.clone(),
+                evidence_refs: decision.evidence_refs.clone(),
+                recorded_at: event.recorded_at,
+                event_id: event.event_id.clone(),
+            });
+            verification.refresh();
+        }
+        return true;
     }
     match kind {
         EventKind::DependencyAdded { blocker, .. } => add_edge(graph, conflicts, event, blocker),

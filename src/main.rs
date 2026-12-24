@@ -1240,6 +1240,76 @@ struct AssignmentObservationArgs {
     actor: AssignmentActorArgs,
 }
 
+/// The dispatch facts a creation carries, shared by an ordinary dispatch
+/// and a backfill. A backfill needs the same task pointer, writable set, and
+/// disk declarations the work would have had, and a second copy of these
+/// flags would drift from the first one the next time a fact was added.
+#[derive(clap::Args)]
+struct AssignmentDispatchArgs {
+    /// Assignment id (defaults to one derived from --op, so retries match)
+    id: Option<assignments::AssignmentId>,
+    /// Human issue this assignment points at (optional; the issue never points back)
+    #[arg(long)]
+    task_ref: Option<String>,
+    /// Role of the session doing the work
+    #[arg(long, default_value = "worker")]
+    role: String,
+    /// One-line summary for people
+    #[arg(long, default_value = "")]
+    summary: String,
+    /// Parent assignment, for direct-report guards
+    #[arg(long)]
+    parent: Option<assignments::AssignmentId>,
+    /// Owning partition (defaults to this store's; another one is refused by name)
+    #[arg(long)]
+    partition: Option<String>,
+    /// pinned or ephemeral
+    #[arg(long, default_value = "ephemeral")]
+    retention: assignments::Retention,
+    /// A standing assignment (separate from retention)
+    #[arg(long)]
+    standing: bool,
+    /// Deliverable this assignment owns (repeatable)
+    #[arg(long = "deliverable")]
+    deliverables: Vec<assignments::DeliverableId>,
+    /// Previous assignment whose deliverable this revives. This is the only
+    /// continuity route; fresh disposable sessions are the default.
+    #[arg(long)]
+    revival_of: Option<assignments::AssignmentId>,
+    /// Deliverable continued by a revival (repeatable; needs --revival-of)
+    #[arg(long = "continued-deliverable")]
+    continued: Vec<assignments::DeliverableId>,
+    /// Writable path prefix (repeatable). Build output alone is also a complete disk declaration.
+    #[arg(long)]
+    writable: Vec<String>,
+    /// Byte bound over the writable set
+    #[arg(long)]
+    byte_bound: Option<u64>,
+    /// When the allocation lease ends (RFC 3339)
+    #[arg(long)]
+    allocation_lease_until: Option<String>,
+    /// When the writable-set lease ends (RFC 3339)
+    #[arg(long)]
+    writable_lease_until: Option<String>,
+    /// Build-output directory (repeatable), relative to the worktree
+    /// root, which is the beads directory's parent. The check walks it
+    /// itself; its files don't belong in the listed outputs.
+    #[arg(long = "build-dir")]
+    build_dirs: Vec<String>,
+    /// Shared bound over every build directory, in allocated bytes.
+    /// Required with --build-dir: naming a build tree without bounding
+    /// it would record the bytes that matter and let them grow anyway.
+    #[arg(long)]
+    build_byte_bound: Option<u64>,
+    /// Scratch allocation id (repeatable). The prototype creates it under
+    /// the configured scratch root, with a marker recycling later checks.
+    #[arg(long)]
+    allocation: Vec<assignments::AllocationId>,
+    /// Assignment that must close first (repeatable)
+    #[arg(long = "dep")]
+    dependencies: Vec<assignments::AssignmentId>,
+}
+
 #[derive(Subcommand)]
 enum AssignmentCommands {
     /// Opt this store into assignments. Works on a store that already has
@@ -1267,8 +1337,8 @@ enum AssignmentCommands {
         #[arg(long)]
         scratch_root: Option<PathBuf>,
         /// Coordinator lane, as REGISTRY/LANE (repeatable). It may hold
-        /// several active assignments, and it's the lane that closes,
-        /// abandons, reopens, edits dependencies, and recycles. Declared
+        /// several active assignments, and it's the lane that backfills,
+        /// closes, abandons, reopens, edits dependencies, and recycles. Declared
         /// here, never guessed from a name.
         #[arg(long = "coordinator-lane")]
         coordinator_lanes: Vec<String>,
@@ -1295,73 +1365,102 @@ enum AssignmentCommands {
     ///
     /// Example: mb assignment create fix-parser --op op-1 --task-ref agent-utils-3402 --role worker --writable ext/minibeads/src --build-dir ext/minibeads/target --build-byte-bound 4294967296 --allocation scratch-fix --dep earlier
     Create {
-        /// Assignment id (defaults to one derived from --op, so retries match)
-        id: Option<assignments::AssignmentId>,
-        /// Human issue this dispatch points at (optional; the issue never points back)
-        #[arg(long)]
-        task_ref: Option<String>,
-        /// Role of the session being dispatched
-        #[arg(long, default_value = "worker")]
-        role: String,
-        /// One-line summary for people
-        #[arg(long, default_value = "")]
-        summary: String,
-        /// Parent assignment, for direct-report guards
-        #[arg(long)]
-        parent: Option<assignments::AssignmentId>,
-        /// Owning partition (defaults to this store's; another one is refused by name)
-        #[arg(long)]
-        partition: Option<String>,
-        /// pinned or ephemeral
-        #[arg(long, default_value = "ephemeral")]
-        retention: assignments::Retention,
-        /// A standing assignment (separate from retention)
-        #[arg(long)]
-        standing: bool,
-        /// Deliverable this dispatch owns (repeatable)
-        #[arg(long = "deliverable")]
-        deliverables: Vec<assignments::DeliverableId>,
-        /// Previous assignment whose deliverable this revives. This is the only
-        /// continuity route; fresh disposable sessions are the default.
-        #[arg(long)]
-        revival_of: Option<assignments::AssignmentId>,
-        /// Deliverable continued by a revival (repeatable; needs --revival-of)
-        #[arg(long = "continued-deliverable")]
-        continued: Vec<assignments::DeliverableId>,
-        /// Writable path prefix (repeatable). Build output alone is also a complete disk declaration.
-        #[arg(long)]
-        writable: Vec<String>,
-        /// Byte bound over the writable set
-        #[arg(long)]
-        byte_bound: Option<u64>,
-        /// When the allocation lease ends (RFC 3339)
-        #[arg(long)]
-        allocation_lease_until: Option<String>,
-        /// When the writable-set lease ends (RFC 3339)
-        #[arg(long)]
-        writable_lease_until: Option<String>,
-        /// Build-output directory (repeatable), relative to the worktree
-        /// root, which is the beads directory's parent. The check walks it
-        /// itself; its files don't belong in the listed outputs.
-        #[arg(long = "build-dir")]
-        build_dirs: Vec<String>,
-        /// Shared bound over every build directory, in allocated bytes.
-        /// Required with --build-dir: naming a build tree without bounding
-        /// it would record the bytes that matter and let them grow anyway.
-        #[arg(long)]
-        build_byte_bound: Option<u64>,
-        /// Scratch allocation id (repeatable). The prototype creates it under
-        /// the configured scratch root, with a marker recycling later checks.
-        #[arg(long)]
-        allocation: Vec<assignments::AllocationId>,
-        /// Assignment that must close first (repeatable)
-        #[arg(long = "dep")]
-        dependencies: Vec<assignments::AssignmentId>,
+        #[command(flatten)]
+        dispatch: AssignmentDispatchArgs,
         /// Dispatch facts as JSON instead of flags, for example
         /// '{"role":"worker","summary":"..."}'. Partition defaults to this
-        /// store's. Topic, successor, reuse, and donation keys are refused by name.
+        /// store's. Topic, successor, reuse, and donation keys are refused by name,
+        /// and so is backfill provenance: that has its own named verb.
         #[arg(long)]
         facts_json: Option<String>,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+    /// Backfill work core created before the journal knew it, as the
+    /// coordinator and with evidence.
+    ///
+    /// The record says what it is. Its facts carry the provenance, who
+    /// backfilled it, where they learned it, the registry, lane, and
+    /// generation they assert, and the evidence pointers behind that, so a
+    /// reader never mistakes it for work the journal watched. Nobody claims
+    /// anything here, since a claim by whoever does the paperwork would name
+    /// the wrong holder. The assignment starts queued and held from
+    /// automation: it isn't ready work, no finish is accepted over it, and
+    /// recycling and pruning keep their hands off until the subject's
+    /// verified claim or a person's decision. An archived subject can't be
+    /// claimed at all while the hold stands, so backfilling a stopped lane
+    /// can't make it finished.
+    ///
+    /// --asserted-state names the core record, listed or archived, rather
+    /// than a journal state. A listed lane may be working or blocked and an
+    /// archived one doesn't say whether its work finished, so the journal
+    /// state stays queued until somebody the hold allows moves it. The other
+    /// flags are the dispatch facts the work would have had, disk included;
+    /// a build tree that already holds bytes is bound and never claimed, the
+    /// same as at dispatch.
+    ///
+    /// Example: mb assignment backfill core-worker --op bf-1 --subject-registry reg --subject-lane w1 --subject-generation-digest sha256:abc --asserted-state listed --source agentctl-list --evidence-ref rosters/2026-12-23.json --summary 'fix the parser' --writable src
+    Backfill {
+        #[command(flatten)]
+        dispatch: AssignmentDispatchArgs,
+        /// Registry the subject belongs to (required; there's no default,
+        /// because the coordinator's own registry isn't necessarily the
+        /// subject's)
+        #[arg(long, required = true)]
+        subject_registry: String,
+        /// Lane the core record names (required)
+        #[arg(long, required = true)]
+        subject_lane: String,
+        /// Digest identifying that one generation of the lane (required).
+        /// Never a raw token or session id. A verified claim has to match
+        /// it, which is what tells the subject from the next session under
+        /// the same lane name.
+        #[arg(long, required = true)]
+        subject_generation_digest: String,
+        /// listed or archived: what state the core record was in (required)
+        #[arg(long, required = true)]
+        asserted_state: assignments::AssertedSubjectState,
+        /// Where you learned what you're asserting, for example
+        /// agentctl-list, an archived record, or a named roster command
+        /// (required)
+        #[arg(long, required = true)]
+        source: String,
+        /// Portable pointer to what you read (repeatable, at least one): a
+        /// path relative to the repository or store, a URL, or a stable id.
+        /// An absolute local path refuses, the same as every other reference.
+        #[arg(long = "evidence-ref", required = true)]
+        evidence_refs: Vec<String>,
+        /// Operation id. A retry reuses it and gets the original assignment;
+        /// a different payload under it is refused as a spent operation.
+        #[arg(long, required = true)]
+        op: String,
+        /// Clock reading as RFC 3339 (defaults to now). It's for people; the
+        /// fold never orders by it, and it doesn't claim the work started now.
+        #[arg(long)]
+        at: Option<String>,
+        #[command(flatten)]
+        actor: AssignmentActorArgs,
+    },
+    /// Decide, as the coordinator, that a backfilled record is accurate.
+    ///
+    /// Lifting the automation hold is all a decision does. The state doesn't
+    /// move, an archived lane doesn't become finished, and no output counts
+    /// as collected, so the ordinary claim, finish, close, and recycling
+    /// bars still have to pass on their own facts afterwards. It's the
+    /// salvage route for work whose subject can't claim it, and it may land
+    /// in any state, including after an older binary finished the work for
+    /// the wrong lane.
+    ///
+    /// Example: mb assignment backfill-decision core-worker --op bf-2 --reason 'the handoff and the slot audit agree' --evidence-ref handoffs/core-worker.md
+    BackfillDecision {
+        id: assignments::AssignmentId,
+        /// What settled it (required). Later readers get a judgment they can
+        /// weigh rather than a flag somebody flipped.
+        #[arg(long, required = true)]
+        reason: String,
+        /// Portable pointer to what you read (repeatable, at least one)
+        #[arg(long = "evidence-ref", required = true)]
+        evidence_refs: Vec<String>,
         #[command(flatten)]
         mutation: AssignmentMutationArgs,
     },
@@ -1375,7 +1474,8 @@ enum AssignmentCommands {
         events: bool,
     },
     /// Assignments ready to claim: queued, unclaimed, every blocker closed.
-    /// Readiness is derived at query time, and finished isn't closed.
+    /// Readiness is derived at query time, finished isn't closed, and held
+    /// backfilled work isn't a pool a dispatcher can hand to anybody.
     Ready,
     /// Claim an unclaimed assignment (queued work moves to working). The claim
     /// is final inside the partition once the write lands; another machine
@@ -2019,6 +2119,28 @@ fn assignment_line(view: &assignments::AssignmentView) -> String {
     if let Some(holder) = view.active_claim().and_then(|c| c.holder.as_ref()) {
         line.push_str(&format!(" holder={}", holder.label()));
     }
+    // Provenance and the hold belong in every human line, not JSON alone.
+    // A backfilled assignment that reads like an ordinary one is how a
+    // person ends up trusting a claim nobody verified.
+    if let Some(backfill) = &view.facts.backfill {
+        let verification = match &view.backfill_verification {
+            Some(v) if v.automation_held => "automation-held",
+            Some(v) if v.verified_claim.is_some() && v.person_decision.is_some() => {
+                "verified-claim+person-decision"
+            }
+            Some(v) if v.verified_claim.is_some() => "verified-claim",
+            Some(_) => "person-decision",
+            None => "automation-held",
+        };
+        line.push_str(&format!(
+            " backfilled={} subject={} ({}) by {} from {}",
+            backfill.asserted_state,
+            backfill.subject.label(),
+            verification,
+            backfill.backfilled_by.label(),
+            assignments::one_line(backfill.source.as_str())
+        ));
+    }
     if let Some(merge) = &view.merge_conflict {
         line.push_str(&format!(
             " merge-claim-conflict=generation-{}[{}]",
@@ -2137,6 +2259,93 @@ fn build_summary_lines(summary: &assignments::BuildOutputSummary) -> Vec<String>
     lines
 }
 
+/// The dispatch facts both creation doors build from the same flags. The id
+/// comes back beside them because it names the assignment rather than
+/// describing it, and `--facts-json` still needs it on its own.
+fn assignment_dispatch_facts(
+    store: &assignments::AssignmentStore,
+    args: AssignmentDispatchArgs,
+) -> Result<(
+    Option<assignments::AssignmentId>,
+    assignments::DispatchFacts,
+)> {
+    use assignments::*;
+    let AssignmentDispatchArgs {
+        id,
+        task_ref,
+        role,
+        summary,
+        parent,
+        partition,
+        retention,
+        standing,
+        deliverables,
+        revival_of,
+        continued,
+        writable,
+        byte_bound,
+        allocation_lease_until,
+        writable_lease_until,
+        build_dirs,
+        build_byte_bound,
+        allocation,
+        dependencies,
+    } = args;
+    if !continued.is_empty() && revival_of.is_none() {
+        anyhow::bail!("--continued-deliverable needs --revival-of, because continuation is a recorded revival");
+    }
+    let mut facts = DispatchFacts::new(
+        match partition {
+            Some(name) => PartitionId::parse(&name)?,
+            None => store.config()?.partition,
+        },
+        role,
+    );
+    facts.task_ref = task_ref.map(|t| TaskRef::parse(&t)).transpose()?;
+    facts.summary = summary;
+    facts.parent = parent;
+    facts.retention = retention;
+    facts.standing = standing;
+    facts.deliverables_owned = deliverables;
+    if let Some(previous) = revival_of {
+        facts.fresh_session = FreshSession::RevivalSameDeliverable;
+        facts.continued_deliverables = continued
+            .into_iter()
+            .map(|deliverable_id| DeliverableContinuation {
+                deliverable_id,
+                previous_assignment_id: previous.clone(),
+                extra: Default::default(),
+            })
+            .collect();
+    }
+    if !writable.is_empty() || byte_bound.is_some() {
+        facts.writable_set = Some(WritableSet {
+            prefixes: writable,
+            byte_bound,
+            lease_until: writable_lease_until
+                .map(|t| Timestamp::parse(&t))
+                .transpose()?,
+            extra: Default::default(),
+        });
+    }
+    if !build_dirs.is_empty() && build_byte_bound.is_none() {
+        anyhow::bail!("--build-dir needs --build-byte-bound, because a named build tree without a bound records the bytes that matter and then lets them grow without limit");
+    }
+    if !build_dirs.is_empty() || build_byte_bound.is_some() {
+        facts.build_output = Some(BuildOutput {
+            directories: build_dirs.into_iter().map(BuildDirectory::new).collect(),
+            byte_bound: build_byte_bound.unwrap_or_default(),
+            extra: Default::default(),
+        });
+    }
+    facts.allocations = allocation;
+    facts.allocation_lease_until = allocation_lease_until
+        .map(|t| Timestamp::parse(&t))
+        .transpose()?;
+    facts.dependencies = dependencies;
+    Ok((id, facts))
+}
+
 fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: bool) -> Result<()> {
     use assignments::*;
     let store = AssignmentStore::new(beads_dir.to_path_buf());
@@ -2197,25 +2406,7 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
             }
         }
         AssignmentCommands::Create {
-            id,
-            task_ref,
-            role,
-            summary,
-            parent,
-            partition,
-            retention,
-            standing,
-            deliverables,
-            revival_of,
-            continued,
-            writable,
-            byte_bound,
-            allocation_lease_until,
-            writable_lease_until,
-            build_dirs,
-            build_byte_bound,
-            allocation,
-            dependencies,
+            dispatch,
             facts_json,
             mutation,
         } => {
@@ -2223,62 +2414,89 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
             let view = if let Some(text) = facts_json {
                 let value: serde_json::Value =
                     serde_json::from_str(&text).context("--facts-json isn't valid JSON")?;
-                store.create_from_json(&m, id, value)?
+                store.create_from_json(&m, dispatch.id, value)?
             } else {
-                if !continued.is_empty() && revival_of.is_none() {
-                    anyhow::bail!("--continued-deliverable needs --revival-of, because continuation is a recorded revival");
-                }
-                let mut facts = DispatchFacts::new(
-                    match partition {
-                        Some(name) => PartitionId::parse(&name)?,
-                        None => store.config()?.partition,
-                    },
-                    role,
-                );
-                facts.task_ref = task_ref.map(|t| TaskRef::parse(&t)).transpose()?;
-                facts.summary = summary;
-                facts.parent = parent;
-                facts.retention = retention;
-                facts.standing = standing;
-                facts.deliverables_owned = deliverables;
-                if let Some(previous) = revival_of {
-                    facts.fresh_session = FreshSession::RevivalSameDeliverable;
-                    facts.continued_deliverables = continued
-                        .into_iter()
-                        .map(|deliverable_id| DeliverableContinuation {
-                            deliverable_id,
-                            previous_assignment_id: previous.clone(),
-                            extra: Default::default(),
-                        })
-                        .collect();
-                }
-                if !writable.is_empty() || byte_bound.is_some() {
-                    facts.writable_set = Some(WritableSet {
-                        prefixes: writable,
-                        byte_bound,
-                        lease_until: writable_lease_until
-                            .map(|t| Timestamp::parse(&t))
-                            .transpose()?,
-                        extra: Default::default(),
-                    });
-                }
-                if !build_dirs.is_empty() && build_byte_bound.is_none() {
-                    anyhow::bail!("--build-dir needs --build-byte-bound, because a named build tree without a bound records the bytes that matter and then lets them grow without limit");
-                }
-                if !build_dirs.is_empty() || build_byte_bound.is_some() {
-                    facts.build_output = Some(BuildOutput {
-                        directories: build_dirs.into_iter().map(BuildDirectory::new).collect(),
-                        byte_bound: build_byte_bound.unwrap_or_default(),
-                        extra: Default::default(),
-                    });
-                }
-                facts.allocations = allocation;
-                facts.allocation_lease_until = allocation_lease_until
-                    .map(|t| Timestamp::parse(&t))
-                    .transpose()?;
-                facts.dependencies = dependencies;
+                let (id, facts) = assignment_dispatch_facts(&store, dispatch)?;
                 store.create(&m, id, facts)?
             };
+            print_assignment(&view, json)
+        }
+        AssignmentCommands::Backfill {
+            dispatch,
+            subject_registry,
+            subject_lane,
+            subject_generation_digest,
+            asserted_state,
+            source,
+            evidence_refs,
+            op,
+            at,
+            actor,
+        } => {
+            let m = Mutation::new(
+                OpId::parse(&op)?,
+                assignment_actor(&actor)?,
+                assignment_timestamp(&at)?,
+            );
+            let (id, facts) = assignment_dispatch_facts(&store, dispatch)?;
+            let view = store.backfill(
+                &m,
+                id,
+                facts,
+                BackfillRequest {
+                    subject: Actor::new(
+                        &subject_registry,
+                        &subject_lane,
+                        &subject_generation_digest,
+                    )?,
+                    asserted_state,
+                    source: BackfillSource::parse(&source)?,
+                    evidence_refs,
+                },
+            )?;
+            if !json {
+                println!("{}", assignment_line(&view));
+                // The receipt has to say what didn't happen, because a
+                // queued assignment beside a listed lane otherwise reads
+                // like work nobody has started.
+                let subject = view
+                    .facts
+                    .backfill
+                    .as_ref()
+                    .map(|b| b.subject.label())
+                    .unwrap_or_default();
+                if asserted_state == AssertedSubjectState::Archived {
+                    println!(
+                        "Backfilled, not dispatched and not claimed. Nobody can claim an archived record while the hold stands, so this didn't make it finished; automation stays off it — no ready list, finish, recycling, pruning, or auto-retire — until a coordinator records a backfill-decision."
+                    );
+                } else {
+                    println!(
+                        "Backfilled, not dispatched and not claimed. Automation stays off it — no ready list, finish, recycling, pruning, or auto-retire — until {subject} claims it or a coordinator records a backfill-decision."
+                    );
+                }
+                return Ok(());
+            }
+            print_assignment(&view, json)
+        }
+        AssignmentCommands::BackfillDecision {
+            id,
+            reason,
+            evidence_refs,
+            mutation,
+        } => {
+            let view = store.backfill_decision(
+                &assignment_mutation(&mutation)?,
+                &id,
+                &reason,
+                evidence_refs,
+            )?;
+            if !json {
+                println!("{}", assignment_line(&view));
+                println!(
+                    "The decision lifted the hold and moved nothing else. Ordinary claim, finish, and recycling bars still have to pass on their own facts."
+                );
+                return Ok(());
+            }
             print_assignment(&view, json)
         }
         AssignmentCommands::List => print_assignments(&store.list()?, json),
