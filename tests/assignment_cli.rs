@@ -2064,3 +2064,229 @@ fn a_lock_wait_that_elapses_exits_69_and_names_the_retry() {
     assert_eq!(output.status.code(), Some(69), "{}", text(&output));
     assert!(text(&output).contains("safe to retry"), "{}", text(&output));
 }
+
+#[test]
+fn a_coordinator_amends_a_lanes_writable_set_and_the_lane_rechecks_and_finishes() {
+    // The scenario that earned the verb: a lane whose work had to touch a
+    // file its dispatch didn't list, with no door that could say so.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    setup(dir);
+    create(
+        dir,
+        "lane",
+        "c1",
+        &[
+            "--writable",
+            "ext/minibeads/src",
+            "--summary",
+            "bump the version",
+        ],
+    );
+    run(
+        dir,
+        Some("w1"),
+        &["assignment", "claim", "lane", "--op", "k1"],
+    );
+    std::fs::create_dir_all(dir.join("ext/minibeads/src")).unwrap();
+    std::fs::write(dir.join("ext/minibeads/src/lib.rs"), "pub fn a() {}\n").unwrap();
+    std::fs::write(dir.join("ext/minibeads/Cargo.lock"), "# lock\n").unwrap();
+    let outputs = ["ext/minibeads/src/lib.rs", "ext/minibeads/Cargo.lock"];
+
+    let check = |op: &str, paths: &[&str]| {
+        let mut args = vec![
+            "assignment",
+            "check-writable",
+            "lane",
+            "--op",
+            op,
+            "--claim-generation",
+            "1",
+            "--root",
+            ".",
+        ];
+        args.extend_from_slice(paths);
+        mb(dir, Some("w1"), &args)
+    };
+    let finish = |op: &str| {
+        mb(
+            dir,
+            Some("w1"),
+            &[
+                "assignment",
+                "report",
+                "lane",
+                "--kind",
+                "finished",
+                "--op",
+                op,
+                "--claim-generation",
+                "1",
+                "--non-code-output",
+                "a report",
+                "--handoff-ref",
+                "h.md",
+                "--validation-ref",
+                "read back",
+                "--declared-outputs-collected",
+            ],
+        )
+    };
+    let blocked = check("k2", &outputs);
+    assert_eq!(blocked.status.code(), Some(65), "{}", text(&blocked));
+    assert!(text(&blocked).contains("Cargo.lock is outside the declared writable set"));
+    assert_eq!(finish("f1").status.code(), Some(75));
+
+    // The holder can't move its own bound, and a coordinator has to say why.
+    let amend = |lane: &str, op: &str, extra: &[&str]| {
+        let mut args = vec!["assignment", "amend", "lane", "--op", op];
+        args.extend_from_slice(extra);
+        mb(dir, Some(lane), &args)
+    };
+    let own = amend(
+        "w1",
+        "a0",
+        &[
+            "--add-prefix",
+            "ext/minibeads/Cargo.lock",
+            "--reason",
+            "mine",
+        ],
+    );
+    assert!(
+        !own.status.success() && text(&own).contains("not-the-coordinator"),
+        "{}",
+        text(&own)
+    );
+    let silent = amend("coord", "a1", &["--add-prefix", "ext/minibeads/Cargo.lock"]);
+    assert!(
+        !silent.status.success() && text(&silent).contains("--reason"),
+        "{}",
+        text(&silent)
+    );
+    let empty = amend("coord", "a2", &["--reason", "nothing named"]);
+    assert!(
+        !empty.status.success() && text(&empty).contains("names something to change"),
+        "{}",
+        text(&empty)
+    );
+    let before = json(&mb(
+        dir,
+        Some("coord"),
+        &["assignment", "show", "lane", "--json"],
+    ));
+    assert!(before.get("writable_amendments").is_none(), "{before}");
+
+    let line = run(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "amend",
+            "lane",
+            "--op",
+            "a3",
+            "--reason",
+            "the version bump has to update the lockfile",
+            "--add-prefix",
+            "ext/minibeads/Cargo.lock",
+        ],
+    );
+    assert!(
+        line.contains("writable-set-amended=1") && line.contains("holder=reg/w1"),
+        "{line}"
+    );
+    let view = json(&mb(
+        dir,
+        Some("coord"),
+        &["assignment", "show", "lane", "--json"],
+    ));
+    assert_eq!(
+        view["facts"]["writable_set"]["prefixes"],
+        serde_json::json!(["ext/minibeads/src", "ext/minibeads/Cargo.lock"])
+    );
+    let amendment = &view["writable_amendments"][0];
+    assert_eq!(
+        amendment["added"],
+        serde_json::json!(["ext/minibeads/Cargo.lock"])
+    );
+    assert_eq!(
+        amendment["reason"],
+        "the version bump has to update the lockfile"
+    );
+    assert_eq!(view["claim"]["generation"], 1, "the lane keeps its claim");
+
+    // The recorded verdict judged the old set, and the refusal says so.
+    let stale = finish("f2");
+    assert_eq!(stale.status.code(), Some(75), "{}", text(&stale));
+    let words = text(&stale);
+    assert!(
+        words.contains("amended") && words.contains("the version bump has to update the lockfile"),
+        "{words}"
+    );
+    let rechecked = check("k3", &outputs);
+    assert!(rechecked.status.success(), "{}", text(&rechecked));
+    let done = finish("f3");
+    assert!(done.status.success(), "{}", text(&done));
+    assert!(text(&done).starts_with("DONE: lane"), "{}", text(&done));
+
+    // Finished work isn't re-judged; reopening is how it comes back under a bound.
+    let late = amend(
+        "coord",
+        "a4",
+        &["--add-prefix", "docs", "--reason", "too late"],
+    );
+    assert!(
+        !late.status.success() && text(&late).contains("not-live"),
+        "{}",
+        text(&late)
+    );
+}
+
+#[test]
+fn amending_is_never_queued_offline_and_its_help_names_every_argument() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    setup(dir);
+    create(dir, "lane", "c1", &["--writable", "src"]);
+    let queued = mb(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "outbox",
+            "queue",
+            "lane",
+            "--op",
+            "q1",
+            "--action-json",
+            r#"{"kind":"amend","payload":{"added":["x"],"removed":[],"reason":"later"}}"#,
+        ],
+    );
+    assert!(
+        !queued.status.success() && text(&queued).contains("queueable intent"),
+        "{}",
+        text(&queued)
+    );
+    assert!(!dir
+        .join(".minibeads/assignments/outbox")
+        .read_dir()
+        .is_ok_and(|mut d| d.next().is_some()));
+
+    let help = text(&mb(dir, None, &["assignment", "amend", "--help"]));
+    for expected in [
+        "--add-prefix",
+        "--remove-prefix",
+        "--reason",
+        "--op",
+        "coordinator",
+        "lockfile",
+        "Example: mb assignment amend",
+        "older `mb` refuses every mutation",
+    ] {
+        assert!(
+            help.contains(expected),
+            "{expected:?} isn't in the help:\n{help}"
+        );
+    }
+}

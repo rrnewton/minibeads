@@ -105,6 +105,43 @@ pub struct WritableCheck {
     pub source_violations: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_violations: Option<Vec<String>>,
+    /// Digest of the writable set the check judged. See
+    /// [`WritableCheck::judged`] for how the finish door reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judged_set: Option<String>,
+}
+
+impl WritableCheck {
+    /// Whether this check judged the writable set the assignment stands on
+    /// now. A check that names its set is current exactly when the digests
+    /// agree, which is why an amendment retires every earlier verdict in
+    /// either direction: a widening can't be answered by a check that
+    /// refused the new path, and a narrowing can't be waved through by one
+    /// that passed it. A check that names nothing predates amendments, so it
+    /// stays current until one lands and is then unprovable, which fails
+    /// closed. An assignment with no source set has nothing to amend.
+    pub(crate) fn judged(&self, view: &AssignmentView) -> bool {
+        match (&self.judged_set, &view.facts.writable_set) {
+            (Some(judged), Some(set)) => *judged == set.digest(),
+            (Some(_), None) => false,
+            (None, _) => view.writable_amendments.is_empty(),
+        }
+    }
+}
+
+/// One applied amendment of a writable set, as the fold recorded it: who
+/// changed what, and why. The set itself lives in `facts.writable_set`, so
+/// every reader sees what is in force without replaying anything; this is
+/// the provenance beside it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WritableAmendment {
+    pub event_id: EventId,
+    pub op_id: OpId,
+    pub amended_by: Actor,
+    pub recorded_at: Timestamp,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub reason: String,
 }
 
 /// One claim in a merge conflict, named well enough for a coordinator to
@@ -228,6 +265,11 @@ pub struct AssignmentView {
     pub waiting: Option<WaitingClaim>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writable_check: Option<WritableCheck>,
+    /// Amendments a coordinator applied to the writable set, oldest first.
+    /// Skipped while empty, so an assignment nobody amended keeps its exact
+    /// shape; `facts.writable_set` is the set as amended.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub writable_amendments: Vec<WritableAmendment>,
     pub recycled_allocations: Vec<AllocationId>,
     /// Build trees recycling evicted in this epoch, with the bytes each
     /// held just before. Skipped while empty, so a view from before
@@ -1541,6 +1583,7 @@ fn apply(
             blocked: None,
             waiting: None,
             writable_check: None,
+            writable_amendments: Vec::new(),
             recycled_allocations: Vec::new(),
             build_output_removed: Vec::new(),
             build_output_kept: Vec::new(),
@@ -2011,6 +2054,85 @@ fn apply_growing_record(
     }
 }
 
+/// Replay one amendment of a writable set, refusing by name what the door
+/// would have refused. The fold can't check that the actor is a declared
+/// coordinator, because it doesn't see the config; that limit is the one
+/// merge resolutions carry, and the door checks the lane.
+///
+/// Every refusal leaves the set as it was, so a hand-written or merged
+/// amendment that can't stand never leaves a lane under authority nobody
+/// granted. A delta that changes nothing, such as two machines adding the
+/// same prefix, applies without a record: the journal keeps both events and
+/// the view lists one amendment.
+fn apply_amendment(
+    view: &mut AssignmentView,
+    conflicts: &mut Vec<Conflict>,
+    event: &Event,
+    added: &[String],
+    removed: &[String],
+    reason: &str,
+) -> bool {
+    let mut refuse = |name: &str, detail: String| {
+        conflicts.push(
+            Conflict::new(name, ConflictCategory::Illegal, detail)
+                .on(event)
+                .held_by(event.actor.label()),
+        );
+        false
+    };
+    if reason.trim().is_empty() || (added.is_empty() && removed.is_empty()) {
+        return refuse(
+            "amendment-unsubstantiated",
+            format!("{} carries a writable-set amendment with no reason or no change in it, so the fold won't apply it", view.assignment_id),
+        );
+    }
+    if !view.state.is_live() {
+        return refuse(
+            "amendment-not-live",
+            format!("{} is {} and a finish or a close isn't re-judged by a later amendment, so the set stays as it was; reopen the work first", view.assignment_id, view.state),
+        );
+    }
+    let Some(set) = &view.facts.writable_set else {
+        return refuse(
+            "amendment-without-set",
+            format!(
+                "{} declares no writable set, so there's nothing for an amendment to change",
+                view.assignment_id
+            ),
+        );
+    };
+    let next = set.amended(added, removed);
+    let standing = next
+        .validate()
+        .and_then(|()| match &view.facts.build_output {
+            Some(build) => build.validate(Some(&next)),
+            None => Ok(()),
+        });
+    if let Err(problem) = standing {
+        return refuse(
+            "amendment-invalid",
+            format!(
+                "the amended set for {} wouldn't stand ({problem}), so the set stays as it was",
+                view.assignment_id
+            ),
+        );
+    }
+    if next.prefixes == set.prefixes {
+        return true;
+    }
+    view.facts.writable_set = Some(next);
+    view.writable_amendments.push(WritableAmendment {
+        event_id: event.event_id.clone(),
+        op_id: event.op_id.clone(),
+        amended_by: event.actor.clone(),
+        recorded_at: event.recorded_at,
+        added: added.to_vec(),
+        removed: removed.to_vec(),
+        reason: reason.to_owned(),
+    });
+    true
+}
+
 /// Evidence, deliverables, messages, edges, and the coordinator verbs. These
 /// only grow or close a life out, but a superseded generation still can't
 /// write them.
@@ -2095,6 +2217,7 @@ fn apply_growing(
             build_output,
             source_violations,
             build_violations,
+            judged_set,
             ..
         } => {
             view.writable_check = Some(WritableCheck {
@@ -2107,9 +2230,16 @@ fn apply_growing(
                 build_output: build_output.clone(),
                 source_violations: source_violations.clone(),
                 build_violations: build_violations.clone(),
+                judged_set: judged_set.clone(),
             });
             true
         }
+        EventKind::WritableSetAmended {
+            added,
+            removed,
+            reason,
+            ..
+        } => apply_amendment(view, conflicts, event, added, removed, reason),
         EventKind::Recycled {
             removed,
             build_output_removed,

@@ -998,7 +998,49 @@ impl FinishRequest {
     }
 }
 
+/// Whether two writable prefixes name one place: `out` and `out/` do, since
+/// a prefix may carry a single trailing slash and means the same either way.
+pub(crate) fn same_prefix(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/') == b.trim_end_matches('/')
+}
+
 impl WritableSet {
+    /// The set an amendment produces, in one place so the door that plans it
+    /// and the fold that replays it can't read the same delta two ways.
+    /// Removals go first, then additions append in the order given, skipping
+    /// a prefix already present, so applying a delta twice changes nothing.
+    /// The byte bound, lease, and unknown fields ride along untouched.
+    pub(crate) fn amended(&self, added: &[String], removed: &[String]) -> WritableSet {
+        let mut next = self.clone();
+        next.prefixes
+            .retain(|prefix| !removed.iter().any(|gone| same_prefix(prefix, gone)));
+        for prefix in added {
+            if !next.prefixes.iter().any(|have| same_prefix(have, prefix)) {
+                next.prefixes.push(prefix.clone());
+            }
+        }
+        next
+    }
+
+    /// What identifies the set a check judged. Order and a trailing slash
+    /// don't change what a set permits, so they don't change its digest;
+    /// the bound and the lease do. Unknown fields are left out, since they
+    /// say nothing this binary enforces.
+    pub(crate) fn digest(&self) -> String {
+        let mut prefixes: Vec<&str> = self
+            .prefixes
+            .iter()
+            .map(|prefix| prefix.trim_end_matches('/'))
+            .collect();
+        prefixes.sort_unstable();
+        prefixes.dedup();
+        fingerprint(&serde_json::json!({
+            "prefixes": prefixes,
+            "byte_bound": self.byte_bound,
+            "lease_until": self.lease_until,
+        }))
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         if self.prefixes.is_empty() {
             return Err(invalid(
@@ -1915,6 +1957,15 @@ pub enum EventKind {
         /// Violations owned by the build-output guard.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         build_violations: Option<Vec<String>>,
+        /// Digest of the writable set this check judged against
+        /// ([`WritableSet::digest`]). An amendment changes the set, and the
+        /// finish door counts a check as current only when it judged the set
+        /// now in force, so a verdict from before an amendment can't carry a
+        /// finish whichever machine wrote it or in what order the journal
+        /// folds. Absent on checks from before amendments existed and on
+        /// build-output-only assignments, which have no source set to amend.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        judged_set: Option<String>,
         #[serde(flatten)]
         extra: Map<String, Value>,
     },
@@ -1963,6 +2014,31 @@ pub enum EventKind {
     },
     MessageLinked {
         message: LinkedMessage,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    },
+    /// A coordinator's change to the source prefixes a lane may write,
+    /// recorded as the delta it made rather than the set it produced.
+    ///
+    /// A new kind rather than a field nested in an old one, on purpose. An
+    /// older binary that merely preserved the amendment would keep judging
+    /// finishes against the creation-time set: it would go on refusing the
+    /// path a widening was meant to free, and it would accept the path a
+    /// narrowing was meant to shut. An older binary meets an unreadable
+    /// kind instead, which fences every mutation on the store by name, and
+    /// that is the safe answer for an event that moves authority.
+    ///
+    /// Deltas keep concurrent amendments from one base from contradicting
+    /// each other: each door refuses to remove a prefix its own view lacks,
+    /// so two machines can't disagree about the same spelling, and what they
+    /// add and remove composes in either order.
+    WritableSetAmended {
+        /// Prefixes this amendment put into the set, in the spelling given.
+        added: Vec<String>,
+        /// Prefixes this amendment took out, matched ignoring one trailing
+        /// slash.
+        removed: Vec<String>,
+        reason: String,
         #[serde(flatten)]
         extra: Map<String, Value>,
     },
@@ -2058,6 +2134,7 @@ impl EventKind {
             Self::ConflictRecorded { .. } => "conflict-recorded",
             Self::MergeConflictResolved { .. } => "merge-conflict-resolved",
             Self::MessageLinked { .. } => "message-linked",
+            Self::WritableSetAmended { .. } => "writable-set-amended",
             Self::Reopened { .. } => "reopened",
             Self::Closed { .. } => "closed",
             Self::Released { .. } => "released",

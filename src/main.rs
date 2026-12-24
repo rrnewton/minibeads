@@ -1347,7 +1347,8 @@ enum AssignmentCommands {
         scratch_root: Option<PathBuf>,
         /// Coordinator lane, as REGISTRY/LANE (repeatable). It may hold
         /// several active assignments, and it's the lane that backfills,
-        /// closes, abandons, reopens, edits dependencies, and recycles. Declared
+        /// closes, abandons, reopens, edits dependencies, amends writable sets,
+        /// and recycles. Declared
         /// here, never guessed from a name.
         #[arg(long = "coordinator-lane")]
         coordinator_lanes: Vec<String>,
@@ -1712,6 +1713,58 @@ enum AssignmentCommands {
     Abandon {
         id: assignments::AssignmentId,
         #[arg(long, default_value = "")]
+        reason: String,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+    /// Change the source prefixes a lane may write, as the coordinator and
+    /// with a reason.
+    ///
+    /// For the lane that needs a file its dispatch didn't list (a version
+    /// bump that has to touch the lockfile) or whose bound turned out wider
+    /// than the coordinator meant. It goes both ways: --add-prefix widens
+    /// the set and --remove-prefix narrows it, and one amendment may do both.
+    /// Only the source prefixes move. The byte bound, build trees, and
+    /// allocations are not amendable; a redispatch changes those.
+    ///
+    /// The holder never takes this door, since a lane that could widen its
+    /// own bound would have none: it needs a declared coordinator lane. It
+    /// works on live work that already declares a writable set, never on
+    /// finished, closed, released, or abandoned work (reopen first) and never
+    /// on work without a set (that needs a redispatch). It is not queueable
+    /// offline, because what it means depends on the set it lands on.
+    ///
+    /// A check doesn't carry over an amendment, in either direction. The
+    /// holder's recorded `check-writable` verdict judged the old set, so the
+    /// finish door refuses it, names this amendment and its reason, and asks
+    /// for a fresh check against the new set. Run it again after amending
+    /// and the lane can finish.
+    ///
+    /// --remove-prefix matches the exact spelling in the set, ignoring one
+    /// trailing slash, and refuses a prefix the set doesn't hold; when a
+    /// broader prefix still covers the path the refusal says so. To narrow
+    /// `ext/minibeads` to `ext/minibeads/src`, remove the first and add the
+    /// second. Adding a prefix the set already holds writes nothing. The
+    /// result still needs at least one prefix and can't put a prefix inside a
+    /// declared build tree. An older `mb` refuses every mutation on a store
+    /// that holds an amendment, by name, rather than judging by the set the
+    /// dispatch started with.
+    ///
+    /// Example: mb assignment amend fix-parser --op op-9 --reason 'the version bump has to update the lockfile' --add-prefix ext/minibeads/Cargo.toml --add-prefix ext/minibeads/Cargo.lock
+    Amend {
+        id: assignments::AssignmentId,
+        /// Prefix to add to the writable set (repeatable). A plain relative
+        /// path with forward slashes and no `.` or `..` segments; one trailing
+        /// slash is fine. A path inside any prefix is writable.
+        #[arg(long = "add-prefix")]
+        add_prefixes: Vec<String>,
+        /// Prefix to take out of the writable set (repeatable), by the
+        /// spelling it went in with
+        #[arg(long = "remove-prefix")]
+        remove_prefixes: Vec<String>,
+        /// Why the bound moves (required). The holder reads it in the finish
+        /// refusal that asks for a fresh check.
+        #[arg(long, required = true)]
         reason: String,
         #[command(flatten)]
         mutation: AssignmentMutationArgs,
@@ -2265,6 +2318,14 @@ fn assignment_line(view: &assignments::AssignmentView) -> String {
                 .map(|c| c.holder.label())
                 .collect::<Vec<_>>()
                 .join(",")
+        ));
+    }
+    // The set in force is the amended one, so a reader of this line who
+    // compares it with the dispatch needs to know it moved.
+    if !view.writable_amendments.is_empty() {
+        line.push_str(&format!(
+            " writable-set-amended={}",
+            view.writable_amendments.len()
         ));
     }
     if !view.dependencies.is_empty() {
@@ -2903,6 +2964,22 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
             mutation,
         } => print_assignment(
             &store.abandon(&assignment_mutation(&mutation)?, &id, &reason)?,
+            json,
+        ),
+        AssignmentCommands::Amend {
+            id,
+            add_prefixes,
+            remove_prefixes,
+            reason,
+            mutation,
+        } => print_assignment(
+            &store.amend_writable_set(
+                &assignment_mutation(&mutation)?,
+                &id,
+                add_prefixes,
+                remove_prefixes,
+                &reason,
+            )?,
             json,
         ),
         AssignmentCommands::Outbox { command } => match command {

@@ -113,9 +113,10 @@ carries, so a lane that was told it will hold generation 1 can pass that 1
 to its first claim. It refuses as stale only when a claim now would hand out
 some other generation, which means the assignment moved since the caller read
 it. Dependency edits, closing, reopening, abandoning,
-releasing work outright, and recycling belong to a lane the config declares
-with `--coordinator-lane`; standing isn't coordinating, and creating an
-assignment doesn't make its creator the coordinator. Growing records take
+releasing work outright, amending a writable set, and recycling belong to a
+lane the config declares with `--coordinator-lane`; standing isn't
+coordinating, and creating an assignment doesn't make its creator the
+coordinator. Growing records take
 either side, because a coordinator legitimately links a brief before a claim
 and records a landed head after the finish. A parent edge needs the
 coordinator or the parent's holder, and a terminal parent accepts no new
@@ -124,8 +125,10 @@ children.
 Two consequences are worth knowing before they surprise anyone. A store that
 declares no coordinator can't close anything until a re-init adds one, and
 the refusal says so. And an assignment dispatched with an invalid writable
-prefix before prefixes were validated can't pass a new check, because there's
-no verb to edit dispatch facts; abandoning and redispatching is the route.
+prefix before prefixes were validated can't pass a new check until a
+coordinator takes that prefix out by name (the next section); the rest of the
+dispatch facts still have no editing verb, and abandoning and redispatching
+is the route for those.
 
 Recycling needs an accepted finish that collected the declared outputs.
 Evidence whose kind says "harvest" is a note about collection rather than the
@@ -253,6 +256,106 @@ journal refuses reads and mutations alike by name, which is what keeps
 `--readonly` honest and human issues untouched; a core command recovers it.
 Flush, recycle, and doctor exit 3 when live trouble needs a person, while
 historical refused claims stay in doctor's list without failing it.
+
+## Amending a writable set
+
+A lane whose version bump had to update `Cargo.lock` found it outside its set,
+and nothing could say so: the set lives in the `created` event, no later event
+changed it, and the only route was abandoning work that was live.
+`mb assignment amend ID --op OP --reason TEXT` with `--add-prefix` and
+`--remove-prefix` (each repeatable) is that route. It is a coordinator verb,
+because a lane that could widen its own bound would have none, and the reason is
+required because two people read it: the holder, in the finish refusal that
+tells it to check again, and whoever later asks why the bound moved.
+
+It widens and it narrows. A widen-only verb is a one-way ratchet: a mistaken
+widening (a prefix typed one directory too high) could then be undone only by
+abandoning a lane that has live work. Narrowing strands nothing the lane has
+recorded. It changes what the finish door will accept, which is what the
+coordinator means by it, and the check it retires has to be run again. Only the
+source prefixes move. The byte bound, the build trees, and the allocations are
+other bounds with other consequences (a bound below the bytes already spent, a
+tree that was prepared and marked), and none of them blocked anybody. It works
+on live work only, because an accepted finish or a close isn't re-judged by a
+later amendment and reopening is how work comes back under a bound, and on a
+set that exists, because bounding a lane that has worked without one changes
+what its finish needs in mid-flight, which is a redispatch and not an amendment.
+
+What goes in has to be a plain relative path, and the result needs at least one
+prefix and can't put a prefix inside a declared build tree, all of which the
+door checks on the set the amendment would produce. What comes out is matched
+against the set as it stands, ignoring one trailing slash, and a prefix the set
+doesn't hold refuses by name. The likely cause is a typo, and a silent no-op
+would leave the coordinator believing a path was shut. When a broader prefix
+still covers the path, the refusal says so, since narrowing `ext/minibeads` to
+`ext/minibeads/src` means removing the first and adding the second. Matching
+only the stored spelling is also what lets a prefix recorded before prefixes
+were validated come out. Adding a prefix the set already holds is already true
+and writes nothing, and the event records what changed, not what was asked.
+
+A check doesn't carry over an amendment, in either direction. Every
+`check-writable` verdict records a digest of the set it judged (`judged_set`,
+independent of prefix order and trailing slashes), and the finish door counts a
+verdict as current only when that digest is the set now in force. Widening
+therefore can't be answered by a check that refused the new path, and narrowing
+can't be waved through by one that passed it. The refusal names the amendment
+and its reason instead of saying no check was recorded, since the holder did
+check and watched the set move. One check covers both disk guards, so a lane
+with build trees measures them once more. The retired verdict stays in the
+view, because counters and doctor read the build bytes it recorded. A verdict
+that names no set predates amendments and stays current until one lands, then
+can't be proven and retires with the rest. Deciding by digest rather than by
+journal order is what keeps the rule true across a merge: a check written on a
+machine that hadn't seen the amendment can sequence after it and still names
+the set it judged.
+
+The claim isn't touched. The holder keeps its generation and its lease, because
+the bound moved and the lane didn't, and a generation bump would have broken
+every holder verb in flight for a scope change.
+
+The event is a delta, `writable-set-amended` with `added`, `removed`, and the
+reason, and the view carries `facts.writable_set` as amended beside a
+`writable_amendments` list for provenance (skipped while empty, so an assignment
+nobody amended keeps its exact shape; the human line shows
+`writable-set-amended=N`). Deltas are why two machines amending from one base
+don't contradict each other. Each door refuses to remove a prefix its own view
+lacks, so the two can't disagree about one spelling, and what they add and
+remove composes whichever way the merge arrives: the tests merge both
+directions and compare. Two machines making the same change are one amendment in
+the view, with both events kept in the journal. An amendment written under a
+claim that lost a merge is a coordinator verb from a lineage that didn't stand,
+so it is quarantined like the others and a coordinator who still means it issues
+it again over the settled history. The fold refuses what the door would
+refuse (ended work, no set, a set that wouldn't stand, a blank reason) with a
+named conflict and leaves the set as it was. One merge outcome isn't composable
+and is deterministic instead: two machines each removing a different prefix from
+a two-prefix set would together leave it empty, so the later in the fold's order
+(sequence, then event id) is named `amendment-invalid` and the set keeps what
+the first left. As with merge
+resolutions, the fold can't check that the actor is a declared coordinator,
+because it doesn't see the config; the door does, and actors are self-asserted.
+
+It is a kind of its own on purpose, where build output nested its facts in
+records that already existed. A nested field would let an older binary preserve
+the amendment without enforcing it, and for an event that moves authority that is
+the wrong gap: it would go on refusing the path a widening freed, so the lane the
+coordinator just unblocked stays blocked, and it would accept the path a
+narrowing shut. An older binary reads the kind as unreadable instead, and an
+event it can't read fences every mutation by name (see the unknown-fields
+section), while reads, doctor, and recycle plans stay available. The floor for a
+store holding an amendment is a binary that knows the kind. There is no
+downgrade path, and `a_binary_that_cant_read_the_amendment_fences_instead_of_judging_by_the_old_set`
+pins the fence.
+
+Limits worth stating plainly. The verb isn't queueable offline, since what it
+means depends on the set it lands on, and `outbox queue` refuses it as not a
+queueable intent. Sets aren't compared across assignments, at amendment as at
+dispatch, so two live lanes can be amended into overlapping prefixes. A finish
+one machine accepted before another machine's amendment folds stays accepted:
+the fold rechecks the request facts it can see and not the guards, so the
+amendment lands as `amendment-not-live` and moves nothing. And no drill covers
+it yet; the merge cases above are unit tests over copied stores, not the
+recovery drills.
 
 ## Redacting references nobody has published yet
 

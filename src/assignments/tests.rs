@@ -10974,3 +10974,668 @@ fn assignment_sections_fit_inside_the_lock_wait() {
     // the pricing with a bounded margin, not an arbitrary large number.
     assert!(wait <= 2 * seconds + 60, "{seconds}s against {wait}s");
 }
+
+// Amending a writable set. The verb exists because a lane whose version bump
+// had to touch the lockfile found no door that could say so, and the only
+// route was abandoning work that was live.
+
+fn prefixes_of(view: &AssignmentView) -> Vec<String> {
+    view.facts
+        .writable_set
+        .as_ref()
+        .map(|set| set.prefixes.clone())
+        .unwrap_or_default()
+}
+
+fn names(list: &[&str]) -> Vec<String> {
+    list.iter().map(|item| (*item).to_owned()).collect()
+}
+
+impl Fixture {
+    fn amend(
+        &self,
+        name: &str,
+        add: &[&str],
+        remove: &[&str],
+        reason: &str,
+    ) -> Result<AssignmentView> {
+        self.store.amend_writable_set(
+            &self.m(coord(), 41),
+            &id(name),
+            names(add),
+            names(remove),
+            reason,
+        )
+    }
+    /// A claimed assignment holding a writable set, with the files its lane
+    /// would have produced already on disk.
+    fn bounded(&self, name: &str, prefixes: &[&str]) {
+        self.dispatch_writable(name, prefixes, None);
+        self.store
+            .claim(&self.m(worker(), 20), &id(name), 3_600)
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_coordinator_amendment_frees_the_path_a_lane_was_blocked_on() {
+    let f = Fixture::new();
+    f.bounded("a", &["ext/minibeads/src"]);
+    f.write_work("ext/minibeads/src/lib.rs", "pub fn a() {}\n");
+    f.write_work("ext/minibeads/Cargo.lock", "# lock\n");
+    let outputs = ["ext/minibeads/src/lib.rs", "ext/minibeads/Cargo.lock"];
+
+    // The lane lists the lockfile as an output and the set refuses it. Nothing
+    // in the lane's own reach can change that.
+    let blocked = f.check(worker(), "a", 30, &outputs);
+    assert!(!blocked.passed, "{blocked:?}");
+    f.deliverable("a", "d1");
+    assert!(!f.finish("a", "d1").accepted);
+    for who in [worker(), stranger()] {
+        error_named(
+            f.store.amend_writable_set(
+                &f.mg(who, 40, 1),
+                &id("a"),
+                names(&["ext/minibeads/Cargo.lock"]),
+                Vec::new(),
+                "mine",
+            ),
+            "not-the-coordinator",
+        );
+    }
+    let events_before = f.store.events(None).unwrap().len();
+
+    let amended = f
+        .amend(
+            "a",
+            &["ext/minibeads/Cargo.lock"],
+            &[],
+            "the version bump has to update the lockfile",
+        )
+        .unwrap();
+    assert_eq!(
+        prefixes_of(&amended),
+        ["ext/minibeads/src", "ext/minibeads/Cargo.lock"]
+    );
+    assert_eq!(amended.writable_amendments.len(), 1);
+    let record = &amended.writable_amendments[0];
+    assert_eq!(record.added, ["ext/minibeads/Cargo.lock"]);
+    assert!(record.removed.is_empty());
+    assert_eq!(record.reason, "the version bump has to update the lockfile");
+    assert_eq!(record.amended_by, coord());
+    // One event, and nothing about the claim moved: the holder keeps its
+    // lease and its generation, because the bound changed, not the lane.
+    assert_eq!(f.store.events(None).unwrap().len(), events_before + 1);
+    assert_eq!(amended.state, State::Working);
+    assert_eq!(amended.claim_generation(), ClaimGeneration(1));
+    assert_eq!(holder_lane(&amended).as_deref(), Some("w1"));
+    // The old verdict stays readable (accounting reads its build bytes) but
+    // it judged a different set, so it isn't one the door will finish on.
+    assert!(amended.writable_check.is_some());
+
+    let stale = f.finish("a", "d1");
+    assert!(!stale.accepted, "{}", stale.projection);
+    let refusal = stale
+        .refusals
+        .iter()
+        .find(|r| r.starts_with("writable-set"))
+        .unwrap_or_else(|| panic!("{:?}", stale.refusals));
+    for expected in [
+        "amended",
+        "the version bump has to update the lockfile",
+        "check-writable",
+    ] {
+        assert!(
+            refusal.contains(expected),
+            "{expected:?} isn't in {refusal:?}"
+        );
+    }
+    assert!(
+        !refusal.contains("no `check-writable` verdict"),
+        "the holder did check; the set moved: {refusal}"
+    );
+
+    let rechecked = f.check(worker(), "a", 50, &outputs);
+    assert!(rechecked.passed, "{rechecked:?}");
+    let done = f.finish("a", "d1");
+    assert!(done.accepted, "{}", done.projection);
+    assert_eq!(
+        prefixes_of(&done.assignment),
+        ["ext/minibeads/src", "ext/minibeads/Cargo.lock"]
+    );
+}
+
+#[test]
+fn narrowing_retires_a_passing_check_and_shuts_the_path() {
+    let f = Fixture::new();
+    f.bounded("a", &["out", "docs/"]);
+    f.write_work("out/a.txt", "a");
+    f.write_work("docs/b.txt", "b");
+    let outputs = ["out/a.txt", "docs/b.txt"];
+    assert!(f.check(worker(), "a", 30, &outputs).passed);
+    f.deliverable("a", "d1");
+
+    // The set a passing check was judged against is gone, so the verdict
+    // can't wave a path through that the coordinator has since shut. The
+    // trailing slash is the same place either way.
+    let narrowed = f
+        .amend("a", &[], &["docs"], "docs belong to another lane")
+        .unwrap();
+    assert_eq!(prefixes_of(&narrowed), ["out"]);
+    assert_eq!(narrowed.writable_amendments[0].removed, ["docs"]);
+    let refused = f.finish("a", "d1");
+    assert!(!refused.accepted);
+    assert!(
+        refused
+            .refusals
+            .iter()
+            .any(|r| r.starts_with("writable-set") && r.contains("docs belong to another lane")),
+        "{:?}",
+        refused.refusals
+    );
+
+    // The same outputs now fail on their own, by name, and the narrower
+    // list passes and finishes.
+    let stranded = f.check(worker(), "a", 50, &outputs);
+    assert!(!stranded.passed);
+    assert!(
+        stranded
+            .violations
+            .iter()
+            .any(|v| v.contains("docs/b.txt is outside the declared writable set [out]")),
+        "{:?}",
+        stranded.violations
+    );
+    assert!(f.check(worker(), "a", 51, &["out/a.txt"]).passed);
+    assert!(f.finish("a", "d1").accepted);
+}
+
+#[test]
+fn the_amend_door_refuses_what_it_should_by_name_and_writes_nothing() {
+    let f = Fixture::new();
+    f.bounded("a", &["ext/minibeads", "out"]);
+    f.dispatch("plain");
+    f.dispatch_with("built", |facts| {
+        facts.writable_set = Some(WritableSet {
+            prefixes: names(&["ext/minibeads/src"]),
+            byte_bound: None,
+            lease_until: None,
+            extra: Default::default(),
+        });
+        facts.build_output = Some(BuildOutput {
+            directories: vec![BuildDirectory::new("ext/minibeads/target")],
+            byte_bound: 1 << 30,
+            extra: Default::default(),
+        });
+    });
+    f.dispatch_writable("ended", &["out"], None);
+    f.store
+        .abandon(&f.m(coord(), 30), &id("ended"), "done with it")
+        .unwrap();
+    let before = f.store.events(None).unwrap().len();
+
+    // Who and why.
+    error_named(f.amend("a", &["x"], &[], ""), "needs a reason");
+    error_named(f.amend("a", &["x"], &[], "  \n"), "needs a reason");
+    error_named(
+        f.amend("a", &[], &[], "no change named"),
+        "names something to change",
+    );
+    error_named(
+        f.amend("a", &["x"], &["x/"], "both ways"),
+        "added and removed",
+    );
+
+    // What goes in is a plain relative path inside the root.
+    for bad in ["/etc", "../up", "a/../b", "", "a\\b"] {
+        let error = f
+            .amend("a", &[bad], &[], "bad spelling")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("writable prefix"), "{bad:?}: {error}");
+    }
+
+    // What comes out has to be there, by the spelling it went in with.
+    error_named(
+        f.amend("a", &[], &["ext/minibeads/src"], "typo?"),
+        "prefix-not-in-set",
+    );
+    let covered = error_named(
+        f.amend("a", &[], &["ext/minibeads/Cargo.lock"], "shut the lockfile"),
+        "ext/minibeads still covers it",
+    );
+    assert!(
+        covered.contains("remove it and add the narrower ones"),
+        "{covered}"
+    );
+    let plain = f
+        .amend("a", &[], &["elsewhere"], "typo")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        plain.contains("prefix-not-in-set") && !plain.contains("still covers"),
+        "{plain}"
+    );
+
+    // A bound with nothing in it, and a bound that swallows a build tree, aren't bounds.
+    error_named(
+        f.amend("a", &[], &["ext/minibeads", "out"], "close everything"),
+        "at least one path prefix",
+    );
+    error_named(
+        f.amend(
+            "built",
+            &["ext/minibeads/target/debug"],
+            &[],
+            "the build output",
+        ),
+        "sits inside build directory",
+    );
+
+    // What it amends: a set that exists, on work that is live.
+    error_named(
+        f.amend("plain", &["x"], &[], "bound it now"),
+        "no-writable-set",
+    );
+    error_named(f.amend("ended", &["x"], &[], "too late"), "not-live");
+    error_named(f.amend("missing", &["x"], &[], "who?"), "missing");
+
+    assert_eq!(
+        f.store.events(None).unwrap().len(),
+        before,
+        "a refusal wrote something"
+    );
+    assert_eq!(
+        prefixes_of(&f.store.show(&id("a")).unwrap()),
+        ["ext/minibeads", "out"]
+    );
+}
+
+#[test]
+fn an_amendment_that_changes_nothing_writes_nothing_and_a_retry_is_one_event() {
+    let f = Fixture::new();
+    f.bounded("a", &["src", "out"]);
+    let before = f.store.events(None).unwrap().len();
+
+    // Already true, in either spelling: nothing to record.
+    let same = f.amend("a", &["src/", "out"], &[], "restating").unwrap();
+    assert_eq!(prefixes_of(&same), ["src", "out"]);
+    assert!(same.writable_amendments.is_empty());
+    assert_eq!(f.store.events(None).unwrap().len(), before);
+
+    // The record names what the amendment changed, not what it was asked.
+    let mixed = f
+        .amend("a", &["src", "Cargo.lock"], &[], "lockfile")
+        .unwrap();
+    assert_eq!(prefixes_of(&mixed), ["src", "out", "Cargo.lock"]);
+    let Some(EventKind::WritableSetAmended {
+        added,
+        removed,
+        reason,
+        ..
+    }) = f.store.events(None).unwrap().pop().map(|e| e.event)
+    else {
+        panic!("the last event should be the amendment");
+    };
+    assert_eq!(
+        (added, removed, reason),
+        (names(&["Cargo.lock"]), Vec::new(), "lockfile".to_owned())
+    );
+
+    // A retry under the same operation gets the original answer and adds
+    // nothing; a different payload under a spent operation is refused.
+    let op = |payload: &[&str], reason: &str| {
+        f.store.amend_writable_set(
+            &manual("amend-op", coord(), 60),
+            &id("a"),
+            names(payload),
+            Vec::new(),
+            reason,
+        )
+    };
+    let first = op(&["docs"], "docs too").unwrap();
+    let events = f.store.events(None).unwrap().len();
+    assert_eq!(op(&["docs"], "docs too").unwrap(), first);
+    assert_eq!(f.store.events(None).unwrap().len(), events);
+    error_named(op(&["elsewhere"], "docs too"), "spent-op");
+    assert_eq!(first.writable_amendments.len(), 2);
+}
+
+fn sorted(mut list: Vec<String>) -> Vec<String> {
+    list.sort();
+    list
+}
+
+fn amend_as(
+    f: &Fixture,
+    op: &str,
+    add: &[&str],
+    remove: &[&str],
+    seconds: i64,
+) -> Result<AssignmentView> {
+    f.store.amend_writable_set(
+        &manual(op, coord(), seconds),
+        &id("a"),
+        names(add),
+        names(remove),
+        "from one base",
+    )
+}
+
+#[test]
+fn concurrent_amendments_from_one_base_compose_whichever_way_they_merge() {
+    // Each machine's door checks removals against its own view, so two
+    // machines can't disagree about one spelling, and what they add and
+    // remove composes. Two merges, one in each direction, must agree.
+    let base = Fixture::new();
+    base.bounded("a", &["src", "docs"]);
+    let f = clone_store(&base);
+    let g = clone_store(&base);
+    amend_as(&f, "amend-f", &["Cargo.lock"], &[], 30).unwrap();
+    amend_as(&g, "amend-g", &["docs/guide"], &["docs"], 30).unwrap();
+
+    let into_f = clone_store(&f);
+    merge_records(&g, &into_f);
+    let into_g = clone_store(&g);
+    merge_records(&f, &into_g);
+    let expected = names(&["Cargo.lock", "docs/guide", "src"]);
+    for merged in [&into_f, &into_g] {
+        let view = merged.store.show(&id("a")).unwrap();
+        assert_eq!(sorted(prefixes_of(&view)), expected);
+        assert_eq!(view.writable_amendments.len(), 2);
+        assert!(
+            !conflict_names(merged)
+                .iter()
+                .any(|n| n.starts_with("amendment")),
+            "{:?}",
+            conflict_names(merged)
+        );
+    }
+    // The digest ignores order, so a check judged on either machine's reading
+    // names the same set.
+    let digest = |f: &Fixture| {
+        f.store
+            .show(&id("a"))
+            .unwrap()
+            .facts
+            .writable_set
+            .unwrap()
+            .digest()
+    };
+    assert_eq!(digest(&into_f), digest(&into_g));
+
+    // Two machines making one change are one amendment in the view, with
+    // both events kept in the journal.
+    let f = clone_store(&base);
+    let g = clone_store(&base);
+    amend_as(&f, "same-f", &["Cargo.lock"], &[], 30).unwrap();
+    amend_as(&g, "same-g", &["Cargo.lock"], &[], 30).unwrap();
+    merge_records(&g, &f);
+    let view = f.store.show(&id("a")).unwrap();
+    assert_eq!(prefixes_of(&view), ["src", "docs", "Cargo.lock"]);
+    assert_eq!(view.writable_amendments.len(), 1);
+    assert_eq!(
+        f.store
+            .events(None)
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e.event, EventKind::WritableSetAmended { .. }))
+            .count(),
+        2
+    );
+
+    // Removing everything is refused on each machine alone only when it would
+    // empty that machine's set. Two machines each leaving one prefix behind
+    // can't both apply: the later in sequence is named and the set keeps
+    // what the first left, deterministically, in either merge direction.
+    let f = clone_store(&base);
+    let g = clone_store(&base);
+    amend_as(&f, "gone-f", &[], &["src"], 30).unwrap();
+    amend_as(&g, "gone-g", &[], &["docs"], 31).unwrap();
+    let into_f = clone_store(&f);
+    merge_records(&g, &into_f);
+    let into_g = clone_store(&g);
+    merge_records(&f, &into_g);
+    let left: Vec<Vec<String>> = [&into_f, &into_g]
+        .iter()
+        .map(|m| prefixes_of(&m.store.show(&id("a")).unwrap()))
+        .collect();
+    assert_eq!(left[0], left[1], "the two merge directions disagree");
+    assert_eq!(left[0].len(), 1, "{left:?}");
+    assert!(conflict_names(&into_f).contains(&"amendment-invalid".to_owned()));
+}
+
+#[test]
+fn a_check_written_before_its_machine_saw_the_amendment_is_still_retired() {
+    // Machine g checks the old set after f has amended it, and its check
+    // lands later in sequence than the amendment. Order must not matter: the
+    // check names the set it judged, and that isn't the set in force.
+    let base = Fixture::new();
+    base.bounded("a", &["src"]);
+    let f = clone_store(&base);
+    let g = clone_store(&base);
+    g.write_work("src/lib.rs", "pub fn a() {}\n");
+    f.write_work("src/lib.rs", "pub fn a() {}\n");
+
+    amend_as(&f, "amend-f", &["Cargo.lock"], &[], 30).unwrap();
+    g.store
+        .add_deliverable(
+            &manualg("deliv-g", worker(), 31, 1),
+            &id("a"),
+            deliverable_record("d1"),
+        )
+        .unwrap();
+    let check = g
+        .store
+        .check_writable(
+            &manualg("check-g", worker(), 32, 1),
+            &id("a"),
+            &g.work_root(),
+            names(&["src/lib.rs"]),
+        )
+        .unwrap();
+    assert!(check.passed, "it judged a set it had every right to");
+    merge_records(&g, &f);
+
+    let view = f.store.show(&id("a")).unwrap();
+    assert_eq!(prefixes_of(&view), ["src", "Cargo.lock"]);
+    assert!(view.writable_check.is_some());
+    let outcome = f
+        .store
+        .report_finished(
+            &manualg("finish-f", worker(), 40, 1),
+            &id("a"),
+            finish_request("d1"),
+        )
+        .unwrap();
+    assert!(!outcome.accepted, "{}", outcome.projection);
+    assert!(
+        outcome
+            .refusals
+            .iter()
+            .any(|r| r.starts_with("writable-set") && r.contains("amended")),
+        "{:?}",
+        outcome.refusals
+    );
+}
+
+#[test]
+fn an_amendment_written_under_the_losing_claim_stays_quarantined() {
+    let build = || {
+        let f = Fixture::new();
+        f.dispatch_writable("a", &["src"], None);
+        let g = clone_store(&f);
+        f.store
+            .claim(&manual("claim-f", worker(), 20), &id("a"), 3_600)
+            .unwrap();
+        amend_as(&f, "amend-f", &["Cargo.lock"], &[], 25).unwrap();
+        g.store
+            .claim(&manual("claim-g", worker2(), 20), &id("a"), 3_600)
+            .unwrap();
+        merge_records(&g, &f);
+        f
+    };
+
+    // While the claims contend, the bound doesn't move either way and
+    // nothing can amend it.
+    let f = build();
+    let frozen = f.store.show(&id("a")).unwrap();
+    assert_eq!(prefixes_of(&frozen), ["src"]);
+    assert!(frozen.writable_amendments.is_empty());
+    error_named(
+        amend_as(&f, "amend-frozen", &["x"], &[], 40),
+        "merge-claim-conflict",
+    );
+
+    // The loser's coordinator verb doesn't cross into the winner's view. A
+    // coordinator who still means it issues it again over the settled history.
+    let settled = settle(&f, "resolve-g", "a", "claim-g", 50);
+    assert_eq!(prefixes_of(&settled), ["src"]);
+    assert!(conflict_names(&f).contains(&"merge-quarantined-event".to_owned()));
+    let again = amend_as(&f, "amend-again", &["Cargo.lock"], &[], 60).unwrap();
+    assert_eq!(prefixes_of(&again), ["src", "Cargo.lock"]);
+
+    // The same amendment under the winning claim stands.
+    let f = build();
+    let settled = settle(&f, "resolve-f", "a", "claim-f", 50);
+    assert_eq!(prefixes_of(&settled), ["src", "Cargo.lock"]);
+    assert_eq!(settled.writable_amendments.len(), 1);
+}
+
+#[test]
+fn the_fold_refuses_hand_written_amendments_the_door_would_refuse() {
+    let f = Fixture::new();
+    f.bounded("a", &["src"]);
+    f.dispatch("plain");
+    f.amend("a", &["Cargo.lock"], &[], "lockfile").unwrap();
+    let base = f.store.events(None).unwrap().pop().unwrap();
+    let hand = |op: &str, assignment: &str, added: &[&str], removed: &[&str], reason: &str| {
+        let mut event = f.craft(&base, op);
+        event.assignment_id = id(assignment);
+        event.actor = coord();
+        event.claim_generation = f.store.show(&id(assignment)).unwrap().claim_generation();
+        event.event = EventKind::WritableSetAmended {
+            added: names(added),
+            removed: names(removed),
+            reason: reason.to_owned(),
+            extra: Default::default(),
+        };
+        event.seal().unwrap();
+        f.hand_write(&event);
+    };
+    let standing = ["src", "Cargo.lock"];
+
+    hand("hand-blank", "a", &["x"], &[], "  ");
+    hand("hand-empty", "a", &[], &[], "no change at all");
+    hand("hand-bare", "plain", &["x"], &[], "nothing to amend");
+    hand(
+        "hand-all",
+        "a",
+        &[],
+        &["src", "Cargo.lock"],
+        "an empty bound",
+    );
+    hand("hand-bad", "a", &["../up"], &[], "an escape");
+    assert_eq!(prefixes_of(&f.store.show(&id("a")).unwrap()), standing);
+    assert!(f
+        .store
+        .show(&id("plain"))
+        .unwrap()
+        .facts
+        .writable_set
+        .is_none());
+    let seen = conflict_names(&f);
+    for expected in [
+        "amendment-unsubstantiated",
+        "amendment-without-set",
+        "amendment-invalid",
+    ] {
+        assert!(
+            seen.contains(&expected.to_owned()),
+            "{expected} missing from {seen:?}"
+        );
+    }
+
+    // Ended work isn't re-judged by a later amendment either.
+    f.store
+        .abandon(&f.m(coord(), 60), &id("a"), "giving up")
+        .unwrap();
+    hand("hand-late", "a", &["late"], &[], "after the fact");
+    assert_eq!(prefixes_of(&f.store.show(&id("a")).unwrap()), standing);
+    assert!(conflict_names(&f).contains(&"amendment-not-live".to_owned()));
+    assert_eq!(f.store.show(&id("a")).unwrap().writable_amendments.len(), 1);
+}
+
+#[test]
+fn a_prefix_recorded_before_prefixes_were_validated_can_be_removed_by_name() {
+    // The README used to say there was no verb to edit dispatch facts and
+    // that redispatching was the route. This is the case that named it.
+    let f = Fixture::new();
+    f.bounded("a", &["src"]);
+    let mut created = f
+        .store
+        .events(None)
+        .unwrap()
+        .into_iter()
+        .find(|e| matches!(e.event, EventKind::Created { .. }))
+        .unwrap();
+    if let EventKind::Created { facts, .. } = &mut created.event {
+        facts
+            .writable_set
+            .as_mut()
+            .unwrap()
+            .prefixes
+            .push("/home/somebody/out".into());
+    }
+    created.seal().unwrap();
+    f.hand_write(&created);
+    assert_eq!(
+        prefixes_of(&f.store.show(&id("a")).unwrap()),
+        ["src", "/home/somebody/out"]
+    );
+
+    // Keeping it fails the amended set; taking it out by name is the fix.
+    error_named(
+        f.amend("a", &["docs"], &[], "keep the bad one"),
+        "wouldn't stand",
+    );
+    let fixed = f
+        .amend(
+            "a",
+            &["docs"],
+            &["/home/somebody/out"],
+            "drop the machine-specific prefix",
+        )
+        .unwrap();
+    assert_eq!(prefixes_of(&fixed), ["src", "docs"]);
+}
+
+#[test]
+fn a_binary_that_cant_read_the_amendment_fences_instead_of_judging_by_the_old_set() {
+    // What an older binary sees is a kind it has no name for. Quietly
+    // keeping the amendment as an unknown field would leave it judging every
+    // finish by the dispatch-time set: refusing the path a widening freed,
+    // and accepting the path a narrowing shut. The fence is the safe answer.
+    let f = Fixture::new();
+    f.bounded("a", &["src", "docs"]);
+    f.write_work("docs/b.txt", "b");
+    f.amend("a", &[], &["docs"], "docs belong to another lane")
+        .unwrap();
+    edit_event_json(&f, "a", "writable-set-amended", true, |raw| {
+        raw["event"]["kind"] = serde_json::json!("parked")
+    });
+    assert!(f.store.doctor(at(60)).unwrap().needs_attention());
+    error_named(
+        f.store.check_writable(
+            &f.mg(worker(), 50, 1),
+            &id("a"),
+            &f.work_root(),
+            names(&["docs/b.txt"]),
+        ),
+        "unreadable-event",
+    );
+    error_named(
+        f.amend("a", &["Cargo.lock"], &[], "more"),
+        "unreadable-event",
+    );
+}

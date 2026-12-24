@@ -1566,7 +1566,7 @@ impl AssignmentStore {
                 )
             } else {
                 format!(
-                    "{} isn't a declared coordinator for {}, and the config declares {}; a worker finishes its own work, while closing, abandoning, reopening, dependency edits, backfill decisions, and recycling stay with the coordinator",
+                    "{} isn't a declared coordinator for {}, and the config declares {}; a worker finishes its own work, while closing, abandoning, reopening, dependency edits, writable-set amendments, backfill decisions, and recycling stay with the coordinator",
                     m.actor.label(),
                     view.assignment_id,
                     declared.join(", ")
@@ -3215,6 +3215,143 @@ impl AssignmentStore {
         })
     }
 
+    /// Change the source prefixes of an assignment's writable set, as the
+    /// coordinator and with a reason.
+    ///
+    /// The set is the bound a coordinator put on a lane, so only the
+    /// coordinator moves it: a holder who could widen its own bound would
+    /// have no bound. It goes both ways. Widening is the case that earned
+    /// the verb, a lane whose version bump needed `Cargo.lock` and had no
+    /// way to say so, but a widen-only verb is a one-way ratchet, and a
+    /// mistaken widening could then be undone only by abandoning a lane that
+    /// has live work. Narrowing strands nothing the lane has recorded: it
+    /// changes what the finish door will accept, which is exactly what the
+    /// coordinator means to do, and the check it retires has to be run
+    /// again.
+    ///
+    /// Only the prefixes. The byte bound, build trees, and allocations are
+    /// other bounds with other consequences (a smaller bound than the bytes
+    /// already spent, a tree that was prepared and marked), and none of them
+    /// blocked anybody. Only live work: an accepted finish or a close isn't
+    /// re-judged by a later amendment, and reopening is how work comes back
+    /// under a bound. Only a set that exists: adding a bound to a lane that
+    /// has been working without one would change what its finish needs
+    /// mid-flight, which is a redispatch, not an amendment.
+    ///
+    /// Removing a prefix the set doesn't hold refuses by name, because the
+    /// likely cause is a typo, and a silent no-op would leave the
+    /// coordinator believing a path was shut. When a broader prefix still
+    /// covers it, the refusal says that, since narrowing `ext/minibeads` to
+    /// `ext/minibeads/src` is removing one and adding the other. Adding a
+    /// prefix the set already holds is already true and writes nothing.
+    pub fn amend_writable_set(
+        &self,
+        m: &Mutation,
+        id: &AssignmentId,
+        add: Vec<String>,
+        remove: Vec<String>,
+        reason: &str,
+    ) -> Result<AssignmentView> {
+        if reason.trim().is_empty() {
+            return Err(invalid(
+                "an amendment needs a reason: the holder reads it in the finish refusal that tells them to recheck, and a later reader reads it to learn why the bound moved",
+            ));
+        }
+        let added = distinct_prefixes(add);
+        let removed = distinct_prefixes(remove);
+        if added.is_empty() && removed.is_empty() {
+            return Err(invalid(
+                "an amendment names something to change: --add-prefix, --remove-prefix, or both",
+            ));
+        }
+        if let Some(both) = added
+            .iter()
+            .find(|a| removed.iter().any(|r| same_prefix(a, r)))
+        {
+            return Err(invalid(format!(
+                "{both} is named to be added and removed in one amendment; a set can't both gain and lose a prefix"
+            )));
+        }
+        // Only what goes in has to be a plain relative path. What comes out
+        // is matched against the set as it stands, so a prefix recorded
+        // before prefixes were validated can still be removed by name.
+        for prefix in &added {
+            if let Some(problem) = lexical_path_problem("writable prefix", prefix, true) {
+                return Err(invalid(problem));
+            }
+        }
+        let _lock = self.lock()?;
+        let fingerprint = fp(
+            "amend",
+            m,
+            id,
+            json!({ "added": added, "removed": removed, "reason": reason }),
+        );
+        self.simple(m, id, fingerprint, Authority::Coordinator, |_, view| {
+            if !view.state.is_live() {
+                return Err(conflict(
+                    "not-live",
+                    format!("{id} is {}, and an accepted finish or a close isn't re-judged by a later amendment; reopen it to put it back under a bound", view.state),
+                ));
+            }
+            let Some(set) = &view.facts.writable_set else {
+                return Err(conflict(
+                    "no-writable-set",
+                    format!("{id} declares no writable set, so there's nothing to amend; a lane that has worked without one needs a redispatch to be bounded"),
+                ));
+            };
+            for prefix in &removed {
+                if set.prefixes.iter().any(|have| same_prefix(have, prefix)) {
+                    continue;
+                }
+                let covering: Vec<&str> = set
+                    .prefixes
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|have| path_within(prefix, have))
+                    .collect();
+                return Err(conflict(
+                    "prefix-not-in-set",
+                    if covering.is_empty() {
+                        format!("{prefix} isn't a prefix of {id}'s writable set [{}], and a prefix comes out by the spelling it went in with", set.prefixes.join(", "))
+                    } else {
+                        format!("{prefix} isn't a prefix of {id}'s writable set [{}], but {} still covers it; to narrow a broader prefix, remove it and add the narrower ones", set.prefixes.join(", "), covering.join(", "))
+                    },
+                ));
+            }
+            let next = set.amended(&added, &removed);
+            next.validate().map_err(|e| {
+                invalid(format!(
+                    "the amended set for {id} wouldn't stand: {e}"
+                ))
+            })?;
+            if let Some(build) = &view.facts.build_output {
+                build.validate(Some(&next)).map_err(|e| {
+                    invalid(format!(
+                        "the amended set for {id} wouldn't stand: {e}"
+                    ))
+                })?;
+            }
+            if next.prefixes == set.prefixes {
+                return Ok(None);
+            }
+            // What changed, not what was asked: a prefix the set already
+            // held was already true, and the record shouldn't claim the
+            // amendment put it there.
+            let added: Vec<String> = added
+                .iter()
+                .filter(|prefix| !set.prefixes.iter().any(|have| same_prefix(have, prefix)))
+                .cloned()
+                .collect();
+            Ok(Some(EventKind::WritableSetAmended {
+                added,
+                removed: removed.clone(),
+                reason: reason.to_owned(),
+                extra: Default::default(),
+            }))
+        })
+    }
+
     /// Check declared outputs against the writable set and record the
     /// verdict. The store measures the files itself under `root`, because a
     /// verdict it didn't verify isn't one: missing paths, directories, and
@@ -3253,6 +3390,7 @@ impl AssignmentStore {
                 build_output,
                 source_violations,
                 build_violations,
+                judged_set,
                 ..
             } = &prior.event
             {
@@ -3266,6 +3404,7 @@ impl AssignmentStore {
                     build_output: build_output.clone(),
                     source_violations: source_violations.clone(),
                     build_violations: build_violations.clone(),
+                    judged_set: judged_set.clone(),
                 });
             }
         }
@@ -3335,6 +3474,9 @@ impl AssignmentStore {
             .chain(build_violations.iter())
             .cloned()
             .collect();
+        // The set this verdict is about, so a later amendment can tell it
+        // apart from a verdict about the set it produced.
+        let judged_set = view.facts.writable_set.as_ref().map(WritableSet::digest);
         let check = WritableCheck {
             paths: paths.clone(),
             violations: violations.clone(),
@@ -3345,6 +3487,7 @@ impl AssignmentStore {
             build_output: build_output.clone(),
             source_violations: Some(source_violations.clone()),
             build_violations: Some(build_violations.clone()),
+            judged_set: judged_set.clone(),
         };
         self.admit(
             &loaded,
@@ -3361,6 +3504,7 @@ impl AssignmentStore {
                 build_output,
                 source_violations: Some(source_violations),
                 build_violations: Some(build_violations),
+                judged_set,
                 extra: Default::default(),
             },
         )?;
@@ -3458,6 +3602,18 @@ fn measure_writable(set: &WritableSet, root: &Path, paths: &[String]) -> (Vec<St
     (violations, total)
 }
 
+/// The prefixes a caller named, each once. `out` and `out/` are one place,
+/// so naming both is naming it twice.
+fn distinct_prefixes(named: Vec<String>) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    for prefix in named {
+        if !seen.iter().any(|have| same_prefix(have, &prefix)) {
+            seen.push(prefix);
+        }
+    }
+    seen
+}
+
 fn live_children(loaded: &Loaded, id: &AssignmentId) -> Vec<String> {
     loaded
         .folded
@@ -3466,6 +3622,24 @@ fn live_children(loaded: &Loaded, id: &AssignmentId) -> Vec<String> {
         .filter(|child| child.facts.parent.as_ref() == Some(id) && child.state.is_live())
         .map(|child| format!("{} ({})", child.assignment_id, child.state))
         .collect()
+}
+
+/// What a refusal says when the recorded check judged a writable set a
+/// coordinator has since amended. It names the amendment, because the holder
+/// is the one reader who didn't make it and has to learn from this line that
+/// the set moved and why.
+fn amended_past_words(view: &AssignmentView, judged: &str) -> String {
+    let amendment = match view.writable_amendments.last() {
+        Some(last) => format!(
+            "the coordinator amended it ({}: {})",
+            last.op_id,
+            one_line(&last.reason)
+        ),
+        None => "it was amended".to_owned(),
+    };
+    format!(
+        "the recorded check judged the writable set as it stood before {amendment}, and a check doesn't carry over an amendment in either direction, so run `check-writable` again against the amended set to judge the {judged} this holder produced"
+    )
 }
 
 fn guard(
@@ -3674,14 +3848,20 @@ impl AssignmentStore {
         // guard and an over-bound target doesn't fail the source one,
         // because a coordinator reading the finish needs to know which
         // bytes went wrong.
-        let current_check = view
-            .writable_check
-            .as_ref()
-            .filter(|check| check.claim_generation == view.claim_generation());
+        let current_check = view.writable_check.as_ref().filter(|check| {
+            check.claim_generation == view.claim_generation() && check.judged(view)
+        });
         let stale_check = view
             .writable_check
             .as_ref()
             .filter(|check| check.claim_generation != view.claim_generation());
+        // A check from this generation that judged a set the coordinator has
+        // since amended. It is neither current nor from another session, so
+        // it gets its own words: "no check recorded" would be untrue, and
+        // the holder just watched its set change.
+        let amended_past = view.writable_check.as_ref().is_some_and(|check| {
+            check.claim_generation == view.claim_generation() && !check.judged(view)
+        });
         match (&view.facts.writable_set, current_check, stale_check) {
             (None, _, _) => guards.push(guard(
                 "writable_set",
@@ -3693,6 +3873,18 @@ impl AssignmentStore {
                     "no disk declaration on this assignment"
                 },
             )),
+            (Some(_), None, None) if amended_past => {
+                guards.push(guard(
+                    "writable_set",
+                    GuardStatus::Failed,
+                    Some(&m.actor.label()),
+                    "check judged the set as it stood before an amendment",
+                ));
+                refusals.push(format!(
+                    "writable-set: {}",
+                    amended_past_words(view, "outputs")
+                ));
+            }
             (Some(_), None, None) => {
                 guards.push(guard(
                     "writable_set",
@@ -3787,6 +3979,18 @@ impl AssignmentStore {
         // under the same lock, so the finish pays it once more.
         if let Some(build) = &view.facts.build_output {
             match (current_check, stale_check) {
+                (None, None) if amended_past => {
+                    guards.push(guard(
+                        "build_output",
+                        GuardStatus::Failed,
+                        Some(&m.actor.label()),
+                        "check judged the set as it stood before an amendment",
+                    ));
+                    refusals.push(format!(
+                        "build-output: {}",
+                        amended_past_words(view, "build trees")
+                    ));
+                }
                 (None, None) => {
                     guards.push(guard(
                         "build_output",
