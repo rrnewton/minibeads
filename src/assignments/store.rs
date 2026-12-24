@@ -2354,17 +2354,30 @@ impl AssignmentStore {
         let refuse = |store: &Self, name: &str, detail: String, holder: Option<String>| {
             store.record_refusal(&loaded, m, fingerprint.clone(), &view, name, detail, holder)
         };
+        // On a claim, `--claim-generation` names the generation the claim
+        // hands out, the same number every holder verb after it carries and
+        // the one the dispatch brief tells a worker it will hold. It used to
+        // name the generation the assignment was at before the claim, which
+        // no worker ever means: two lanes passed the 1 they were about to
+        // hold to an unclaimed generation-0 assignment and were refused as
+        // stale, enough for the duplicate-and-stale counter to cross on
+        // refusals that were never a lost race. Fencing on the handed-out
+        // number keeps the fence exact, because a claim that would hand out
+        // another generation than the caller read is still a world that moved.
+        // An exhausted generation is `new_claim`'s refusal to name.
         if let Some(expected) = m.expected_claim_generation {
-            if expected != view.claim_generation() {
-                return Err(refuse(
-                    self,
-                    "stale-claim",
-                    format!(
-                        "the caller expected claim generation {expected} and {id} is at {}",
-                        view.claim_generation()
-                    ),
-                    Some(m.actor.label()),
-                )?);
+            if let Some(handed_out) = view.claim_generation().checked_next() {
+                if expected != handed_out {
+                    return Err(refuse(
+                        self,
+                        "stale-claim",
+                        format!(
+                            "the caller expected its claim on {id} to hand out generation {expected}, and a claim now would hand out {handed_out} because {id} is at generation {}; on a claim, --claim-generation is the generation you will hold, or omit it to take whichever comes next",
+                            view.claim_generation()
+                        ),
+                        Some(m.actor.label()),
+                    )?);
+                }
             }
         }
         if let Some(claim) = view.active_claim() {

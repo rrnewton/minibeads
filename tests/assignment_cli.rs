@@ -442,6 +442,87 @@ fn a_pending_core_transaction_refuses_assignment_reads_instead_of_rolling_back()
 }
 
 #[test]
+fn a_first_claim_may_carry_the_generation_it_will_hold() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    setup(dir);
+    create(dir, "a1", "c1", &["--writable", "src"]);
+    create(dir, "a2", "c2", &["--writable", "src"]);
+    // Workers are told "generation 1" and every holder verb after the claim
+    // carries it, so they pass it to the claim too. That used to refuse as a
+    // stale claim on an assignment nobody else held, and two real lanes
+    // tipped the duplicate-and-stale counter that way.
+    let claimed = mb(
+        dir,
+        Some("w1"),
+        &[
+            "--json",
+            "assignment",
+            "claim",
+            "a1",
+            "--op",
+            "k1",
+            "--claim-generation",
+            "1",
+        ],
+    );
+    assert!(claimed.status.success(), "{}", text(&claimed));
+    assert_eq!(
+        json(&claimed)["claim"]["generation"],
+        1,
+        "{}",
+        text(&claimed)
+    );
+    let counters = json(&mb(dir, None, &["--json", "assignment", "counters"]));
+    assert_eq!(counters["stale_claim_refusals"], 0, "{counters}");
+
+    // The generation the assignment was at before the claim is no fence
+    // anybody holds, so it still refuses, and the refusal says what to do.
+    let old_reading = mb(
+        dir,
+        Some("w2"),
+        &[
+            "assignment",
+            "claim",
+            "a2",
+            "--op",
+            "k2",
+            "--claim-generation",
+            "0",
+        ],
+    );
+    assert!(!old_reading.status.success());
+    let said = text(&old_reading);
+    assert!(
+        said.contains("stale-claim")
+            && said.contains("would hand out 1")
+            && said.contains("omit it"),
+        "{said}"
+    );
+    let counters = json(&mb(dir, None, &["--json", "assignment", "counters"]));
+    assert_eq!(counters["stale_claim_refusals"], 1, "{counters}");
+
+    // The holder's own verbs still carry the same 1.
+    run(
+        dir,
+        Some("w1"),
+        &[
+            "assignment",
+            "evidence",
+            "a1",
+            "--op",
+            "e1",
+            "--claim-generation",
+            "1",
+            "--kind",
+            "note",
+            "--text",
+            "started",
+        ],
+    );
+}
+
+#[test]
 fn doctor_and_flush_exit_3_only_for_live_trouble() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

@@ -1438,6 +1438,56 @@ fn claims_renew_release_and_generation_fence() {
 }
 
 #[test]
+fn a_claim_fence_names_the_generation_the_claim_hands_out() {
+    let f = Fixture::new();
+    f.dispatch("a");
+    // A lane told it will hold generation 1 passes that 1 to its first
+    // claim. The fence used to read it as the generation the assignment was
+    // at, so two real lanes were refused as stale on work nobody else held,
+    // and the duplicate-and-stale counter crossed on refusals that were
+    // never a lost race.
+    let claimed = f
+        .store
+        .claim(&f.mg(worker(), 20, 1), &id("a"), 3_600)
+        .unwrap();
+    assert_eq!(claimed.claim_generation(), ClaimGeneration(1));
+    assert_eq!(f.store.counters(at(100)).unwrap().stale_claim_refusals, 0);
+
+    // The old reading, the generation the assignment was at before the
+    // claim, is a number no holder verb ever carries, so it refuses now. The
+    // refusal says what a claim would hand out and what to do instead.
+    f.dispatch("b");
+    let message = error_named(
+        f.store.claim(&f.mg(worker2(), 30, 0), &id("b"), 60),
+        "stale-claim",
+    );
+    assert!(message.contains("hand out generation 0"), "{message}");
+    assert!(message.contains("would hand out 1"), "{message}");
+    assert!(message.contains("omit it"), "{message}");
+    assert_eq!(f.store.counters(at(100)).unwrap().stale_claim_refusals, 1);
+
+    // The fence stays exact after a release, where the next claim hands out
+    // 2: a caller still holding the 1 it read before the assignment moved
+    // is refused, and the caller who read the move is not.
+    f.store
+        .release_claim(&f.mg(worker(), 40, 1), &id("a"), "done for now")
+        .unwrap();
+    let message = error_named(
+        f.store.claim(&f.mg(worker2(), 50, 1), &id("a"), 60),
+        "stale-claim",
+    );
+    assert!(message.contains("would hand out 2"), "{message}");
+    let reclaimed = f
+        .store
+        .claim(&f.mg(worker2(), 51, 2), &id("a"), 60)
+        .unwrap();
+    assert_eq!(reclaimed.claim_generation(), ClaimGeneration(2));
+    // Leaving the fence off still takes whichever generation comes next.
+    let open = f.store.claim(&f.m(worker(), 52), &id("b"), 60).unwrap();
+    assert_eq!(open.claim_generation(), ClaimGeneration(1));
+}
+
+#[test]
 fn blocked_waiting_counters_and_prune_report_only() {
     let f = Fixture::new();
     f.working("a");

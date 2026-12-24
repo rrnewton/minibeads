@@ -107,7 +107,12 @@ reports, intermediate states, renewals — needs the active holder and the
 claim generation the claim handed out. Omitting `--claim-generation` refuses
 by name instead of stamping the current generation for the caller, since the
 same session can lose a claim and win a later one and only the generation
-tells its old intent apart. Dependency edits, closing, reopening, abandoning,
+tells its old intent apart. On `claim` itself the flag is optional and names
+the generation the claim is about to hand out, the number every later verb
+carries, so a lane that was told it will hold generation 1 can pass that 1
+to its first claim. It refuses as stale only when a claim now would hand out
+some other generation, which means the assignment moved since the caller read
+it. Dependency edits, closing, reopening, abandoning,
 releasing work outright, and recycling belong to a lane the config declares
 with `--coordinator-lane`; standing isn't coordinating, and creating an
 assignment doesn't make its creator the coordinator. Growing records take

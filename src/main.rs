@@ -1212,8 +1212,11 @@ struct AssignmentMutationArgs {
     /// Defaults to now. It's for people and leases; the fold never orders by it.
     #[arg(long)]
     at: Option<String>,
-    /// Claim generation the caller believes it holds. A stale value refuses
-    /// instead of letting a superseded session move the assignment.
+    /// Claim generation the caller believes it holds, the number the claim
+    /// handed out. A stale value refuses instead of letting a superseded
+    /// session move the assignment. On `claim` itself it's the generation
+    /// the claim is about to hand out (1 for a first claim), and omitting it
+    /// takes whichever comes next.
     #[arg(long = "claim-generation")]
     claim_generation: Option<u64>,
     #[command(flatten)]
@@ -1481,7 +1484,14 @@ enum AssignmentCommands {
     /// is final inside the partition once the write lands; another machine
     /// sees it after a git push.
     ///
+    /// The claim hands out the next claim generation (1 for a first claim),
+    /// and every later holder verb carries it as --claim-generation. Passing
+    /// it here too is allowed and fences the claim: it refuses as stale if
+    /// the claim wouldn't hand out that generation, because the assignment
+    /// moved since you read it.
+    ///
     /// Example: mb assignment claim fix-parser --op op-2 --lease-seconds 14400
+    /// Example: mb assignment claim fix-parser --op op-2 --claim-generation 1
     Claim {
         id: assignments::AssignmentId,
         /// Lease length in seconds. Expiry makes the claim contestable, not free.
