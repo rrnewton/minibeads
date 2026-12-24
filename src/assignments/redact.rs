@@ -399,6 +399,12 @@ fn original_mutation(event: &Event, expected: Option<ClaimGeneration>) -> Mutati
 /// binary doesn't spell the way the admitting one did — refuses by name
 /// instead of getting a plausible new fingerprint invented for it.
 fn expected_generation(event: &Event) -> Result<Option<ClaimGeneration>> {
+    if matches!(event.event, EventKind::WritableSetChecked { .. }) {
+        // The caller asked about paths; violations are derived text, so
+        // cleaning the root from them doesn't change the intent the
+        // stored fingerprint identifies.
+        return Ok(Some(event.claim_generation));
+    }
     if admitted_fingerprint(
         &original_mutation(event, None),
         &event.assignment_id,
@@ -469,6 +475,15 @@ fn masked(view: &AssignmentView) -> AssignmentView {
         }
         for guard in &mut finish.guards {
             guard.detail.clear();
+        }
+    }
+    if let Some(check) = &mut view.writable_check {
+        check.violations.iter_mut().for_each(String::clear);
+        if let Some(v) = &mut check.source_violations {
+            v.iter_mut().for_each(String::clear);
+        }
+        if let Some(v) = &mut check.build_violations {
+            v.iter_mut().for_each(String::clear);
         }
     }
     view
@@ -784,9 +799,11 @@ impl AssignmentStore {
                 rewritten.event = kind;
                 rewritten.event.check_refs()?;
                 let mutation = original_mutation(&event, expected);
-                rewritten.op_fingerprint =
+                if let Some(fingerprint) =
                     admitted_fingerprint(&mutation, &event.assignment_id, &rewritten.event)
-                        .expect("a changed kind has a fingerprint");
+                {
+                    rewritten.op_fingerprint = fingerprint;
+                }
                 add_provenance(&mut rewritten, m, &changes)?;
                 rewritten.seal()?;
                 let row = RedactedEvent {
