@@ -6,6 +6,16 @@ issue tracker; the binary is named `mb`.
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-12-24
+
+### Changed
+
+- A merged dependency cycle holds its members instead of quarantining one
+  edge. Two machines that each admit one edge now keep both: none is ready,
+  the claim door names the cycle and who wrote each edge, and doctor reports
+  it until a coordinator removes an edge. An older mb keeps one edge, so
+  rebuild every lane before relying on the hold.
+
 ## [0.31.0] - 2026-12-24
 
 ### Added
