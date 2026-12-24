@@ -2,7 +2,7 @@
 //! must-fix regression tests.
 //! Every clock reading is injected, so nothing here can flake on a hot machine.
 
-use super::walk::{WalkBudget, WalkLimits};
+use super::walk::{SectionKind, WalkBudget, WalkLimits};
 use super::*;
 use crate::storage::{IssueStorageLayout, Storage};
 use crate::types::IssueType;
@@ -6383,7 +6383,7 @@ fn a_tree_that_grows_during_the_walk_fails_the_check() {
     for grow in [0, 1] {
         let mut seen = std::collections::BTreeSet::new();
         let work = f.work_root();
-        let mut budget = WalkBudget::new(WalkLimits::SECTION);
+        let mut budget = WalkBudget::new(WalkLimits::SECTION, SectionKind::Recycle);
         let walk = super::build::walk_build_directory_between(
             &root,
             "target",
@@ -6409,7 +6409,7 @@ fn a_tree_that_grows_during_the_walk_fails_the_check() {
     // The settled tree measures cleanly, and a hand-written absolute
     // declaration never measures outside the worktree.
     let mut seen = std::collections::BTreeSet::new();
-    let mut budget = WalkBudget::new(WalkLimits::SECTION);
+    let mut budget = WalkBudget::new(WalkLimits::SECTION, SectionKind::Recycle);
     assert!(
         super::build::walk_build_directory(&root, "target", &mut seen, &mut budget)
             .problems
@@ -9976,6 +9976,16 @@ fn allocations_and_build_trees_spend_one_entry_budget() {
         "{:?}",
         plan.build_output[1].reasons
     );
+    // It ran out inside the tree's first listing, after the trees before it
+    // spent part of the section, so what the plan knows is that it can't
+    // tell, not that a later recycle has the room.
+    let reasons = plan.build_output[1].reasons.join("; ");
+    assert!(
+        reasons.contains("can't tell whether the tree would fit a section of its own")
+            && !reasons.contains("has the room")
+            && !reasons.contains("no recycle will cover it"),
+        "{reasons}"
+    );
     let report = f
         .store
         .recycle(&f.m(coord(), 60), &id("a"), Some(&plan.plan_hash))
@@ -10013,6 +10023,13 @@ fn the_check_door_measures_declared_trees_under_one_entry_budget() {
             .any(|v| v.contains("build-output") && v.contains("entry budget")),
         "{:?}",
         check.violations
+    );
+    // The check isn't a recycle, so it doesn't talk about one: what the
+    // reader needs is what makes the door pass.
+    let violation = check.violations.join("; ");
+    assert!(
+        violation.contains("the door can't pass") && !violation.contains("recycle"),
+        "{violation}"
     );
     // The same trees under the production budget measure cleanly, so what
     // failed was the section's bound and not the trees.
@@ -10056,6 +10073,11 @@ fn the_finish_door_rewalks_declared_trees_under_one_entry_budget() {
             .any(|r| r.contains("entry budget") && r.contains("rewalked at the finish door")),
         "{:?}",
         outcome.refusals
+    );
+    let refusals = outcome.refusals.join("; ");
+    assert!(
+        refusals.contains("the door can't pass") && !refusals.contains("recycle"),
+        "{refusals}"
     );
 }
 
@@ -10203,8 +10225,16 @@ fn a_tree_that_fits_a_fresh_section_is_told_to_wait_for_one() {
     assert_eq!(actions, ["remove", "keep"], "{plan:?}");
     let reasons = plan.entries[1].reasons.join("; ");
     assert!(
-        reasons.contains("a recycle after the others have gone has the room")
+        reasons.contains("it fits a section of its own, so a recycle covers it once the trees before it that were read have gone")
             && !reasons.contains("no recycle will cover it"),
+        "{reasons}"
+    );
+    // The refusal read nothing and charged no content, but it doesn't claim
+    // to have cost nothing: its listing was charged to the entry budget.
+    assert!(
+        reasons.contains("none of it is charged to the content budget")
+            && reasons.contains("listing it spent entries")
+            && !reasons.contains("unaffected"),
         "{reasons}"
     );
     let report = f
@@ -10281,14 +10311,28 @@ fn an_entry_heavy_tree_that_runs_the_section_out_is_named_and_keeps_those_behind
         "{:?}",
         plan.entries[0].reasons
     );
+    // The neighbour began with nothing left, so the section can't say
+    // whether it fits alone, and it doesn't claim a later recycle will cover
+    // it: that needs the tree ahead of it gone.
+    let behind = plan.entries[1].reasons.join("; ");
     assert!(
-        plan.entries[1]
-            .reasons
-            .iter()
-            .any(|r| r.contains("after the trees before it")),
-        "{:?}",
-        plan.entries[1].reasons
+        behind.contains("can't tell whether the tree would fit a section of its own")
+            && behind.contains("only once they have gone or shrunk")
+            && !behind.contains("has the room")
+            && !behind.contains("no recycle will cover it"),
+        "{behind}"
     );
+    // Repeated recycles don't progress here: the small tree behind an
+    // entry-heavy one waits for it, however many times a recycle runs.
+    for round in 0..2i64 {
+        let again = f.store.recycle_plan(&id("a")).unwrap();
+        let report = f
+            .store
+            .recycle(&f.m(coord(), 60 + round), &id("a"), Some(&again.plan_hash))
+            .unwrap();
+        assert!(report.removed.is_empty(), "{report:?}");
+        assert!(f.scratch.join("s-2/out-0.txt").is_file());
+    }
     // Nothing is lost, and once a person clears the oversized tree the
     // neighbour recycles.
     fs::remove_dir_all(f.scratch.join("s-1")).unwrap();
@@ -10311,6 +10355,15 @@ fn two_honest_trees_that_each_need_most_of_the_section_recycle_one_per_recycle()
     let first = f.store.recycle_plan(&id("a")).unwrap();
     assert_eq!(first.build_output[0].action, "remove", "{first:?}");
     assert_eq!(first.build_output[1].action, "keep", "{first:?}");
+    // The second tree's first listing finished, so the section knows what
+    // it costs and that a section of its own holds both listings.
+    let reasons = first.build_output[1].reasons.join("; ");
+    assert!(
+        reasons.contains("listing it twice needs")
+            && reasons.contains("which a section of its own has")
+            && !reasons.contains("can't tell"),
+        "{reasons}"
+    );
     f.store
         .recycle(&f.m(coord(), 60), &id("a"), Some(&first.plan_hash))
         .unwrap();
@@ -10322,6 +10375,230 @@ fn two_honest_trees_that_each_need_most_of_the_section_recycle_one_per_recycle()
         .recycle(&f.m(coord(), 61), &id("a"), Some(&second.plan_hash))
         .unwrap();
     assert!(!f.work_root().join("t-2").exists());
+}
+
+#[test]
+fn a_content_refusal_then_an_entry_refusal_leave_the_trees_behind_named_for_what_is_known() {
+    // The review's staging at a scale a test can afford: a content-oversized
+    // first allocation, an entry-oversized second, and a small third, at 60
+    // entries and 2,048 bytes. The first spends three entries before its
+    // content refusal, the second runs out of what is left, and the third
+    // begins with nothing. The second and third both used to read "a recycle
+    // after those have gone has the room", though the first isn't going and
+    // the second still wouldn't fit alone if a person cleared it.
+    let f = Fixture::new();
+    f.recyclable("a", &["s-1", "s-2", "s-3"], &[], 1);
+    fs::write(f.scratch.join("s-1/big.bin"), vec![7u8; 2100]).unwrap();
+    for n in 0..100 {
+        fs::write(f.scratch.join("s-2").join(format!("extra-{n}.txt")), "x").unwrap();
+    }
+    let f = f.with_walk_limits(WalkLimits {
+        entries: 60,
+        content_bytes: 2048,
+    });
+    for round in 0..2i64 {
+        let plan = f.store.recycle_plan(&id("a")).unwrap();
+        let actions: Vec<&str> = plan.entries.iter().map(|e| e.action.as_str()).collect();
+        assert_eq!(actions, ["keep", "keep", "keep"], "round {round}: {plan:?}");
+        let first = plan.entries[0].reasons.join("; ");
+        assert!(
+            first.contains("bigger than the whole content budget (2048 bytes")
+                && first.contains("no recycle will cover it")
+                && first.contains("listing it spent entries"),
+            "{first}"
+        );
+        for behind in [&plan.entries[1], &plan.entries[2]] {
+            let reasons = behind.reasons.join("; ");
+            assert!(
+                reasons.contains("can't tell whether the tree would fit a section of its own")
+                    && reasons.contains("only once they have gone or shrunk")
+                    && !reasons.contains("has the room")
+                    && !reasons.contains("no recycle will cover it"),
+                "round {round}: {reasons}"
+            );
+        }
+        let report = f
+            .store
+            .recycle(&f.m(coord(), 60 + round), &id("a"), Some(&plan.plan_hash))
+            .unwrap();
+        assert!(report.removed.is_empty(), "round {round}: {report:?}");
+    }
+    for kept in ["s-1/big.bin", "s-2/extra-99.txt", "s-3/out-0.txt"] {
+        assert!(f.scratch.join(kept).is_file(), "{kept} is kept, whole");
+    }
+    // Clearing the first tree doesn't make the promise true: the second
+    // begins with the whole section now and is named as bigger than it,
+    // and the small one behind it still can't be covered.
+    fs::remove_dir_all(f.scratch.join("s-1")).unwrap();
+    let after = f.store.recycle_plan(&id("a")).unwrap();
+    assert!(
+        after.entries[1]
+            .reasons
+            .iter()
+            .any(|r| r.contains("bigger than the whole entry budget (60 entries")),
+        "{:?}",
+        after.entries[1].reasons
+    );
+    assert_eq!(after.entries[2].action, "keep", "{after:?}");
+}
+
+#[test]
+fn a_build_tree_kept_whatever_it_holds_isnt_walked_unless_the_keep_is_explicit() {
+    // An entry-heavy tree that is kept for another reason (here a missing
+    // marker) used to use the section up and keep the owned tree behind it
+    // in an ordinary recycle, with no cost recorded for the honour.
+    let f = Fixture::new();
+    f.recyclable("a", &[], &["t-1", "t-2"], 20);
+    for n in 0..100 {
+        f.write_work(&format!("t-1/extra-{n}.o"), "object");
+    }
+    fs::remove_file(f.work_root().join("t-1/.mb-assignment-build-output.json")).unwrap();
+    let f = f.with_walk_limits(WalkLimits {
+        entries: 60,
+        content_bytes: 64 * 1024 * 1024,
+    });
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    let kept = &plan.build_output[0];
+    assert_eq!(kept.action, "keep", "{plan:?}");
+    let reasons = kept.reasons.join("; ");
+    assert!(
+        reasons.contains("has no marker for this store's") && !reasons.contains("budget"),
+        "{reasons}"
+    );
+    assert!(kept.digest.is_none());
+    assert!(
+        kept.measurement
+            .notes
+            .iter()
+            .any(|n| n.contains("not measured")),
+        "{:?}",
+        kept.measurement
+    );
+    assert_eq!(plan.build_output[1].action, "remove", "{plan:?}");
+    let report = f
+        .store
+        .recycle(&f.m(coord(), 60), &id("a"), Some(&plan.plan_hash))
+        .unwrap();
+    assert_eq!(report.build_output_removed.len(), 1, "{report:?}");
+    assert!(!f.work_root().join("t-2").exists());
+    assert!(f.work_root().join("t-1/extra-99.o").is_file());
+    // The same tree under an explicit keep is walked, because recording what
+    // it costs is what keeping it is for, and the plan says what happened
+    // to the walk instead of passing it over.
+    let keeping = f.store.recycle_plan_keeping(&id("a"), true).unwrap();
+    let walked = keeping.build_output[0].reasons.join("; ");
+    assert!(
+        walked.contains("bigger than the whole entry budget (60 entries")
+            && !keeping.build_output[0]
+                .measurement
+                .notes
+                .iter()
+                .any(|n| n.contains("not measured")),
+        "{walked}"
+    );
+}
+
+#[test]
+fn an_unfinished_assignments_build_trees_arent_walked() {
+    // The build-tree twin of the allocation test: nothing is going to be
+    // removed or kept at a cost, so no tree spends the section.
+    let f = Fixture::new();
+    f.dispatch_build("a", &["t-1", "t-2"], 64 * 1024 * 1024);
+    f.claim_worker("a");
+    for tree in ["t-1", "t-2"] {
+        for n in 0..30 {
+            f.write_work(&format!("{tree}/out-{n}.o"), "object");
+        }
+    }
+    let f = f.with_walk_limits(WalkLimits {
+        entries: 40,
+        content_bytes: 64 * 1024 * 1024,
+    });
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    assert_eq!(plan.build_output.len(), 2);
+    for entry in &plan.build_output {
+        assert_eq!(entry.action, "keep", "{plan:?}");
+        let reasons = entry.reasons.join("; ");
+        assert!(
+            reasons.contains("not terminal in a recyclable way") && !reasons.contains("budget"),
+            "{reasons}"
+        );
+        assert!(entry.digest.is_none());
+    }
+}
+
+#[test]
+fn the_measuring_doors_name_an_oversized_tree_and_its_neighbour_without_a_recycle() {
+    // A check measuring declared trees isn't a recycle. The first tree is
+    // bigger than the whole section across its two listings, and the second
+    // begins with nothing left; each is named, in the words of a door that
+    // can't pass until a tree shrinks or stops being declared.
+    let f = Fixture::new();
+    f.dispatch_build("a", &["t-1", "t-2"], 64 * 1024 * 1024);
+    f.claim_worker("a");
+    for n in 0..20 {
+        f.write_work(&format!("t-1/out-{n}.o"), "object");
+    }
+    f.write_work("t-2/out-0.o", "object");
+    let f = f.with_walk_limits(WalkLimits {
+        entries: 21,
+        content_bytes: 64 * 1024 * 1024,
+    });
+    let check = f.check(worker(), "a", 25, &[]);
+    assert!(!check.passed, "{check:?}");
+    let first = check
+        .violations
+        .iter()
+        .find(|v| v.contains("t-1"))
+        .expect("the first tree is named");
+    assert!(
+        first.contains("bigger than the whole entry budget (21 entries")
+            && first.contains("the door can't pass until the tree shrinks")
+            && !first.contains("recycle"),
+        "{first}"
+    );
+    let second = check
+        .violations
+        .iter()
+        .find(|v| v.contains("t-2"))
+        .expect("the neighbour is named");
+    assert!(
+        second.contains("can't tell whether the tree would fit a section of its own")
+            && second.contains("the door can't pass while a declared tree goes unmeasured")
+            && !second.contains("recycle"),
+        "{second}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn naming_extents_stops_once_the_tree_is_over_the_whole_content_limit() {
+    // A tree whose first file already passes the content limit is refused
+    // whatever follows, so the files after it aren't opened to name their
+    // extents. The file after the big one can't be opened at all, which is
+    // how the stop is seen: the plan names the tree as too big, not as
+    // unreadable. (Run as root the file opens either way, and the test
+    // passes without proving the stop.)
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    f.recyclable("a", &["s-1"], &[], 1);
+    fs::write(f.scratch.join("s-1/a-big.bin"), vec![7u8; 2100]).unwrap();
+    let locked = f.scratch.join("s-1/z-locked.bin");
+    fs::write(&locked, "unreadable").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let f = f.with_walk_limits(WalkLimits {
+        entries: 10_000,
+        content_bytes: 2048,
+    });
+    let plan = f.store.recycle_plan(&id("a")).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(plan.entries[0].action, "keep", "{plan:?}");
+    let reasons = plan.entries[0].reasons.join("; ");
+    assert!(
+        reasons.contains("bigger than the whole content budget (2048 bytes")
+            && !reasons.contains("Permission denied"),
+        "{reasons}"
+    );
 }
 
 #[test]

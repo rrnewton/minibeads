@@ -152,7 +152,7 @@ within its budget is ever removed. The budget is a bound on the hold, not a
 promise that every tree recycles.
 
 What it charges is work done, so a tree that is turned away mustn't cost the
-trees behind it their turn:
+trees behind it their turn, except for the work it really did:
 
 - A refused request takes nothing and doesn't stick. A tree the section can't
   take is kept by name and the section carries on, so a small tree after a big
@@ -160,30 +160,60 @@ trees behind it their turn:
 - A tree's content is charged once, before any of it is read, after every entry
   is classified and every file's allocated extents are named. A tree whose
   contents don't fit, however they are spread across its files, is refused
-  having read nothing and spent nothing. This is what the cold delta review
-  staged: one 2,100 MiB file in a first allocation and a line of text in a
-  second used to keep both, recycle after recycle, though the refusal had
-  spent almost nothing. Now the second recycles, and the first stays, named as
-  bigger than the whole content budget (so no recycle will cover it) or, when
-  earlier trees spent the room, as one a later recycle will cover.
-- An allocation the plan keeps whatever its contents say (the assignment isn't
-  finished, it's pinned, its marker is missing or isn't its own) isn't walked,
+  having read nothing and charged no content. Its entries were listed first,
+  though, so they were charged: a content refusal costs the section what
+  listing the tree cost, and the trees after it share what is left. This is
+  what the cold delta review staged: one 2,100 MiB file in a first allocation
+  and a line of text in a second used to keep both, recycle after recycle,
+  though the refusal had read nothing. Now the second recycles, and the first
+  stays, named as bigger than the whole content budget (so no recycle will
+  cover it) or, when earlier trees spent the room, as one that fits a section
+  of its own and is covered once the trees before it that were read have gone.
+  Naming a tree's extents stops once the running total passes the whole
+  content limit, since the tree is refused whatever the rest holds.
+- A tree the plan keeps whatever its contents say (the assignment isn't
+  finished, it's pinned, its marker is missing or isn't its own, another
+  dispatch still holds it) isn't walked, allocation or build tree alike,
   because the walk can't change the answer and would spend the neighbours'
-  section on it. Build trees are still measured, because a kept tree's cost is
-  recorded.
+  section on it; the plan's measurement of such a tree says "not measured". A
+  build tree kept at the coordinator's request (`--keep-build-output`) is
+  still walked, because recording its cost is what keeping it is for.
 
 One starvation stays, on purpose: an entry-heavy tree. Listing it is work done
-by the time it is refused, so it is charged, and a tree bigger than the whole
-entry budget uses the section up and keeps the trees behind it until a person
-clears it. The plan names it as bigger than the whole entry budget and the
-others as kept after the trees before them spent the section, so the cause is
-read off the plan, and nothing is lost. A cap on what a tree may spend while
-others wait would stop that, and was tried on paper and refused: two build trees
-that each fit alone but are each over half the section would never recycle,
-where today they recycle one per recycle. Repeated recycles progress either way
-until only trees no section can cover are left; what differs is whether the
-oversized tree is cleared by a person before its neighbours can go, which is
-for the exit review to weigh, and a test pins each side.
+by the time it is refused, so it is charged, and it uses the section's entries
+up and keeps every tree behind it that needs a walk, recycle after recycle,
+until a person clears it. A cap on what a tree may spend while others wait
+would stop that, and was tried on paper and refused: two build trees that each
+fit alone but are each over half the section would never recycle, where today
+they recycle one per recycle. So the trees behind an entry-heavy tree don't
+progress however many times a recycle runs, small ones included, while it
+stays. Content is different: repeated recycles do progress until only trees no
+section can cover are left. Whether a person should clear an entry-heavy tree
+before its neighbours can go is for the exit review to weigh, and a test pins
+each side.
+
+What the refusal says about such a tree is only what the section learned, in
+three states, and it never claims more:
+
+- **Oversized**: the tree began with the whole section and ran it out, or a
+  build tree's first listing showed that its two listings need more than a
+  whole section. No recycle will cover it.
+- **Fits**: a build tree's first listing finished, so its size is known and a
+  section of its own holds both listings; the trees before it spent the room.
+  A recycle covers it once they have gone or shrunk.
+- **Unknown**: the tree began after earlier trees had spent part of the section
+  and the walk stopped before learning its size. The plan says the budget ran
+  out there, that it can't tell whether the tree fits alone, and that it isn't
+  covered while the trees before it keep spending the section. Listing on to
+  find out would spend what the budget exists to refuse. An earlier tree that
+  stays for good (an oversized one, a FIFO, an unreadable file) means the
+  unknown never resolves; and a small tree can sit behind one for as long as
+  that tree is there.
+
+The check-writable and finish doors measure declared build trees under the
+same budget, and their refusals use their own words: an unmeasured tree fails
+the door until it shrinks or the dispatch stops declaring it, and the trees
+after it weren't measured either. No recycle comes into it.
 
 Assignment commands never run core transaction recovery. A pending core
 journal refuses reads and mutations alike by name, which is what keeps

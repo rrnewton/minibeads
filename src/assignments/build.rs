@@ -14,7 +14,7 @@
 //! because bytes parked elsewhere shouldn't pass a bound by pointing at
 //! them.
 
-use super::walk::{WalkBudget, WalkLimits};
+use super::walk::{SectionKind, WalkBudget, WalkLimits};
 use super::*;
 use std::collections::BTreeSet;
 use std::fs;
@@ -41,6 +41,24 @@ pub(super) struct BuildWalk {
     /// fine by `lstat` and still keeps recycling from claiming it
     /// understood everything it would remove.
     pub uncoverable: Vec<String>,
+}
+
+impl BuildWalk {
+    /// A present tree the plan chose not to walk, because it keeps the tree
+    /// whatever it holds and a walk could only spend the section the trees
+    /// after it share. The measurement says so instead of passing for zero.
+    pub(super) fn unwalked(declared: &str) -> Self {
+        let mut skipped = measurement(declared, true);
+        skipped.notes.push(
+            "not measured: the plan keeps it whatever it holds, so walking it could only spend the section the trees after it share".into(),
+        );
+        Self {
+            measurement: skipped,
+            problems: Vec::new(),
+            digest: None,
+            uncoverable: Vec::new(),
+        }
+    }
 }
 
 fn allocated(meta: &fs::Metadata) -> u64 {
@@ -151,6 +169,10 @@ pub(super) fn walk_build_directory_between(
     if budget.refusals() != refused_before {
         return first;
     }
+    // The first listing finished, so the section knows what this tree
+    // costs per pass, and a second pass it turns away can say whether the
+    // tree fits a section of its own or never could.
+    budget.tree_listed(2);
     between();
     let mut second_seen = initial;
     let mut second = walk_build_directory_once(root, declared, &mut second_seen, budget);
@@ -427,7 +449,7 @@ pub(super) fn measure_build_output(
     // One budget for every declared directory: the finish door holds the
     // store lock through this walk, and how many trees a dispatch declares
     // is the caller's choice, not a bound.
-    let mut budget = WalkBudget::new(limits);
+    let mut budget = WalkBudget::new(limits, SectionKind::Measure);
     let mut seen = BTreeSet::new();
     let mut directories = Vec::new();
     let mut problems = Vec::new();

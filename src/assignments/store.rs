@@ -9,10 +9,10 @@
 
 use super::build::{
     build_marker_value, has_own_build_marker, measure_build_output, walk_build_directory,
-    BUILD_MARKER,
+    BuildWalk, BUILD_MARKER,
 };
 use super::fold::would_cycle;
-use super::walk::{WalkBudget, WalkLimits};
+use super::walk::{SectionKind, WalkBudget, WalkLimits};
 use super::*;
 use crate::lock::Lock;
 use crate::transaction::atomic_write;
@@ -4670,9 +4670,11 @@ enum FlushAttempt {
 /// (`super::walk`), shared with every other allocation and build tree the
 /// same recycle reads, so an assignment can't buy more time under the lock
 /// by declaring more trees. Content is charged for the whole tree at once,
-/// after every entry is classified and every file's extents are named and
-/// before any byte is read, so a tree whose contents don't fit is refused
-/// having spent no content at all and the trees after it keep the section.
+/// after every entry is classified and every file's extents are named (a
+/// pass that stops once the total passes the whole content limit) and before
+/// any byte is read, so a tree whose contents don't fit is refused having
+/// read nothing and charged no content. Its entries were listed first and
+/// stay charged, which the refusal says.
 fn allocation_digest(dir: &Path, budget: &mut WalkBudget) -> std::result::Result<String, String> {
     fn identity(meta: &fs::Metadata) -> String {
         #[cfg(unix)]
@@ -4746,8 +4748,21 @@ fn allocation_digest(dir: &Path, budget: &mut WalkBudget) -> std::result::Result
         let named = file_extents(path, meta.len()).map_err(|e| format!("{relative}: {e}"))?;
         total = total.saturating_add(named.iter().map(|(start, end)| end - start).sum());
         extents.push(Some(named));
+        // Past the whole content limit the tree is refused whatever the
+        // files after this one hold, so naming their extents would only
+        // spend syscalls, unbudgeted, on a tree that is already named as
+        // too big. The charge below refuses it with the total so far.
+        if total > budget.content_limit() {
+            break;
+        }
     }
     budget.hash(total).map_err(|refusal| refusal.to_string())?;
+    if extents.len() != classified.len() {
+        // The early stop above is always refused by the charge, so this is
+        // unreachable; but a digest over a partly named tree must never be
+        // returned, so a broken assumption keeps the tree instead.
+        return Err("its extents were only partly named, so the plan can't cover it".into());
+    }
     let mut lines = vec![format!("dir . {}", identity(&root_meta))];
     for ((path, relative, meta), named) in classified.iter().zip(&extents) {
         if meta.file_type().is_symlink() {
@@ -4970,6 +4985,70 @@ impl AssignmentStore {
         (Some(path), problems, digest, marker)
     }
 
+    /// What keeps a present build tree from being removed whatever its
+    /// contents say: pinned retention, a tree this store never prepared or
+    /// marked, and another dispatch that still holds it. None of it reads
+    /// the tree beyond its marker, so it is settled before any walk.
+    fn build_removal_blockers(
+        &self,
+        loaded: &Loaded,
+        view: &AssignmentView,
+        declared: &str,
+        dir: &Path,
+    ) -> Vec<String> {
+        let mut problems = Vec::new();
+        if view.facts.retention == Retention::Pinned {
+            problems.push(
+                "pinned: quarantined with its holder alarmed, never salvaged or deleted".into(),
+            );
+        }
+        if !view
+            .prepared_build_directories
+            .iter()
+            .any(|p| p == declared)
+        {
+            problems.push(format!(
+                "{} wasn't recorded as prepared by this store at dispatch or reopening; a tree that already held bytes was bound and never claimed, and a marker planted afterwards from committed config values isn't ownership, so shared or unsure data is kept",
+                dir.display()
+            ));
+        }
+        if !has_own_build_marker(dir, &loaded.config, &view.assignment_id, declared) {
+            problems.push(format!(
+                "{} has no marker for this store's {}/{declared}; a tree that already held bytes at dispatch was bound and never claimed, and shared or unsure data is kept",
+                dir.display(),
+                view.assignment_id
+            ));
+        }
+        for other in loaded.folded.assignments.values() {
+            if other.assignment_id == view.assignment_id {
+                continue;
+            }
+            let Some(build) = &other.facts.build_output else {
+                continue;
+            };
+            for path in build.paths() {
+                if !path_within(path, declared) && !path_within(declared, path) {
+                    continue;
+                }
+                // Abandoned or released sharers hold no claim on the tree;
+                // blocking deletion on them forever helped nobody, since
+                // their own bound might be the smaller one.
+                let releasable = (matches!(other.state, State::Finished | State::Closed)
+                    && other.harvested()
+                    || matches!(other.state, State::Abandoned | State::Released))
+                    && other.facts.retention != Retention::Pinned
+                    && !other.build_output_kept.iter().any(|d| d.path == path);
+                if !releasable {
+                    problems.push(format!(
+                        "{} also declares {path} and is {}, so this tree isn't {}'s to delete",
+                        other.assignment_id, other.state, view.assignment_id
+                    ));
+                }
+            }
+        }
+        problems
+    }
+
     /// What a plan would do with one build tree, shared by planning and
     /// by execution's recheck just before removal so the two can't drift.
     ///
@@ -4993,7 +5072,6 @@ impl AssignmentStore {
         let work_root = self.work_root();
         let root = work_root.canonicalize().unwrap_or(work_root);
         let dir = root.join(declared);
-        let walk = walk_build_directory(&root, declared, seen, budget);
         let mut problems = Vec::new();
         problems.extend(Self::backfill_hold_problem(view));
         if !matches!(view.state, State::Finished | State::Closed) {
@@ -5007,13 +5085,37 @@ impl AssignmentStore {
                 "no accepted finish collected the declared outputs, and harvest evidence alone doesn't prove collection".into(),
             );
         }
+        // Whether a tree is there takes one stat, and a path the door would
+        // never have accepted is judged by the walk, which refuses it
+        // before it reads anything.
+        let lexical_ok = lexical_path_problem("build directory", declared, false).is_none();
+        let present = !lexical_ok
+            || !fs::symlink_metadata(&dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
         let already = view.build_output_removed.iter().any(|d| d.path == declared);
-        if already && walk.measurement.present {
+        if already && present {
             problems.push(
                 "already recycled, so a directory there now is new data this assignment doesn't own"
                     .into(),
             );
         }
+        // What keeps a tree whatever its contents say doesn't need a walk,
+        // and the walk is the section's to spend: it would take the
+        // neighbours' room for an answer it can't change. An explicit keep
+        // is walked, because recording its cost is what keeping it is for,
+        // and so is any tree nothing has yet decided to keep.
+        let removal_blockers =
+            (!keep && present).then(|| self.build_removal_blockers(loaded, view, declared, &dir));
+        let skip_walk = lexical_ok
+            && present
+            && (!problems.is_empty()
+                || removal_blockers
+                    .as_ref()
+                    .is_some_and(|blockers| !blockers.is_empty()));
+        let walk = if skip_walk {
+            BuildWalk::unwalked(declared)
+        } else {
+            walk_build_directory(&root, declared, seen, budget)
+        };
         problems.extend(walk.problems.iter().cloned());
         if !walk.measurement.present {
             let (action, reasons) = if problems.is_empty() {
@@ -5071,55 +5173,12 @@ impl AssignmentStore {
                 measurement: walk.measurement,
             };
         }
-        if view.facts.retention == Retention::Pinned {
-            problems.push(
-                "pinned: quarantined with its holder alarmed, never salvaged or deleted".into(),
-            );
-        }
-        if !view
-            .prepared_build_directories
-            .iter()
-            .any(|p| p == declared)
-        {
-            problems.push(format!(
-                "{} wasn't recorded as prepared by this store at dispatch or reopening; a tree that already held bytes was bound and never claimed, and a marker planted afterwards from committed config values isn't ownership, so shared or unsure data is kept",
-                dir.display()
-            ));
-        }
-        if !has_own_build_marker(&dir, &loaded.config, &view.assignment_id, declared) {
-            problems.push(format!(
-                "{} has no marker for this store's {}/{declared}; a tree that already held bytes at dispatch was bound and never claimed, and shared or unsure data is kept",
-                dir.display(),
-                view.assignment_id
-            ));
-        }
-        for other in loaded.folded.assignments.values() {
-            if other.assignment_id == view.assignment_id {
-                continue;
-            }
-            let Some(build) = &other.facts.build_output else {
-                continue;
-            };
-            for path in build.paths() {
-                if !path_within(path, declared) && !path_within(declared, path) {
-                    continue;
-                }
-                // Abandoned or released sharers hold no claim on the tree;
-                // blocking deletion on them forever helped nobody, since
-                // their own bound might be the smaller one.
-                let releasable = (matches!(other.state, State::Finished | State::Closed)
-                    && other.harvested()
-                    || matches!(other.state, State::Abandoned | State::Released))
-                    && other.facts.retention != Retention::Pinned
-                    && !other.build_output_kept.iter().any(|d| d.path == path);
-                if !releasable {
-                    problems.push(format!(
-                        "{} also declares {path} and is {}, so this tree isn't {}'s to delete",
-                        other.assignment_id, other.state, view.assignment_id
-                    ));
-                }
-            }
-        }
+        // Whether the tree is there is the walk's own answer when it ran, so
+        // a tree that appeared after the first stat gets judged here.
+        problems.extend(
+            removal_blockers
+                .unwrap_or_else(|| self.build_removal_blockers(loaded, view, declared, &dir)),
+        );
         problems.extend(walk.uncoverable.iter().cloned());
         if walk.digest.is_none() && walk.problems.is_empty() {
             problems.push(format!(
@@ -5158,7 +5217,7 @@ impl AssignmentStore {
     fn plan(&self, loaded: &Loaded, view: &AssignmentView, keep_build: bool) -> RecyclePlan {
         // One budget for the whole plan, spent by every allocation and
         // build tree it reads, in declared order.
-        let mut budget = WalkBudget::new(self.walk_limits);
+        let mut budget = WalkBudget::new(self.walk_limits, SectionKind::Recycle);
         let mut entries = Vec::new();
         for allocation in &view.facts.allocations {
             // Keeping build output recycles the allocations beside it, so
@@ -5420,7 +5479,7 @@ impl AssignmentStore {
         // what the plan read, so a fresh budget of the same size can't run
         // out on a tree the plan covered. It is its own section's budget,
         // not what the plan had left.
-        let mut recheck = WalkBudget::new(self.walk_limits);
+        let mut recheck = WalkBudget::new(self.walk_limits, SectionKind::Recycle);
         let mut removed = Vec::new();
         let mut kept = Vec::new();
         for entry in &plan.entries {
