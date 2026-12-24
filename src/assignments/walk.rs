@@ -51,9 +51,12 @@
 //!   it holds, so a tree already over the limit doesn't enumerate the
 //!   fragments of its remaining files, and a file that is itself over what
 //!   is left stops being named inside the file, at the first extent past it.
-//!   What the naming still costs is syscalls, not budget: a tree names at most
-//!   the limit's worth of extents, a filesystem block apiece at the least,
-//!   before it is refused, and the budget doesn't charge for that.
+//!   What the naming still costs is syscalls, not budget. Within a file every
+//!   extent but the last is a whole number of filesystem blocks (`SEEK_DATA`
+//!   and `SEEK_HOLE` answer block by block, and the last one stops at the end
+//!   of the file), and the entry budget bounds how many files a tree has, so
+//!   one tree's naming is bounded before it is refused; the budget doesn't
+//!   charge for it.
 //! - A tree that is skipped costs nothing. The recycle plan doesn't walk an
 //!   allocation or a build tree it is keeping whatever its contents say (the
 //!   assignment isn't finished, it is pinned, its marker is missing, another
@@ -94,7 +97,9 @@
 //! - **Changed**: a build tree's first listing finished with room left for a
 //!   second of the same size, and the second ran out anyway, so the tree grew
 //!   between the two passes. The earlier trees spent nothing it needed; it
-//!   isn't covered while it keeps changing.
+//!   isn't covered while it keeps changing, and once it holds still a later
+//!   plan decides it on its settled size, which can be bigger than a section
+//!   holds twice.
 //!
 //! Content is different, because the tree's total is known before it is
 //! charged: it is either bigger than the whole content budget or it fits a
@@ -264,7 +269,7 @@ impl fmt::Display for WalkRefusal {
                 ..
             } => write!(
                 f,
-                "it changed while it was being listed (the first listing finished with room left for a second of the same size, and the second ran out), so no plan covers it while it keeps changing and the trees before it spent nothing it needed; a later plan covers it once it holds still, and the trees after it that need a walk wait for that plan too"
+                "it changed while it was being listed (the first listing finished with room left for a second of the same size, and the second ran out), so no plan covers it while it keeps changing and the trees before it spent nothing it needed; once it holds still a later plan decides it on its settled size, which may be bigger than the whole entry budget and then stays kept, and the trees after it that need a walk wait for that plan too"
             ),
             Self::Entries {
                 limit,
@@ -682,7 +687,12 @@ mod tests {
             changed.contains("it changed while it was being listed")
                 && changed.contains("the trees before it spent nothing it needed")
                 && !changed.contains("the trees before it had spent")
-                && !changed.contains("no recycle will cover it"),
+                && !changed.contains("no recycle will cover it")
+                // It promises no coverage: a tree that grew past half a
+                // section and then stopped settles as oversized, so the
+                // words say a later plan decides it, not that one covers it.
+                && changed.contains("decides it on its settled size")
+                && !changed.contains("covers it once it holds still"),
             "{changed}"
         );
         let content = WalkRefusal::Content {

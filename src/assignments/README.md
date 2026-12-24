@@ -173,9 +173,9 @@ trees behind it their turn, except for the work it really did:
   content limit, since the tree is refused whatever the rest holds: at the
   first extent that passes it, inside a file as well as between files. The
   naming is still work the budget doesn't charge (a syscall or two an extent),
-  so it is bounded for one tree, which names at most the limit's worth of
-  extents, a filesystem block apiece at the least, and not for a section of
-  many fragmented trees.
+  so it is bounded for one tree (within a file every extent but the last is
+  whole filesystem blocks, and the entry budget bounds how many files a tree
+  has) and not for a section of many fragmented trees.
 - A tree the plan keeps whatever its contents say (the assignment isn't
   finished, it's pinned, its marker is missing or isn't its own, another
   dispatch still holds it) isn't walked, allocation or build tree alike,
@@ -223,7 +223,10 @@ four states, and it never claims more:
 - **Changed**: a build tree's first listing finished with room left for a
   second of the same size, and the second ran out anyway, so the tree grew
   while it was being listed. The trees before it spent nothing it needed, and
-  the words say so, and that it isn't covered while it keeps changing.
+  the words say so, and that it isn't covered while it keeps changing. Once
+  it holds still a later plan decides it on its settled size, which can be
+  bigger than a section holds twice, and then it stays kept like any
+  oversized tree.
 - **Unknown**: the tree began after earlier trees had spent part of the section
   and the walk stopped before learning its size. The plan says the budget ran
   out there, that it can't tell whether the tree fits alone, and that it isn't

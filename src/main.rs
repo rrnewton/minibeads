@@ -821,7 +821,7 @@ enum Commands {
     /// supported downgrade path.
     Assignment {
         #[command(subcommand)]
-        command: AssignmentCommands,
+        command: Box<AssignmentCommands>,
     },
 }
 
@@ -5683,7 +5683,7 @@ fn run() -> Result<()> {
             // also skips the command log, so opting in and rolling back leaves
             // no assignment trace in core files.
             let beads_dir = resolve_beads_dir(mb_beads_dir, db)?;
-            run_assignment_command(&beads_dir, command, json)
+            run_assignment_command(&beads_dir, *command, json)
         }
 
         Commands::MbMigrate {

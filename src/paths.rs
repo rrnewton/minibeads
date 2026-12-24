@@ -3,6 +3,18 @@
 use anyhow::{Context, Result};
 use std::path::Path;
 
+/// The directory a file lives in. A bare filename lives in the working
+/// directory: `Path::parent` answers `Some("")` for `name`, which is not a
+/// directory anything can open, so it reads as `.`. Git gives the merge driver
+/// exactly such names (`%A` is a temporary file in the working tree).
+pub(crate) fn parent_dir(path: &Path) -> Result<&Path> {
+    match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Ok(Path::new(".")),
+        Some(parent) => Ok(parent),
+        None => anyhow::bail!("{} has no parent directory", path.display()),
+    }
+}
+
 /// A single portable filename component, borrowed from an issue ID or prefix.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct IssueId<'a>(&'a str);
@@ -72,4 +84,31 @@ pub(crate) fn ensure_contained(root: &Path, path: &Path) -> Result<()> {
         path.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bare_filename_lives_in_the_working_directory() {
+        for (path, expected) in [
+            ("name", "."),
+            (".merge_file_a1", "."),
+            ("./name", "."),
+            ("dir/name", "dir"),
+            ("/name", "/"),
+            ("/a/b/name", "/a/b"),
+        ] {
+            assert_eq!(parent_dir(Path::new(path)).unwrap(), Path::new(expected));
+        }
+    }
+
+    #[test]
+    fn a_path_with_no_directory_to_name_is_refused() {
+        for path in ["/", ""] {
+            let error = parent_dir(Path::new(path)).unwrap_err().to_string();
+            assert!(error.contains("no parent directory"), "{path:?}: {error}");
+        }
+    }
 }
