@@ -4,7 +4,7 @@
 //! and atomically replace each destination. Readers taking Lock see one result;
 //! a failed operation or the next lock holder rolls an incomplete commit back.
 
-use crate::paths::ensure_contained;
+use crate::paths::{ensure_contained, parent_dir};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -24,7 +24,7 @@ fn atomic_write_with_mtime(
     content: &[u8],
     modified: Option<SystemTime>,
 ) -> Result<()> {
-    let parent = path.parent().context("File has no parent directory")?;
+    let parent = parent_dir(path)?;
     fs::create_dir_all(parent)?;
     let mut file = tempfile::Builder::new()
         .prefix(".mb-write-")
@@ -43,6 +43,10 @@ fn atomic_write_with_mtime(
     file.as_file().sync_all()?;
     file.persist(path)
         .with_context(|| format!("Failed to replace {}", path.display()))?;
+    // Sync the directory too, or a crash can lose the rename itself and a
+    // claim that was final when we said so wasn't.
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
 

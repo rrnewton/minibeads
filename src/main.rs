@@ -1,3 +1,12 @@
+// First, so its print macros are in scope for every module below. They keep a
+// closed pipe (`mb list | head -1`) from panicking the process.
+#[macro_use]
+mod output;
+
+// The binary compiles the modules itself rather than linking the library,
+// so library-only public items look dead from here.
+#[allow(dead_code, unused_imports)]
+mod assignments;
 mod code_patch;
 mod diff3;
 mod format;
@@ -806,6 +815,19 @@ enum Commands {
         #[arg(long = "closed-issue-start")]
         closed_issue_start: Option<u32>,
     },
+
+    /// Typed operational assignments, opt-in per store (minibeads-specific).
+    ///
+    /// Nothing exists until `mb assignment init --partition NAME` runs, and
+    /// ordinary issue commands never read or mention this state. Assignment
+    /// records may point at a human issue; issues never point back, and disk
+    /// declarations are optional facts on individual dispatches. Deleting
+    /// `assignments/` rolls the prototype back for its authors, which isn't a
+    /// supported downgrade path.
+    Assignment {
+        #[command(subcommand)]
+        command: Box<AssignmentCommands>,
+    },
 }
 
 impl Commands {
@@ -856,6 +878,7 @@ impl Commands {
                 | GithubCommands::Sync { dry_run, .. } => *dry_run,
                 GithubCommands::StressTest { .. } => false,
             },
+            Self::Assignment { command } => command.is_read_only(),
             Self::Init { .. }
             | Self::Create { .. }
             | Self::Update { .. }
@@ -1159,6 +1182,2465 @@ enum GithubCommands {
         #[arg(long)]
         verbose: bool,
     },
+}
+
+/// Actor identity for assignment mutations. Environment variables
+/// `MB_ASSIGNMENT_REGISTRY`, `MB_ASSIGNMENT_LANE`,
+/// `MB_ASSIGNMENT_GENERATION_DIGEST`, and `MB_ASSIGNMENT_DISPLAY_NAME` supply
+/// defaults, so a lane sets them once instead of repeating flags.
+#[derive(clap::Args)]
+struct AssignmentActorArgs {
+    /// Registry the actor belongs to (or MB_ASSIGNMENT_REGISTRY)
+    #[arg(long)]
+    registry: Option<String>,
+    /// Stable lane the work sits in (or MB_ASSIGNMENT_LANE). One active
+    /// assignment per lane is the default, so this isn't a display name.
+    #[arg(long)]
+    lane: Option<String>,
+    /// Digest identifying one agent generation (or
+    /// MB_ASSIGNMENT_GENERATION_DIGEST). Never a raw token or session id.
+    #[arg(long)]
+    generation_digest: Option<String>,
+    /// Name for people only (or MB_ASSIGNMENT_DISPLAY_NAME)
+    #[arg(long)]
+    display_name: Option<String>,
+}
+
+/// The identity every assignment mutation carries.
+#[derive(clap::Args)]
+struct AssignmentMutationArgs {
+    /// Operation id. A retry reuses it and gets the original result; a
+    /// different payload under it is refused as a spent operation.
+    #[arg(long, required = true)]
+    op: String,
+    /// Clock reading as RFC 3339, for example 2026-12-23T12:00:00Z.
+    /// Defaults to now. It's for people and leases; the fold never orders by it.
+    /// It must sit within five minutes of this machine's clock, because lease
+    /// expiry and the counters read it; a fixture or drill that models time
+    /// on purpose sets MB_ASSIGNMENT_INJECTED_CLOCK=1.
+    #[arg(long)]
+    at: Option<String>,
+    /// Claim generation the caller holds, the number `claim` handed out (it
+    /// prints generation=N). A stale value refuses as stale-generation
+    /// instead of letting a superseded session move the assignment. Each
+    /// verb's own help says whether the flag is required there; this default
+    /// text is only what a verb with no override shows.
+    #[arg(long = "claim-generation")]
+    claim_generation: Option<u64>,
+    #[command(flatten)]
+    actor: AssignmentActorArgs,
+}
+
+// `--claim-generation` is one field shared by every mutating verb, but the
+// verbs disagree about it: a holder verb refuses without it, a coordinator
+// verb takes it as an optional fence, and `claim` hands the number out. The
+// shared clap field can't carry three descriptions, so each verb overrides
+// the help text with the one that matches what its door does. The fields
+// stay optional on purpose: a missing generation is a typed refusal the
+// store words and records, not a usage error that exits 2 before it runs.
+
+/// A verb only the claim's holder may use: the generation is required.
+fn generation_help_holder(arg: clap::Arg) -> clap::Arg {
+    arg.help(
+        "Required: the claim generation you hold, the number `claim` handed out (it prints generation=N). Without it the verb refuses as missing-claim-generation, and a stale value refuses as stale-generation",
+    )
+}
+
+/// `report`: the holder verbs' rule, plus what a finish does when it's missing.
+fn generation_help_report(arg: clap::Arg) -> clap::Arg {
+    arg.help(
+        "Required: the claim generation you hold, the number `claim` handed out (it prints generation=N). Without it a finish is refused (exit 75) and the refusal stays in history, and blocked and waiting refuse as missing-claim-generation; a stale value refuses as stale-generation",
+    )
+}
+
+/// A record both the holder and a coordinator may add to.
+fn generation_help_holder_or_coordinator(arg: clap::Arg) -> clap::Arg {
+    arg.help(
+        "Required from the holder: the claim generation you hold, the number `claim` handed out, or the verb refuses as missing-claim-generation. A coordinator may omit it, or pass it as a fence that refuses as stale-generation if the assignment moved",
+    )
+}
+
+/// A coordinator-only verb: the generation is an optional fence.
+fn generation_help_coordinator(arg: clap::Arg) -> clap::Arg {
+    arg.help(
+        "Optional fence for a coordinator: the claim generation you last read. The verb refuses as stale-generation if the assignment has moved since; omitting it skips the check",
+    )
+}
+
+/// `state`: holder steps need the generation, `--to released` is a coordinator's.
+fn generation_help_state(arg: clap::Arg) -> clap::Arg {
+    arg.help(
+        "Required for every target but released: the claim generation you hold, the number `claim` handed out, or the verb refuses as missing-claim-generation. `--to released` is a coordinator's, where it is an optional fence that refuses as stale-generation",
+    )
+}
+
+/// `claim`: the generation it's about to hand out, as a fence.
+fn generation_help_claim(arg: clap::Arg) -> clap::Arg {
+    arg.help(
+        "Optional fence: the generation this claim will hand out (1 for a first claim). It refuses as stale-claim if the assignment moved since you read it; omit it to take whichever comes next",
+    )
+}
+
+/// `takeover` never reads the flag; its fence is `--expected-generation`.
+fn generation_help_unread(arg: clap::Arg) -> clap::Arg {
+    arg.help("Not read by this verb: the fence is --expected-generation")
+}
+
+/// `create`: only a non-coordinator attaching a child to a parent it holds.
+fn generation_help_create(arg: clap::Arg) -> clap::Arg {
+    arg.help(
+        "Read only when --parent names a parent assignment you hold, and then required: the parent's claim generation, as for any holder verb (refuses as missing-claim-generation). A coordinator, or a create with no parent, ignores it",
+    )
+}
+
+/// `outbox queue`: the intent carries the flag to its replay.
+fn generation_help_outbox(arg: clap::Arg) -> clap::Arg {
+    arg.help(
+        "The claim generation the queued intent carries to its replay, with the same rule as the verb it queues: required for a holder's intent, an optional fence for a coordinator's",
+    )
+}
+
+/// The identity an observation carries. It holds no claim, so there's no
+/// generation to fence; the actor and the source are the provenance.
+#[derive(clap::Args)]
+struct AssignmentObservationArgs {
+    /// Operation id. A retry reuses it and gets the original record; a
+    /// different payload under it is refused as a spent operation.
+    #[arg(long, required = true)]
+    op: String,
+    /// Recording clock as RFC 3339 (defaults to now). A capacity sample's
+    /// instant is this clock; there's no second field claiming another. Held
+    /// within five minutes of this machine's clock unless
+    /// MB_ASSIGNMENT_INJECTED_CLOCK=1; --occurred-at is how an earlier
+    /// moment is recorded.
+    #[arg(long)]
+    at: Option<String>,
+    /// Earlier observation of the same kind this one corrects. The mistake
+    /// stays in the log; counters read the correction.
+    #[arg(long)]
+    supersedes: Option<assignments::ObservationId>,
+    #[command(flatten)]
+    actor: AssignmentActorArgs,
+}
+
+/// The dispatch facts a creation carries, shared by an ordinary dispatch
+/// and a backfill. A backfill needs the same task pointer, writable set, and
+/// disk declarations the work would have had, and a second copy of these
+/// flags would drift from the first one the next time a fact was added.
+#[derive(clap::Args)]
+struct AssignmentDispatchArgs {
+    /// Assignment id (defaults to one derived from --op, so retries match)
+    id: Option<assignments::AssignmentId>,
+    /// Human issue this assignment points at (optional; the issue never points back)
+    #[arg(long)]
+    task_ref: Option<String>,
+    /// Role of the session doing the work
+    #[arg(long, default_value = "worker")]
+    role: String,
+    /// One-line summary for people
+    #[arg(long, default_value = "")]
+    summary: String,
+    /// Parent assignment, for direct-report guards
+    #[arg(long)]
+    parent: Option<assignments::AssignmentId>,
+    /// Owning partition (defaults to this store's; another one is refused by name)
+    #[arg(long)]
+    partition: Option<String>,
+    /// pinned or ephemeral
+    #[arg(long, default_value = "ephemeral")]
+    retention: assignments::Retention,
+    /// A standing assignment (separate from retention)
+    #[arg(long)]
+    standing: bool,
+    /// Deliverable this assignment owns (repeatable)
+    #[arg(long = "deliverable")]
+    deliverables: Vec<assignments::DeliverableId>,
+    /// Previous assignment whose deliverable this revives. This is the only
+    /// continuity route; fresh disposable sessions are the default.
+    #[arg(long)]
+    revival_of: Option<assignments::AssignmentId>,
+    /// Deliverable continued by a revival (repeatable; needs --revival-of)
+    #[arg(long = "continued-deliverable")]
+    continued: Vec<assignments::DeliverableId>,
+    /// Writable path prefix (repeatable). Build output alone is also a complete disk declaration.
+    #[arg(long)]
+    writable: Vec<String>,
+    /// Byte bound over the writable set
+    #[arg(long)]
+    byte_bound: Option<u64>,
+    /// When the allocation lease ends (RFC 3339)
+    #[arg(long)]
+    allocation_lease_until: Option<String>,
+    /// When the writable-set lease ends (RFC 3339)
+    #[arg(long)]
+    writable_lease_until: Option<String>,
+    /// Build-output directory (repeatable), relative to the worktree
+    /// root, which is the beads directory's parent. The check walks it
+    /// itself; its files don't belong in the listed outputs.
+    #[arg(long = "build-dir")]
+    build_dirs: Vec<String>,
+    /// Shared bound over every build directory, in allocated bytes.
+    /// Required with --build-dir: naming a build tree without bounding
+    /// it would record the bytes that matter and let them grow anyway.
+    #[arg(long)]
+    build_byte_bound: Option<u64>,
+    /// Scratch allocation id (repeatable). The prototype creates it under
+    /// the configured scratch root, with a marker recycling later checks.
+    #[arg(long)]
+    allocation: Vec<assignments::AllocationId>,
+    /// Assignment that must close first (repeatable)
+    #[arg(long = "dep")]
+    dependencies: Vec<assignments::AssignmentId>,
+}
+
+#[derive(Subcommand)]
+enum AssignmentCommands {
+    /// Opt this store into assignments. Works on a store that already has
+    /// human issues and doesn't touch them.
+    ///
+    /// Running it again adds config the store still lacks, so a team can
+    /// declare a scratch root or a coordinator lane later without rebuilding
+    /// the store, and the receipt names what it added. Config that
+    /// contradicts what's stored (another partition or another scratch
+    /// root) refuses by name and writes nothing. Omitted flags keep what's
+    /// configured, so an identical re-init writes nothing. With --json the
+    /// config stays flat and the receipt rides beside it as `created` and
+    /// `added`.
+    ///
+    /// Example: mb assignment init --partition team-a --scratch-root ~/agent_scratch/allocations --coordinator-lane reg/coord
+    Init {
+        /// The one partition that owns dispatch in this store (required)
+        #[arg(long, required = true)]
+        partition: String,
+        /// Where this prototype creates its own scratch allocations. Without
+        /// it, allocations are declarations only and recycling refuses them.
+        /// A relative path stays relative in the config and resolves against
+        /// the beads directory, so `assignments/scratch` is safe to commit in
+        /// a repository store; an absolute path means itself.
+        #[arg(long)]
+        scratch_root: Option<PathBuf>,
+        /// Coordinator lane, as REGISTRY/LANE (repeatable). It may hold
+        /// several active assignments, and it's the lane that backfills,
+        /// closes, abandons, reopens, edits dependencies, amends writable sets,
+        /// and recycles. Declared
+        /// here, never guessed from a name.
+        #[arg(long = "coordinator-lane")]
+        coordinator_lanes: Vec<String>,
+        /// Standing lane allowed several active assignments, as REGISTRY/LANE
+        #[arg(long = "standing-lane")]
+        standing_lanes: Vec<String>,
+        /// Operation id recorded when the config is first created (optional;
+        /// a later merge keeps the original creation facts)
+        #[arg(long)]
+        op: Option<String>,
+        /// Clock reading (RFC 3339; defaults to now). Held within five minutes
+        /// of this machine's clock unless MB_ASSIGNMENT_INJECTED_CLOCK=1.
+        #[arg(long)]
+        at: Option<String>,
+    },
+    /// Dispatch one assignment. Disk fields are optional: an assignment
+    /// without a writable set or allocation is complete.
+    ///
+    /// A build tree is declared separately from source prefixes, because
+    /// nobody lists its files as outputs: --build-dir names one (repeatable,
+    /// relative to the worktree root) and --build-byte-bound bounds them
+    /// together. A missing or empty tree gets this store's marker and can
+    /// recycle later; a tree that already holds bytes is bound only, since
+    /// naming a shared cache shouldn't make it deletable.
+    ///
+    /// Example: mb assignment create fix-parser --op op-1 --task-ref agent-utils-3402 --role worker --writable ext/minibeads/src --build-dir ext/minibeads/target --build-byte-bound 4294967296 --allocation scratch-fix --dep earlier
+    #[command(mut_arg("claim_generation", generation_help_create))]
+    Create {
+        #[command(flatten)]
+        dispatch: AssignmentDispatchArgs,
+        /// Dispatch facts as JSON instead of flags, for example
+        /// '{"role":"worker","summary":"..."}'. Partition defaults to this
+        /// store's. Topic, successor, reuse, and donation keys are refused by name,
+        /// and so is backfill provenance: that has its own named verb.
+        #[arg(long)]
+        facts_json: Option<String>,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+    /// Backfill work core created before the journal knew it, as the
+    /// coordinator and with evidence.
+    ///
+    /// The record says what it is. Its facts carry the provenance, who
+    /// backfilled it, where they learned it, the registry, lane, and
+    /// generation they assert, and the evidence pointers behind that, so a
+    /// reader never mistakes it for work the journal watched. Nobody claims
+    /// anything here, since a claim by whoever does the paperwork would name
+    /// the wrong holder. The assignment starts queued and held from
+    /// automation: it isn't ready work, no finish is accepted over it, and
+    /// recycling and pruning keep their hands off until the subject's
+    /// verified claim or a person's decision. An archived subject can't be
+    /// claimed at all while the hold stands, so backfilling a stopped lane
+    /// can't make it finished.
+    ///
+    /// --asserted-state names the core record, listed or archived, rather
+    /// than a journal state. A listed lane may be working or blocked and an
+    /// archived one doesn't say whether its work finished, so the journal
+    /// state stays queued until somebody the hold allows moves it. The other
+    /// flags are the dispatch facts the work would have had, disk included;
+    /// a build tree that already holds bytes is bound and never claimed, the
+    /// same as at dispatch.
+    ///
+    /// Example: mb assignment backfill core-worker --op bf-1 --subject-registry reg --subject-lane w1 --subject-generation-digest sha256:abc --asserted-state listed --source agentctl-list --evidence-ref rosters/2026-12-23.json --summary 'fix the parser' --writable src
+    Backfill {
+        #[command(flatten)]
+        dispatch: AssignmentDispatchArgs,
+        /// Registry the subject belongs to (required; there's no default,
+        /// because the coordinator's own registry isn't necessarily the
+        /// subject's)
+        #[arg(long, required = true)]
+        subject_registry: String,
+        /// Lane the core record names (required)
+        #[arg(long, required = true)]
+        subject_lane: String,
+        /// Digest identifying that one generation of the lane (required).
+        /// Never a raw token or session id. A verified claim has to match
+        /// it, which is what tells the subject from the next session under
+        /// the same lane name.
+        #[arg(long, required = true)]
+        subject_generation_digest: String,
+        /// listed or archived: what state the core record was in (required)
+        #[arg(long, required = true)]
+        asserted_state: assignments::AssertedSubjectState,
+        /// Where you learned what you're asserting, for example
+        /// agentctl-list, an archived record, or a named roster command
+        /// (required)
+        #[arg(long, required = true)]
+        source: String,
+        /// Portable pointer to what you read (repeatable, at least one): a
+        /// path relative to the repository or store, a URL, or a stable id.
+        /// An absolute local path refuses, the same as every other reference.
+        #[arg(long = "evidence-ref", required = true)]
+        evidence_refs: Vec<String>,
+        /// Operation id. A retry reuses it and gets the original assignment;
+        /// a different payload under it is refused as a spent operation.
+        #[arg(long, required = true)]
+        op: String,
+        /// Clock reading as RFC 3339 (defaults to now). It's for people; the
+        /// fold never orders by it, and it doesn't claim the work started now.
+        /// Held within five minutes of this machine's clock unless
+        /// MB_ASSIGNMENT_INJECTED_CLOCK=1.
+        #[arg(long)]
+        at: Option<String>,
+        #[command(flatten)]
+        actor: AssignmentActorArgs,
+    },
+    /// Decide, as the coordinator, that a backfilled record is accurate.
+    ///
+    /// Lifting the automation hold is all a decision does. The state doesn't
+    /// move, an archived lane doesn't become finished, and no output counts
+    /// as collected, so the ordinary claim, finish, close, and recycling
+    /// bars still have to pass on their own facts afterwards. It's the
+    /// salvage route for work whose subject can't claim it, and it may land
+    /// in any state, including after an older binary finished the work for
+    /// the wrong lane.
+    ///
+    /// Example: mb assignment backfill-decision core-worker --op bf-2 --reason 'the handoff and the slot audit agree' --evidence-ref handoffs/core-worker.md
+    #[command(mut_arg("claim_generation", generation_help_coordinator))]
+    BackfillDecision {
+        id: assignments::AssignmentId,
+        /// What settled it (required). Later readers get a judgment they can
+        /// weigh rather than a flag somebody flipped.
+        #[arg(long, required = true)]
+        reason: String,
+        /// Portable pointer to what you read (repeatable, at least one)
+        #[arg(long = "evidence-ref", required = true)]
+        evidence_refs: Vec<String>,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+    /// List assignments. Human issues appear only as task_ref pointers.
+    List,
+    /// Show one assignment, optionally with its journal.
+    Show {
+        id: assignments::AssignmentId,
+        /// Include admitted events in sequence order
+        #[arg(long)]
+        events: bool,
+    },
+    /// Assignments ready to claim: queued, unclaimed, every blocker closed.
+    /// Readiness is derived at query time, finished isn't closed, and held
+    /// backfilled work isn't a pool a dispatcher can hand to anybody.
+    Ready,
+    /// Claim an unclaimed assignment (queued work moves to working). The claim
+    /// is final inside the partition once the write lands; another machine
+    /// sees it after a git push.
+    ///
+    /// The claim hands out the next claim generation (1 for a first claim),
+    /// and every later holder verb carries it as --claim-generation. Passing
+    /// it here too is allowed and fences the claim: it refuses as stale if
+    /// the claim wouldn't hand out that generation, because the assignment
+    /// moved since you read it.
+    ///
+    /// Example: mb assignment claim fix-parser --op op-2 --lease-seconds 14400
+    /// Example: mb assignment claim fix-parser --op op-2 --claim-generation 1
+    #[command(mut_arg("claim_generation", generation_help_claim))]
+    Claim {
+        id: assignments::AssignmentId,
+        /// Lease length in seconds. Expiry makes the claim contestable, not free.
+        #[arg(long, default_value_t = 14_400)]
+        lease_seconds: u64,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+    /// Extend your own claim at its current generation.
+    #[command(mut_arg("claim_generation", generation_help_holder))]
+    Renew {
+        id: assignments::AssignmentId,
+        #[arg(long, default_value_t = 14_400)]
+        lease_seconds: u64,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+    /// Release your own claim. Working, waiting, or blocked work returns to
+    /// queued; the claim generation stays up as a fence. This isn't
+    /// `state --to released`, which is a coordinator's and ends the work.
+    #[command(mut_arg("claim_generation", generation_help_holder))]
+    Release {
+        id: assignments::AssignmentId,
+        #[arg(long, default_value = "")]
+        reason: String,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+    /// Take over an expired claim at the generation you expect.
+    #[command(mut_arg("claim_generation", generation_help_unread))]
+    Takeover {
+        id: assignments::AssignmentId,
+        /// Generation the expired claim is at (required)
+        #[arg(long, required = true)]
+        expected_generation: u64,
+        #[arg(long, default_value_t = 14_400)]
+        lease_seconds: u64,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+    /// Settle competing claims a merge brought in, as the coordinator.
+    ///
+    /// Two machines claiming from divergent lineages merge into claims
+    /// competing for one generation, and neither takes hold: the assignment
+    /// stays at its pre-merge state, its later events stay quarantined, and
+    /// no holder or coordinator mutation moves it until this verb records a
+    /// choice. Resolutions that disagree keep the freeze too, until one
+    /// resolution saw them both. The chosen lineage then replays, growing
+    /// records from either side stay, and every token from before the merge
+    /// is fenced at a fresh generation.
+    /// `mb assignment conflicts` names the contenders and their operations.
+    ///
+    /// Example: mb assignment resolve-merge fix-parser --winner-op op-2 --op op-9 --reason 'w2 kept the work'
+    #[command(mut_arg("claim_generation", generation_help_coordinator))]
+    ResolveMerge {
+        id: assignments::AssignmentId,
+        /// Operation id of the claim that keeps the assignment (required)
+        #[arg(long, required = true)]
+        winner_op: String,
+        /// Fresh lease for whoever holds the assignment after the replay
+        #[arg(long, default_value_t = 14_400)]
+        lease_seconds: u64,
+        #[arg(long, default_value = "")]
+        reason: String,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+    /// Dependency edges between assignments, admitted under the store lock.
+    Dep {
+        #[command(subcommand)]
+        command: AssignmentDepCommands,
+    },
+    /// Add evidence. Evidence only grows; corrections supersede by pointer.
+    #[command(mut_arg("claim_generation", generation_help_holder_or_coordinator))]
+    Evidence {
+        id: assignments::AssignmentId,
+        /// Evidence id (defaults to one derived from --op)
+        #[arg(long)]
+        evidence_id: Option<assignments::EvidenceId>,
+        /// What this evidence is, for example harvest, gate, or handoff
+        #[arg(long, default_value = "note")]
+        kind: String,
+        /// Pointer to the evidence: a path relative to the repository or the store, a URL, or a stable id. An absolute local path is refused, since references travel between checkouts
+        #[arg(long = "ref", default_value = "")]
+        reference: String,
+        #[arg(long, default_value = "")]
+        text: String,
+        /// Evidence this correction supersedes
+        #[arg(long)]
+        supersedes: Option<assignments::EvidenceId>,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+    /// Record a deliverable under a stable id, never a commit SHA.
+    #[command(mut_arg("claim_generation", generation_help_holder_or_coordinator))]
+    Deliverable {
+        id: assignments::AssignmentId,
+        #[arg(long, required = true)]
+        deliverable: assignments::DeliverableId,
+        #[arg(long, default_value = "")]
+        kind: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        /// First head, for example a commit or a branch; an absolute local path is refused
+        #[arg(long)]
+        head: Option<String>,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+    /// Append a head to a deliverable as work moves.
+    #[command(mut_arg("claim_generation", generation_help_holder_or_coordinator))]
+    DeliverableHead {
+        id: assignments::AssignmentId,
+        #[arg(long, required = true)]
+        deliverable: assignments::DeliverableId,
+        #[arg(long, required = true)]
+        head: String,
+        #[arg(long, default_value = "")]
+        note: String,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+    /// Link mail that lives in an inbox. Minibeads doesn't carry mail itself,
+    /// so recovery replays intents without resending a linked message.
+    #[command(mut_arg("claim_generation", generation_help_holder_or_coordinator))]
+    LinkMessage {
+        id: assignments::AssignmentId,
+        #[arg(long, required = true)]
+        inbox: String,
+        #[arg(long, required = true)]
+        message: String,
+        /// brief, blocker-answer, revocation, or report
+        #[arg(long, required = true)]
+        purpose: assignments::MessagePurpose,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+    /// Move the holder's work through a live state (working, ready-review,
+    /// ready-gate, landing), or let a coordinator set `--to released`.
+    ///
+    /// `released` is terminal and coordinator-only: the work stops there and
+    /// `close` settles it. It isn't the `release` verb, which gives back
+    /// your own claim and returns the work to queued. Finishing, blocking,
+    /// waiting, closing, abandoning, and returning to queued have their own
+    /// doors, so `--to finished`, `waiting-event`, `blocked-actor`, `closed`,
+    /// `abandoned`, and `queued` refuse and name the door. `blocked`,
+    /// `waiting`, and `reopened` aren't state names, so they fail as
+    /// argument errors (exit 2) that list the real ones.
+    #[command(mut_arg("claim_generation", generation_help_state))]
+    State {
+        id: assignments::AssignmentId,
+        /// State to move to: working, ready-review, ready-gate, or landing
+        /// for the holder; released for a coordinator. The other state names
+        /// (queued, waiting-event, blocked-actor, finished, closed,
+        /// abandoned) are refused with the door that sets them.
+        #[arg(long, required = true)]
+        to: assignments::State,
+        #[arg(long, default_value = "")]
+        reason: String,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+    /// The typed report door. Prints the DONE:/BLOCKED: line generated from
+    /// the record; prose typed by hand verifies nothing. A refused finish
+    /// stays in history with the missing fact named and exits 75.
+    ///
+    /// Examples:
+    ///   mb assignment report fix-parser --kind finished --op op-9 --claim-generation 1 --deliverable parser-fix --handoff-ref handoffs/fix.md --validation-ref 'cargo test' --declared-outputs-collected
+    ///   mb assignment report fix-parser --kind blocked --op op-8 --claim-generation 1 --actor-needed coordinator --need 'a decision' --reachability alive
+    ///   mb assignment report fix-parser --kind waiting --op op-7 --claim-generation 1 --event-id gate-1234
+    #[command(mut_arg("claim_generation", generation_help_report))]
+    Report {
+        id: assignments::AssignmentId,
+        /// finished, blocked, or waiting
+        #[arg(long, required = true)]
+        kind: String,
+        /// Recorded deliverable this finish covers (repeatable)
+        #[arg(long = "deliverable")]
+        deliverables: Vec<assignments::DeliverableId>,
+        /// What the output is, when it isn't code
+        #[arg(long)]
+        non_code_output: Option<String>,
+        /// Handoff pointer (required to finish): relative to the repository or the store, or a URL. An absolute local path is refused and stores nothing
+        #[arg(long, default_value = "")]
+        handoff_ref: String,
+        /// Validation pointer (repeatable; pointers, not outcomes). Commands are fine, but a local absolute path inside one is refused
+        #[arg(long = "validation-ref")]
+        validation_refs: Vec<String>,
+        /// The declared outputs have been collected
+        #[arg(long)]
+        declared_outputs_collected: bool,
+        #[arg(long, default_value = "")]
+        summary: String,
+        /// Named actor who can unblock this (blocked)
+        #[arg(long, default_value = "")]
+        actor_needed: String,
+        /// What's needed from that actor (blocked)
+        #[arg(long, default_value = "")]
+        need: String,
+        /// alive, dead, or unknown (blocked; defaults to unknown)
+        #[arg(long)]
+        reachability: Option<assignments::Reachability>,
+        /// Alarm after this many seconds (blocked; needs --timer-action)
+        #[arg(long)]
+        timer_after_seconds: Option<u64>,
+        #[arg(long)]
+        timer_action: Option<String>,
+        /// The real external event being waited for (waiting, required)
+        #[arg(long)]
+        event_id: Option<String>,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+    /// Close finished, released, or abandoned work. Only closing unblocks
+    /// assignments that were waiting on it.
+    #[command(mut_arg("claim_generation", generation_help_coordinator))]
+    Close {
+        id: assignments::AssignmentId,
+        #[arg(long, default_value = "")]
+        reason: String,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+    /// Reopen terminal work in a new epoch, over the same evidence.
+    #[command(mut_arg("claim_generation", generation_help_coordinator))]
+    Reopen {
+        id: assignments::AssignmentId,
+        #[arg(long, default_value = "")]
+        reason: String,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+    /// Abandon live work, keeping its history.
+    #[command(mut_arg("claim_generation", generation_help_coordinator))]
+    Abandon {
+        id: assignments::AssignmentId,
+        #[arg(long, default_value = "")]
+        reason: String,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+    /// Change the source prefixes a lane may write, as the coordinator and
+    /// with a reason.
+    ///
+    /// For the lane that needs a file its dispatch didn't list (a version
+    /// bump that has to touch the lockfile) or whose bound turned out wider
+    /// than the coordinator meant. It goes both ways: --add-prefix widens
+    /// the set and --remove-prefix narrows it, and one amendment may do both.
+    /// Only the source prefixes move. The byte bound, build trees, and
+    /// allocations are not amendable; a redispatch changes those.
+    ///
+    /// The holder never takes this door, since a lane that could widen its
+    /// own bound would have none: it needs a declared coordinator lane. It
+    /// works on live work that already declares a writable set, never on
+    /// finished, closed, released, or abandoned work (reopen first) and never
+    /// on work without a set (that needs a redispatch). It is not queueable
+    /// offline, because what it means depends on the set it lands on.
+    ///
+    /// A check doesn't carry over an amendment, in either direction. The
+    /// holder's recorded `check-writable` verdict judged the old set, so the
+    /// finish door refuses it, names this amendment and its reason, and asks
+    /// for a fresh check against the new set. Run it again after amending
+    /// and the lane can finish.
+    ///
+    /// --remove-prefix matches the exact spelling in the set, ignoring one
+    /// trailing slash, and refuses a prefix the set doesn't hold; when a
+    /// broader prefix still covers the path the refusal says so. To narrow
+    /// `ext/minibeads` to `ext/minibeads/src`, remove the first and add the
+    /// second. Adding a prefix the set already holds writes nothing. The
+    /// result still needs at least one prefix and can't put a prefix inside a
+    /// declared build tree. An older `mb` refuses every mutation on a store
+    /// that holds an amendment, by name, rather than judging by the set the
+    /// dispatch started with.
+    ///
+    /// Example: mb assignment amend fix-parser --op op-9 --reason 'the version bump has to update the lockfile' --add-prefix ext/minibeads/Cargo.toml --add-prefix ext/minibeads/Cargo.lock
+    #[command(mut_arg("claim_generation", generation_help_coordinator))]
+    Amend {
+        id: assignments::AssignmentId,
+        /// Prefix to add to the writable set (repeatable). A plain relative
+        /// path with forward slashes and no `.` or `..` segments; one trailing
+        /// slash is fine. A path inside any prefix is writable.
+        #[arg(long = "add-prefix")]
+        add_prefixes: Vec<String>,
+        /// Prefix to take out of the writable set (repeatable), by the
+        /// spelling it went in with
+        #[arg(long = "remove-prefix")]
+        remove_prefixes: Vec<String>,
+        /// Why the bound moves (required). The holder reads it in the finish
+        /// refusal that asks for a fresh check.
+        #[arg(long, required = true)]
+        reason: String,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+    /// Queue intents offline and revalidate them on reconnect. Offline claims
+    /// are refused rather than tentative.
+    Outbox {
+        #[command(subcommand)]
+        command: AssignmentOutboxCommands,
+    },
+    /// Check paths against the declared writable set and record the verdict.
+    /// Out-of-set paths exit 65, with the human refusal on stderr and the
+    /// --json verdict still on stdout for scripts; slice 1 enforces by
+    /// checking and refusing the finish door, not by sandboxing processes.
+    ///
+    /// The list names declared outputs that exist as plain files, not
+    /// every touched path, so deletions don't belong in it. The store
+    /// measures the files itself, which means there's no flag for handing
+    /// it a byte total instead. Declared build trees get walked in the
+    /// same check, in allocated bytes with hardlinks counted once, so an
+    /// over-bound target refuses here by name; a missing tree records
+    /// zero bytes with a note.
+    ///
+    /// Example: mb assignment check-writable fix-parser --op op-5 --claim-generation 1 --root . src/parser.rs tests/parser.rs
+    #[command(mut_arg("claim_generation", generation_help_holder))]
+    CheckWritable {
+        id: assignments::AssignmentId,
+        /// Paths to check (or use --paths-file)
+        paths: Vec<String>,
+        /// File with one path per line, for example `git diff --name-only` output
+        #[arg(long)]
+        paths_file: Option<PathBuf>,
+        /// Root listed paths are relative to (defaults to the current directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+    /// Show exactly what recycling would remove, what it would keep, and why.
+    RecyclePlan {
+        id: assignments::AssignmentId,
+        /// Plan for keeping the declared build output at its measured
+        /// cost, rather than evicting it. The plan hash covers the
+        /// intention.
+        #[arg(long)]
+        keep_build_output: bool,
+    },
+    /// Remove own prototype scratch allocations and build directories this
+    /// store prepared, rechecking the plan first. Unknown, unsure, shared,
+    /// and pinned data is kept and reported.
+    #[command(mut_arg("claim_generation", generation_help_coordinator))]
+    Recycle {
+        id: assignments::AssignmentId,
+        /// Plan hash from recycle-plan; a changed plan refuses
+        #[arg(long)]
+        plan_hash: Option<String>,
+        /// Keep the declared build output and record what it costs. Kept
+        /// bytes stay in counters and doctor until a later recycle evicts
+        /// them; keeping is accounting, not a warm pool.
+        #[arg(long)]
+        keep_build_output: bool,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+    /// Report closed assignments a prune would consider. Slice 1 removes nothing.
+    Prune {
+        #[arg(long, required = true)]
+        closed_before: String,
+    },
+    /// Rewrite absolute local references in named events nobody has
+    /// published yet, as the coordinator. Dry run by default.
+    ///
+    /// Naming no events lists every admitted event whose typed references
+    /// carry an absolute path, without claiming any of them is unpublished.
+    /// Applying needs each event named with --event plus
+    /// --assert-unpublished, because one store routinely holds published
+    /// records beside unpublished ones, and mb can't check publication
+    /// itself: it doesn't run git, a tracked file can still be unpublished,
+    /// and an untracked one can already be in another clone or an archive.
+    /// A path inside the store's own tree becomes relative to the beads
+    /// directory, one elsewhere in the checkout takes the single `..` that
+    /// structure has, and anything further out becomes
+    /// `redacted-local-path/<name>`. Finish guards that copied a pointer
+    /// change with it, while prose doesn't, so a hygiene checker stays the
+    /// backstop. Event ids, operation ids, sequences, and unknown fields
+    /// don't move; the fingerprint and hash are recomputed, and the envelope
+    /// records who redacted which fields without naming a path. Writes are
+    /// atomic one file at a time, refusals write nothing, and a rerun
+    /// finishes whatever an interrupted run left.
+    ///
+    /// Example: mb assignment redact --op redact-1
+    /// Example: mb assignment redact --op redact-1 --event evt-abc --event evt-def --assert-unpublished --apply
+    Redact {
+        /// Event to redact (repeatable; required with --apply)
+        #[arg(long = "event")]
+        events: Vec<assignments::EventId>,
+        /// Write the rewrite. Without it nothing is written, whatever else
+        /// the command names.
+        #[arg(long)]
+        apply: bool,
+        /// Assert, as the coordinator, that the named events haven't been
+        /// published in a push, a copy, or an archive (required with
+        /// --apply)
+        #[arg(long)]
+        assert_unpublished: bool,
+        /// Operation id for this redaction, recorded in each envelope it
+        /// changes. A rerun after an interruption reuses it.
+        #[arg(long, required = true)]
+        op: String,
+        /// Clock reading as RFC 3339 (defaults to now). Held within five
+        /// minutes of this machine's clock unless MB_ASSIGNMENT_INJECTED_CLOCK=1.
+        #[arg(long)]
+        at: Option<String>,
+        #[command(flatten)]
+        actor: AssignmentActorArgs,
+    },
+    /// Record typed observations history can't derive: capacity samples,
+    /// coordinator attention, partition handoffs, and the coverage that
+    /// vouches for an absence. They append to their own collection, move
+    /// no work, and feed the D50 counters.
+    Observe {
+        #[command(subcommand)]
+        command: AssignmentObserveCommands,
+    },
+    /// Counters history and observations can support, each D50 threshold
+    /// crossed, not crossed, or insufficient data with its denominator.
+    Counters {
+        /// Clock the trailing windows end at (RFC 3339; defaults to now)
+        #[arg(long)]
+        at: Option<String>,
+    },
+    /// Store health: counts, named conflicts, and the limits worth knowing.
+    /// Exits 3 when live trouble needs a person; historical refused claims
+    /// stay listed without failing the check.
+    ///
+    /// The last count is the outbox, the offline intents waiting for
+    /// `outbox flush` (unreadable outbox files included), the JSON key
+    /// `outbox`. It isn't a count of queued assignments; `counters` has
+    /// the assignments in each state.
+    Doctor {
+        #[arg(long)]
+        at: Option<String>,
+    },
+    /// Every named conflict, with the lane to ask where one exists.
+    ///
+    /// For a refused claim, takeover, or replayed offline intent the holder is
+    /// the claim's real holder, and none for unheld work. Who made the
+    /// refused attempt is `attempted_by`, never the holder. For a journal
+    /// problem the holder is the lane to settle it with, usually whoever
+    /// wrote the offending event.
+    Conflicts {
+        #[arg(long)]
+        at: Option<String>,
+    },
+}
+
+impl AssignmentCommands {
+    fn is_read_only(&self) -> bool {
+        match self {
+            Self::List
+            | Self::Show { .. }
+            | Self::Ready
+            | Self::RecyclePlan { .. }
+            | Self::Prune { .. }
+            | Self::Counters { .. }
+            | Self::Doctor { .. }
+            | Self::Conflicts { .. } => true,
+            Self::Redact { apply, .. } => !apply,
+            Self::Outbox { command } => matches!(command, AssignmentOutboxCommands::List),
+            Self::Observe { command } => matches!(command, AssignmentObserveCommands::List),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum AssignmentObserveCommands {
+    /// Sample this store's ready work beside the idle lanes you observed
+    /// in one partition. The store derives the ready side under its lock;
+    /// another partition here is observed, not owned.
+    ///
+    /// Example: mb assignment observe capacity --op sample-1 --idle-partition other-team --idle-lanes 3 --total-lanes 8 --source roster-command
+    Capacity {
+        /// Partition the idle lanes were seen in (required, even for this store's own)
+        #[arg(long, required = true)]
+        idle_partition: String,
+        /// Worker lanes sitting idle there at this instant
+        #[arg(long, required = true)]
+        idle_lanes: u64,
+        /// Worker lanes that partition had in total, when you know
+        #[arg(long)]
+        total_lanes: Option<u64>,
+        /// Where the idle side came from, for example a roster command or a named self-report
+        #[arg(long, required = true)]
+        source: String,
+        /// Ready assignment a person is holding (repeatable; excluded from the bill)
+        #[arg(long = "human-hold")]
+        human_holds: Vec<assignments::AssignmentId>,
+        #[arg(long, default_value = "")]
+        note: String,
+        #[command(flatten)]
+        observation: AssignmentObservationArgs,
+    },
+    /// Record one coordinator intervention and what it cost. The reason is
+    /// required, because minutes with no causes can't argue for a shape.
+    ///
+    /// Example: mb assignment observe attention --op attn-1 --minutes 25 --reason "re-dispatched work after a host failure" --source self-report:coord
+    Attention {
+        /// Whole minutes spent, rounded up
+        #[arg(long, required = true)]
+        minutes: u64,
+        #[arg(long, required = true)]
+        reason: String,
+        #[arg(long, required = true)]
+        source: String,
+        /// When it happened (RFC 3339; defaults to the recording clock)
+        #[arg(long)]
+        occurred_at: Option<String>,
+        /// Partition the work sits in (defaults to this store's)
+        #[arg(long)]
+        partition: Option<String>,
+        #[arg(long)]
+        assignment: Option<assignments::AssignmentId>,
+        #[command(flatten)]
+        observation: AssignmentObservationArgs,
+    },
+    /// Record work crossing the partition, with what the crossing cost.
+    Handoff {
+        #[arg(long, required = true)]
+        from_partition: String,
+        #[arg(long, required = true)]
+        to_partition: String,
+        #[arg(long, required = true)]
+        assignment: assignments::AssignmentId,
+        /// Whole minutes the crossing cost
+        #[arg(long, required = true)]
+        crossing_minutes: u64,
+        #[arg(long, required = true)]
+        source: String,
+        #[arg(long)]
+        occurred_at: Option<String>,
+        #[arg(long, default_value = "")]
+        note: String,
+        #[command(flatten)]
+        observation: AssignmentObservationArgs,
+    },
+    /// Attest that your entries for one counter cover a period, including
+    /// when there weren't any. Without this, an empty log stays
+    /// insufficient data instead of reading as a quiet fortnight.
+    Coverage {
+        /// coordinator-attention or partition-handoffs
+        #[arg(long, required = true)]
+        counter: String,
+        #[arg(long = "from", required = true)]
+        covers_from: String,
+        #[arg(long = "until", required = true)]
+        covers_until: String,
+        #[arg(long, required = true)]
+        source: String,
+        #[arg(long, default_value = "")]
+        note: String,
+        #[command(flatten)]
+        observation: AssignmentObservationArgs,
+    },
+    /// Every readable observation, oldest first.
+    List,
+}
+
+#[derive(Subcommand)]
+enum AssignmentDepCommands {
+    /// Add a blocker. A cycle refuses, because edge admission is serialized on one machine; two machines that each admit one edge can still close a cycle after a merge, and `remove` ends that.
+    #[command(mut_arg("claim_generation", generation_help_coordinator))]
+    Add {
+        id: assignments::AssignmentId,
+        blocker: assignments::AssignmentId,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+    /// Remove a blocker. Removing an absent edge writes nothing. This is how a coordinator ends a dependency cycle a merge brought in: doctor names the cycle and its edges, nothing in it is ready or claimable meanwhile, and removing exactly one edge ends it. Settle it on one machine and merge before another coordinator looks.
+    #[command(mut_arg("claim_generation", generation_help_coordinator))]
+    Remove {
+        id: assignments::AssignmentId,
+        blocker: assignments::AssignmentId,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+}
+
+#[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
+enum AssignmentOutboxCommands {
+    /// Queue one intent without the serializer.
+    ///
+    /// Example: mb assignment outbox queue fix-parser --op op-6 --claim-generation 1 --action-json '{"kind":"evidence","payload":{"evidence_id":"e1","kind":"note","text":"offline"}}'
+    /// Kinds: evidence, deliverable, deliverable-head, message, state,
+    /// dependency-added, dependency-removed, report-finished, report-blocked,
+    /// report-waiting. A claim is refused by name.
+    #[command(mut_arg("claim_generation", generation_help_outbox))]
+    Queue {
+        id: assignments::AssignmentId,
+        #[arg(long, required = true)]
+        action_json: String,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+    /// Show queued intents.
+    List,
+    /// Revalidate queued intents under the lock. An entry leaves only after
+    /// the journal read-back acknowledges it.
+    Flush,
+}
+
+/// A reader's `--at`: the instant counters, doctor, and conflicts judge as
+/// "now". It records nothing, so "as of last Tuesday" is a fair question and
+/// it stays unbounded; every verb that writes `--at` down uses `recorded_at`.
+fn assignment_timestamp(value: &Option<String>) -> Result<assignments::Timestamp> {
+    match value {
+        Some(text) => Ok(assignments::Timestamp::parse(text)?),
+        None => Ok(assignments::Timestamp::now()),
+    }
+}
+
+fn assignment_actor(args: &AssignmentActorArgs) -> Result<assignments::Actor> {
+    let pick = |flag: &Option<String>, name: &str| {
+        flag.clone()
+            .or_else(|| env::var(name).ok())
+            .filter(|v| !v.is_empty())
+    };
+    let required = |flag: &Option<String>, name: &str, what: &str| {
+        pick(flag, name).ok_or_else(|| {
+            anyhow::anyhow!("an assignment mutation needs {what}: pass the flag or set {name} once for this lane")
+        })
+    };
+    let mut actor = assignments::Actor::new(
+        &required(&args.registry, "MB_ASSIGNMENT_REGISTRY", "--registry")?,
+        &required(&args.lane, "MB_ASSIGNMENT_LANE", "--lane")?,
+        &required(
+            &args.generation_digest,
+            "MB_ASSIGNMENT_GENERATION_DIGEST",
+            "--generation-digest",
+        )?,
+    )?;
+    actor.display_name = pick(&args.display_name, "MB_ASSIGNMENT_DISPLAY_NAME");
+    Ok(actor)
+}
+
+/// How far `--at` may sit from the machine clock. Expiry is judged against
+/// a lease verb's time, so one stray `--at 2099-01-01` took a live four-hour
+/// lease on the first try and a claim dated 1970 was born expired. Every
+/// other verb writes the same `--at` into the journal as when it happened, and
+/// the counters bucket by it, so one stray date moved a report out of the
+/// window it belonged to (or into a window it didn't) with no one lapsing a
+/// lease to explain it.
+const AT_CLOCK_BOUND_SECONDS: i64 = 300;
+/// Set to anything non-empty to lift the bound, which is what fixtures,
+/// drills, and replays that model time on purpose do.
+const AT_CLOCK_OVERRIDE_ENV: &str = "MB_ASSIGNMENT_INJECTED_CLOCK";
+
+/// What a caller's `--at` is about to be used for, which decides what the
+/// refusal tells them. The bound is the same for both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AtUse {
+    /// claim, renew, takeover: lease expiry is judged against it.
+    Lease,
+    /// Every other verb that writes it down as when something happened.
+    Record,
+}
+
+impl AtUse {
+    fn consequence(self) -> &'static str {
+        match self {
+            AtUse::Lease => "a claim, renewal, or takeover judges lease expiry against it",
+            AtUse::Record => {
+                "the journal records it as when this happened and the counters bucket by it"
+            }
+        }
+    }
+}
+
+/// Whether time is being modelled on purpose, read once from the environment.
+fn at_clock_bound_lifted() -> bool {
+    env::var_os(AT_CLOCK_OVERRIDE_ENV).is_some_and(|v| !v.is_empty())
+}
+
+/// A caller's `--at` for a verb that records it, held to `now` unless the
+/// bound is lifted. `now` and `lifted` are arguments so a test can put both
+/// anywhere without touching the machine clock or the process environment.
+/// An absent `--at` is the machine clock and needs no check.
+fn bounded_at(
+    value: &Option<String>,
+    now: assignments::Timestamp,
+    lifted: bool,
+    use_: AtUse,
+) -> Result<assignments::Timestamp> {
+    let Some(text) = value else {
+        return Ok(now);
+    };
+    let given = assignments::Timestamp::parse(text)?;
+    if !lifted {
+        let gap = now.seconds_until(given).abs();
+        anyhow::ensure!(
+            gap <= AT_CLOCK_BOUND_SECONDS,
+            "at-outside-clock-bound: --at {text} is {gap} seconds from this machine's clock, and {}; omit --at to use the machine clock, or set {AT_CLOCK_OVERRIDE_ENV}=1 when time is being modelled on purpose",
+            use_.consequence()
+        );
+    }
+    Ok(given)
+}
+
+/// `--at` for a verb that records it, against the machine clock.
+fn recorded_at(value: &Option<String>, use_: AtUse) -> Result<assignments::Timestamp> {
+    bounded_at(
+        value,
+        assignments::Timestamp::now(),
+        at_clock_bound_lifted(),
+        use_,
+    )
+}
+
+fn assignment_mutation_for(
+    args: &AssignmentMutationArgs,
+    use_: AtUse,
+) -> Result<assignments::Mutation> {
+    let mut mutation = assignments::Mutation::new(
+        assignments::OpId::parse(&args.op)?,
+        assignment_actor(&args.actor)?,
+        recorded_at(&args.at, use_)?,
+    );
+    mutation.expected_claim_generation = args.claim_generation.map(assignments::ClaimGeneration);
+    Ok(mutation)
+}
+
+/// The mutation for every holder and coordinator verb but the lease three.
+fn assignment_mutation(args: &AssignmentMutationArgs) -> Result<assignments::Mutation> {
+    assignment_mutation_for(args, AtUse::Record)
+}
+
+/// The mutation for claim, renew, and takeover.
+fn assignment_lease_mutation(args: &AssignmentMutationArgs) -> Result<assignments::Mutation> {
+    assignment_mutation_for(args, AtUse::Lease)
+}
+
+fn assignment_observation(args: &AssignmentObservationArgs) -> Result<assignments::Mutation> {
+    Ok(assignments::Mutation::new(
+        assignments::OpId::parse(&args.op)?,
+        assignment_actor(&args.actor)?,
+        recorded_at(&args.at, AtUse::Record)?,
+    ))
+}
+
+fn observation_line(record: &assignments::ObservationRecord) -> String {
+    let detail = match &record.observation {
+        assignments::Observation::Capacity(sample) => format!(
+            "{} ready ({} held) beside {} idle lane(s) in {}{}",
+            sample.ready.len(),
+            sample.ready.iter().filter(|r| r.human_hold).count(),
+            sample.idle_lanes,
+            sample.idle_partition,
+            sample
+                .total_lanes
+                .map(|total| format!(" of {total}"))
+                .unwrap_or_default()
+        ),
+        assignments::Observation::Attention(entry) => format!(
+            "{} minute(s) on {} at {}: {}",
+            entry.minutes,
+            entry.partition,
+            entry.occurred_at,
+            assignments::one_line(&entry.reason)
+        ),
+        assignments::Observation::Handoff(entry) => format!(
+            "{} {} -> {} in {} minute(s)",
+            entry.assignment_id, entry.from_partition, entry.to_partition, entry.crossing_minutes
+        ),
+        assignments::Observation::Coverage(entry) => format!(
+            "{} {} to {}",
+            entry.counter.label(),
+            entry.covers_from,
+            entry.covers_until
+        ),
+    };
+    format!(
+        "{} [{}] {} source={} observer={} ({}) {}{}",
+        record.observation_id,
+        record.observation.name(),
+        record.recorded_at,
+        assignments::one_line(record.observation.source().as_str()),
+        record.observer.label(),
+        record.actor.label(),
+        detail,
+        record
+            .supersedes
+            .as_ref()
+            .map(|earlier| format!(" (supersedes {earlier})"))
+            .unwrap_or_default()
+    )
+}
+
+fn print_assignment_json<T: serde::Serialize>(value: &T) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+/// The task pointer as a person reads it. A reference to an issue that
+/// wasn't in this store when the work was dispatched says so in every human
+/// line, instead of leaving that fact to JSON alone. Dispatching without a
+/// task_ref stays unremarkable, because the pointer is optional.
+fn assignment_task_ref_label(
+    task: Option<&assignments::TaskRef>,
+    present_at_dispatch: bool,
+) -> Option<String> {
+    task.map(|task| {
+        if present_at_dispatch {
+            format!("task_ref={task}")
+        } else {
+            format!("task_ref={task} (absent at dispatch)")
+        }
+    })
+}
+
+fn assignment_line(view: &assignments::AssignmentView) -> String {
+    let mut line = format!(
+        "{} [{}] epoch {} role={} generation={}",
+        view.assignment_id,
+        view.state,
+        view.epoch,
+        assignments::one_line(&view.facts.role),
+        view.claim_generation()
+    );
+    if let Some(holder) = view.active_claim().and_then(|c| c.holder.as_ref()) {
+        line.push_str(&format!(" holder={}", holder.label()));
+    }
+    // Provenance and the hold belong in every human line, not JSON alone.
+    // A backfilled assignment that reads like an ordinary one is how a
+    // person ends up trusting a claim nobody verified.
+    if let Some(backfill) = &view.facts.backfill {
+        let verification = match &view.backfill_verification {
+            Some(v) if v.automation_held => "automation-held",
+            Some(v) if v.verified_claim.is_some() && v.person_decision.is_some() => {
+                "verified-claim+person-decision"
+            }
+            Some(v) if v.verified_claim.is_some() => "verified-claim",
+            Some(_) => "person-decision",
+            None => "automation-held",
+        };
+        line.push_str(&format!(
+            " backfilled={} subject={} ({}) by {} from {}",
+            backfill.asserted_state,
+            backfill.subject.label(),
+            verification,
+            backfill.backfilled_by.label(),
+            assignments::one_line(backfill.source.as_str())
+        ));
+    }
+    if let Some(merge) = &view.merge_conflict {
+        line.push_str(&format!(
+            " {}=generation-{}[{}]",
+            if merge.over_creation() {
+                "merge-creation-conflict"
+            } else {
+                "merge-claim-conflict"
+            },
+            merge.claim_generation,
+            merge
+                .contenders
+                .iter()
+                .map(|c| c.holder.label())
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+    }
+    // The set in force is the amended one, so a reader of this line who
+    // compares it with the dispatch needs to know it moved.
+    if !view.writable_amendments.is_empty() {
+        line.push_str(&format!(
+            " writable-set-amended={}",
+            view.writable_amendments.len()
+        ));
+    }
+    if !view.dependencies.is_empty() {
+        line.push_str(&format!(
+            " deps=[{}]",
+            view.dependencies
+                .iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+    }
+    if let Some(task) = assignment_task_ref_label(
+        view.facts.task_ref.as_ref(),
+        view.task_ref_present_at_dispatch,
+    ) {
+        line.push_str(&format!(" {task}"));
+    }
+    if !view.facts.summary.is_empty() {
+        line.push_str(&format!(" {}", assignments::one_line(&view.facts.summary)));
+    }
+    line
+}
+
+fn print_assignment(view: &assignments::AssignmentView, json: bool) -> Result<()> {
+    if json {
+        print_assignment_json(view)
+    } else {
+        println!("{}", assignment_line(view));
+        Ok(())
+    }
+}
+
+fn print_assignments(views: &[assignments::AssignmentView], json: bool) -> Result<()> {
+    if json {
+        return print_assignment_json(&views);
+    }
+    if views.is_empty() {
+        println!("No assignments.");
+    }
+    for view in views {
+        println!("{}", assignment_line(view));
+    }
+    Ok(())
+}
+
+fn lane_exemption(
+    text: &str,
+    kind: assignments::ExemptionKind,
+) -> Result<assignments::LaneExemption> {
+    let (registry, lane) = text
+        .rsplit_once('/')
+        .ok_or_else(|| anyhow::anyhow!("a lane exemption is REGISTRY/LANE, not {text:?}"))?;
+    Ok(assignments::LaneExemption {
+        registry: assignments::RegistryId::parse(registry)?,
+        lane: assignments::LaneId::parse(lane)?,
+        kind,
+        extra: Default::default(),
+    })
+}
+
+/// One build tree as a person reads it, notes included, because a
+/// missing tree counting zero is a fact the human line has to carry and
+/// not just the JSON.
+fn build_measurement_line(measured: &assignments::BuildDirectoryMeasurement) -> String {
+    format!(
+        "  build {}: {} allocated bytes ({} apparent){}",
+        measured.path,
+        measured.allocated_bytes,
+        measured.apparent_bytes,
+        if measured.notes.is_empty() {
+            String::new()
+        } else {
+            format!("; {}", measured.notes.join("; "))
+        }
+    )
+}
+
+fn build_summary_lines(summary: &assignments::BuildOutputSummary) -> Vec<String> {
+    let mut lines = vec![format!(
+        "  build output {} [{}]: {}, bound {}",
+        summary.assignment_id,
+        summary.state,
+        summary
+            .allocated_bytes
+            .map(|bytes| format!("{bytes} allocated bytes"))
+            .unwrap_or_else(|| "unmeasured".into()),
+        summary.byte_bound
+    )];
+    for directory in &summary.directories {
+        lines.push(format!(
+            "    {} {}: {}{}",
+            directory.path,
+            directory.status,
+            directory
+                .allocated_bytes
+                .map(|bytes| format!("{bytes} allocated bytes"))
+                .unwrap_or_else(|| "no recorded measurement".into()),
+            if directory.notes.is_empty() {
+                String::new()
+            } else {
+                format!("; {}", directory.notes.join("; "))
+            }
+        ));
+    }
+    lines
+}
+
+/// The dispatch facts both creation doors build from the same flags. The id
+/// comes back beside them because it names the assignment rather than
+/// describing it, and `--facts-json` still needs it on its own.
+fn assignment_dispatch_facts(
+    store: &assignments::AssignmentStore,
+    args: AssignmentDispatchArgs,
+) -> Result<(
+    Option<assignments::AssignmentId>,
+    assignments::DispatchFacts,
+)> {
+    use assignments::*;
+    let AssignmentDispatchArgs {
+        id,
+        task_ref,
+        role,
+        summary,
+        parent,
+        partition,
+        retention,
+        standing,
+        deliverables,
+        revival_of,
+        continued,
+        writable,
+        byte_bound,
+        allocation_lease_until,
+        writable_lease_until,
+        build_dirs,
+        build_byte_bound,
+        allocation,
+        dependencies,
+    } = args;
+    if !continued.is_empty() && revival_of.is_none() {
+        anyhow::bail!("--continued-deliverable needs --revival-of, because continuation is a recorded revival");
+    }
+    let mut facts = DispatchFacts::new(
+        match partition {
+            Some(name) => PartitionId::parse(&name)?,
+            None => store.config()?.partition,
+        },
+        role,
+    );
+    facts.task_ref = task_ref.map(|t| TaskRef::parse(&t)).transpose()?;
+    facts.summary = summary;
+    facts.parent = parent;
+    facts.retention = retention;
+    facts.standing = standing;
+    facts.deliverables_owned = deliverables;
+    if let Some(previous) = revival_of {
+        facts.fresh_session = FreshSession::RevivalSameDeliverable;
+        facts.continued_deliverables = continued
+            .into_iter()
+            .map(|deliverable_id| DeliverableContinuation {
+                deliverable_id,
+                previous_assignment_id: previous.clone(),
+                extra: Default::default(),
+            })
+            .collect();
+    }
+    if !writable.is_empty() || byte_bound.is_some() {
+        facts.writable_set = Some(WritableSet {
+            prefixes: writable,
+            byte_bound,
+            lease_until: writable_lease_until
+                .map(|t| Timestamp::parse(&t))
+                .transpose()?,
+            extra: Default::default(),
+        });
+    }
+    if !build_dirs.is_empty() && build_byte_bound.is_none() {
+        anyhow::bail!("--build-dir needs --build-byte-bound, because a named build tree without a bound records the bytes that matter and then lets them grow without limit");
+    }
+    if !build_dirs.is_empty() || build_byte_bound.is_some() {
+        facts.build_output = Some(BuildOutput {
+            directories: build_dirs.into_iter().map(BuildDirectory::new).collect(),
+            byte_bound: build_byte_bound.unwrap_or_default(),
+            extra: Default::default(),
+        });
+    }
+    facts.allocations = allocation;
+    facts.allocation_lease_until = allocation_lease_until
+        .map(|t| Timestamp::parse(&t))
+        .transpose()?;
+    facts.dependencies = dependencies;
+    Ok((id, facts))
+}
+
+fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: bool) -> Result<()> {
+    use assignments::*;
+    let store = AssignmentStore::new(beads_dir.to_path_buf());
+    match command {
+        AssignmentCommands::Init {
+            partition,
+            scratch_root,
+            coordinator_lanes,
+            standing_lanes,
+            op,
+            at,
+        } => {
+            let mut exemptions = Vec::new();
+            for lane in &coordinator_lanes {
+                exemptions.push(lane_exemption(lane, ExemptionKind::Coordinator)?);
+            }
+            for lane in &standing_lanes {
+                exemptions.push(lane_exemption(lane, ExemptionKind::Standing)?);
+            }
+            let outcome = store.init(InitRequest {
+                partition: PartitionId::parse(&partition)?,
+                at: recorded_at(&at, AtUse::Record)?,
+                op_id: op.map(|op| OpId::parse(&op)).transpose()?,
+                scratch_root,
+                lane_exemptions: exemptions,
+            })?;
+            if json {
+                // The config stays flat, as scripts already read it, and the
+                // receipt rides beside it. Neither field is stored.
+                let mut value = serde_json::to_value(&outcome.config)?;
+                if let serde_json::Value::Object(map) = &mut value {
+                    map.insert("created".into(), serde_json::json!(outcome.created));
+                    map.insert("added".into(), serde_json::json!(outcome.added));
+                }
+                print_assignment_json(&value)
+            } else if outcome.created {
+                println!(
+                    "Assignments are on for partition {} in {}. Human issues weren't touched.",
+                    outcome.config.partition,
+                    store.root().display()
+                );
+                Ok(())
+            } else if outcome.added.is_empty() {
+                println!(
+                    "Assignments were already on for partition {} in {}; nothing changed. Human issues weren't touched.",
+                    outcome.config.partition,
+                    store.root().display()
+                );
+                Ok(())
+            } else {
+                println!(
+                    "Assignments were already on for partition {} in {}; added {}. Human issues weren't touched.",
+                    outcome.config.partition,
+                    store.root().display(),
+                    outcome.added.join(", ")
+                );
+                Ok(())
+            }
+        }
+        AssignmentCommands::Create {
+            dispatch,
+            facts_json,
+            mutation,
+        } => {
+            let m = assignment_mutation(&mutation)?;
+            let view = if let Some(text) = facts_json {
+                let value: serde_json::Value =
+                    serde_json::from_str(&text).context("--facts-json isn't valid JSON")?;
+                store.create_from_json(&m, dispatch.id, value)?
+            } else {
+                let (id, facts) = assignment_dispatch_facts(&store, dispatch)?;
+                store.create(&m, id, facts)?
+            };
+            print_assignment(&view, json)
+        }
+        AssignmentCommands::Backfill {
+            dispatch,
+            subject_registry,
+            subject_lane,
+            subject_generation_digest,
+            asserted_state,
+            source,
+            evidence_refs,
+            op,
+            at,
+            actor,
+        } => {
+            let m = Mutation::new(
+                OpId::parse(&op)?,
+                assignment_actor(&actor)?,
+                recorded_at(&at, AtUse::Record)?,
+            );
+            let (id, facts) = assignment_dispatch_facts(&store, dispatch)?;
+            let view = store.backfill(
+                &m,
+                id,
+                facts,
+                BackfillRequest {
+                    subject: Actor::new(
+                        &subject_registry,
+                        &subject_lane,
+                        &subject_generation_digest,
+                    )?,
+                    asserted_state,
+                    source: BackfillSource::parse(&source)?,
+                    evidence_refs,
+                },
+            )?;
+            if !json {
+                println!("{}", assignment_line(&view));
+                // The receipt has to say what didn't happen, because a
+                // queued assignment beside a listed lane otherwise reads
+                // like work nobody has started.
+                let subject = view
+                    .facts
+                    .backfill
+                    .as_ref()
+                    .map(|b| b.subject.label())
+                    .unwrap_or_default();
+                if asserted_state == AssertedSubjectState::Archived {
+                    println!(
+                        "Backfilled, not dispatched and not claimed. Nobody can claim an archived record while the hold stands, so this didn't make it finished; automation stays off it — no ready list, finish, recycling, pruning, or auto-retire — until a coordinator records a backfill-decision."
+                    );
+                } else {
+                    println!(
+                        "Backfilled, not dispatched and not claimed. Automation stays off it — no ready list, finish, recycling, pruning, or auto-retire — until {subject} claims it or a coordinator records a backfill-decision."
+                    );
+                }
+                return Ok(());
+            }
+            print_assignment(&view, json)
+        }
+        AssignmentCommands::BackfillDecision {
+            id,
+            reason,
+            evidence_refs,
+            mutation,
+        } => {
+            let view = store.backfill_decision(
+                &assignment_mutation(&mutation)?,
+                &id,
+                &reason,
+                evidence_refs,
+            )?;
+            if !json {
+                println!("{}", assignment_line(&view));
+                println!(
+                    "The decision lifted the hold and moved nothing else. Ordinary claim, finish, and recycling bars still have to pass on their own facts."
+                );
+                return Ok(());
+            }
+            print_assignment(&view, json)
+        }
+        AssignmentCommands::List => print_assignments(&store.list()?, json),
+        AssignmentCommands::Ready => print_assignments(&store.ready()?, json),
+        AssignmentCommands::Show { id, events } => {
+            let view = store.show(&id)?;
+            if events {
+                let journal = store.events(Some(&id))?;
+                if json {
+                    return print_assignment_json(&serde_json::json!({
+                        "assignment": view, "events": journal
+                    }));
+                }
+                println!("{}", assignment_line(&view));
+                for event in journal {
+                    println!(
+                        "  {} {} {} by {}",
+                        event
+                            .sequence
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                        event.event.name(),
+                        event.op_id,
+                        event.actor.label()
+                    );
+                }
+                Ok(())
+            } else {
+                print_assignment(&view, json)
+            }
+        }
+        AssignmentCommands::Claim {
+            id,
+            lease_seconds,
+            mutation,
+        } => {
+            let view = store.claim(&assignment_lease_mutation(&mutation)?, &id, lease_seconds)?;
+            if !json {
+                println!("{}", assignment_line(&view));
+                println!(
+                    "The claim is final inside this partition now that the write landed. Another machine sees it after a git push."
+                );
+                return Ok(());
+            }
+            print_assignment(&view, json)
+        }
+        AssignmentCommands::Renew {
+            id,
+            lease_seconds,
+            mutation,
+        } => print_assignment(
+            &store.renew(&assignment_lease_mutation(&mutation)?, &id, lease_seconds)?,
+            json,
+        ),
+        AssignmentCommands::Release {
+            id,
+            reason,
+            mutation,
+        } => print_assignment(
+            &store.release_claim(&assignment_mutation(&mutation)?, &id, &reason)?,
+            json,
+        ),
+        AssignmentCommands::Takeover {
+            id,
+            expected_generation,
+            lease_seconds,
+            mutation,
+        } => print_assignment(
+            &store.takeover(
+                &assignment_lease_mutation(&mutation)?,
+                &id,
+                ClaimGeneration(expected_generation),
+                lease_seconds,
+            )?,
+            json,
+        ),
+        AssignmentCommands::ResolveMerge {
+            id,
+            winner_op,
+            lease_seconds,
+            reason,
+            mutation,
+        } => print_assignment(
+            &store.resolve_merge(
+                &assignment_mutation(&mutation)?,
+                &id,
+                &OpId::parse(&winner_op)?,
+                lease_seconds,
+                &reason,
+            )?,
+            json,
+        ),
+        AssignmentCommands::Dep { command } => match command {
+            AssignmentDepCommands::Add {
+                id,
+                blocker,
+                mutation,
+            } => print_assignment(
+                &store.dep_add(&assignment_mutation(&mutation)?, &id, &blocker)?,
+                json,
+            ),
+            AssignmentDepCommands::Remove {
+                id,
+                blocker,
+                mutation,
+            } => print_assignment(
+                &store.dep_remove(&assignment_mutation(&mutation)?, &id, &blocker)?,
+                json,
+            ),
+        },
+        AssignmentCommands::Evidence {
+            id,
+            evidence_id,
+            kind,
+            reference,
+            text,
+            supersedes,
+            mutation,
+        } => {
+            let m = assignment_mutation(&mutation)?;
+            let evidence = Evidence {
+                evidence_id: match evidence_id {
+                    Some(id) => id,
+                    None => EvidenceId::parse(&format!(
+                        "ev-{}",
+                        &sha256_hex(m.op_id.as_str().as_bytes())[..12]
+                    ))?,
+                },
+                kind: EvidenceKind::parse(&kind)?,
+                reference,
+                text,
+                supersedes,
+                extra: Default::default(),
+            };
+            print_assignment(&store.add_evidence(&m, &id, evidence)?, json)
+        }
+        AssignmentCommands::Deliverable {
+            id,
+            deliverable,
+            kind,
+            description,
+            head,
+            mutation,
+        } => {
+            let deliverable = Deliverable {
+                deliverable_id: deliverable,
+                kind,
+                description,
+                heads: head
+                    .map(|head| DeliverableHead {
+                        head,
+                        note: String::new(),
+                        extra: Default::default(),
+                    })
+                    .into_iter()
+                    .collect(),
+                extra: Default::default(),
+            };
+            print_assignment(
+                &store.add_deliverable(&assignment_mutation(&mutation)?, &id, deliverable)?,
+                json,
+            )
+        }
+        AssignmentCommands::DeliverableHead {
+            id,
+            deliverable,
+            head,
+            note,
+            mutation,
+        } => print_assignment(
+            &store.add_deliverable_head(
+                &assignment_mutation(&mutation)?,
+                &id,
+                &deliverable,
+                DeliverableHead {
+                    head,
+                    note,
+                    extra: Default::default(),
+                },
+            )?,
+            json,
+        ),
+        AssignmentCommands::LinkMessage {
+            id,
+            inbox,
+            message,
+            purpose,
+            mutation,
+        } => print_assignment(
+            &store.link_message(
+                &assignment_mutation(&mutation)?,
+                &id,
+                LinkedMessage {
+                    inbox_id: InboxId::parse(&inbox)?,
+                    message_id: MessageId::parse(&message)?,
+                    purpose,
+                    extra: Default::default(),
+                },
+            )?,
+            json,
+        ),
+        AssignmentCommands::State {
+            id,
+            to,
+            reason,
+            mutation,
+        } => print_assignment(
+            &store.set_state(&assignment_mutation(&mutation)?, &id, to, &reason)?,
+            json,
+        ),
+        AssignmentCommands::Report {
+            id,
+            kind,
+            deliverables,
+            non_code_output,
+            handoff_ref,
+            validation_refs,
+            declared_outputs_collected,
+            summary,
+            actor_needed,
+            need,
+            reachability,
+            timer_after_seconds,
+            timer_action,
+            event_id,
+            mutation,
+        } => {
+            let m = assignment_mutation(&mutation)?;
+            let outcome = match kind.as_str() {
+                "finished" => store.report_finished(&m, &id, FinishRequest {
+                    deliverables,
+                    non_code_output,
+                    handoff_ref,
+                    validation_refs,
+                    declared_outputs_collected,
+                    summary,
+                 extra: Default::default(), })?,
+                "blocked" => store.report_blocked(&m, &id, BlockedClaim {
+                    actor_needed,
+                    need,
+                    reachability: reachability.unwrap_or(Reachability::Unknown),
+                    timer: match (timer_after_seconds, timer_action) {
+                        (Some(after_seconds), Some(action)) => Some(TimerPolicy { after_seconds, action , extra: Default::default(), }),
+                        (None, None) => None,
+                        _ => anyhow::bail!("a blocked timer needs both --timer-after-seconds and --timer-action"),
+                    },
+                    summary,
+                 extra: Default::default(), })?,
+                "waiting" => {
+                    let Some(event_id) = event_id else {
+                        anyhow::bail!("waiting needs --event-id naming a real external event");
+                    };
+                    store.report_waiting(&m, &id, WaitingClaim {
+                        event_id: WaitEventId::parse(&event_id)?,
+                        summary,
+                     extra: Default::default(), })?
+                }
+                other => anyhow::bail!("invalid report kind {other:?}; expected finished, blocked, or waiting"),
+            };
+            if json {
+                print_assignment_json(&outcome)?;
+            } else {
+                println!("{}", outcome.projection);
+                println!("{}", assignment_line(&outcome.assignment));
+            }
+            if outcome.kind == "finished" && !outcome.accepted {
+                std::process::exit(75);
+            }
+            Ok(())
+        }
+        AssignmentCommands::Close {
+            id,
+            reason,
+            mutation,
+        } => print_assignment(
+            &store.close(&assignment_mutation(&mutation)?, &id, &reason)?,
+            json,
+        ),
+        AssignmentCommands::Reopen {
+            id,
+            reason,
+            mutation,
+        } => print_assignment(
+            &store.reopen(&assignment_mutation(&mutation)?, &id, &reason)?,
+            json,
+        ),
+        AssignmentCommands::Abandon {
+            id,
+            reason,
+            mutation,
+        } => print_assignment(
+            &store.abandon(&assignment_mutation(&mutation)?, &id, &reason)?,
+            json,
+        ),
+        AssignmentCommands::Amend {
+            id,
+            add_prefixes,
+            remove_prefixes,
+            reason,
+            mutation,
+        } => print_assignment(
+            &store.amend_writable_set(
+                &assignment_mutation(&mutation)?,
+                &id,
+                add_prefixes,
+                remove_prefixes,
+                &reason,
+            )?,
+            json,
+        ),
+        AssignmentCommands::Outbox { command } => match command {
+            AssignmentOutboxCommands::Queue {
+                id,
+                action_json,
+                mutation,
+            } => {
+                let value: serde_json::Value =
+                    serde_json::from_str(&action_json).context("--action-json isn't valid JSON")?;
+                refuse_forbidden_keys(&value)?;
+                refuse_unknown_tag_fields(&value, "--action-json")?;
+                let action: OfflineAction = serde_json::from_value(value)
+                    .context("--action-json doesn't name a queueable intent")?;
+                let m = assignment_mutation(&mutation)?;
+                let intent = store.outbox_queue(OfflineIntent {
+                    schema: OUTBOX_SCHEMA.into(),
+                    op_id: m.op_id,
+                    assignment_id: id,
+                    actor: m.actor,
+                    recorded_at: m.at,
+                    expected_claim_generation: m.expected_claim_generation,
+                    action,
+                    extra: Default::default(),
+                })?;
+                if json {
+                    print_assignment_json(&intent)
+                } else {
+                    println!(
+                        "Queued {} for {}. It revalidates on flush.",
+                        intent.op_id, intent.assignment_id
+                    );
+                    Ok(())
+                }
+            }
+            AssignmentOutboxCommands::List => {
+                let intents = store.outbox_list()?;
+                if json {
+                    print_assignment_json(&intents)
+                } else {
+                    for intent in &intents {
+                        println!("{} {}", intent.op_id, intent.assignment_id);
+                    }
+                    if intents.is_empty() {
+                        println!("The outbox is empty.");
+                    }
+                    Ok(())
+                }
+            }
+            AssignmentOutboxCommands::Flush => {
+                let report = store.outbox_flush()?;
+                if json {
+                    print_assignment_json(&report)?;
+                } else {
+                    for line in report
+                        .admitted
+                        .iter()
+                        .chain(&report.conflicts)
+                        .chain(&report.kept)
+                    {
+                        println!("{line}");
+                    }
+                    if report.admitted.is_empty()
+                        && report.conflicts.is_empty()
+                        && report.kept.is_empty()
+                    {
+                        println!("The outbox is empty.");
+                    }
+                }
+                // Exit 3 says the flush ran and something still needs a
+                // person, which a coordinator script shouldn't have to
+                // parse prose to learn. I/O failure stays exit 1.
+                if !report.conflicts.is_empty() || !report.kept.is_empty() {
+                    std::process::exit(3);
+                }
+                Ok(())
+            }
+        },
+        AssignmentCommands::CheckWritable {
+            id,
+            mut paths,
+            paths_file,
+            root,
+            mutation,
+        } => {
+            if let Some(file) = paths_file {
+                let text = std::fs::read_to_string(&file)
+                    .with_context(|| format!("couldn't read {}", file.display()))?;
+                paths.extend(
+                    text.lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_owned),
+                );
+            }
+            let root = root.unwrap_or_else(|| PathBuf::from("."));
+            let check =
+                store.check_writable(&assignment_mutation(&mutation)?, &id, &root, paths)?;
+            // A refusal is an error, so the human line belongs on stderr
+            // beside exit 65. The JSON verdict stays on stdout, because a
+            // script reading --json shouldn't have to merge two streams to
+            // learn that the check failed.
+            if json {
+                print_assignment_json(&check)?;
+            } else if check.passed {
+                if !check.paths.is_empty() {
+                    println!(
+                        "{id}: {} inside the declared writable set.",
+                        assignments::path_count_label(check.paths.len())
+                    );
+                }
+                if let Some(build) = &check.build_output {
+                    println!(
+                        "{id}: build output {} allocated bytes, bound {}.",
+                        build.allocated_bytes, build.byte_bound
+                    );
+                    for directory in &build.directories {
+                        println!("{}", build_measurement_line(directory));
+                    }
+                }
+            } else {
+                for violation in &check.violations {
+                    eprintln!("{id}: {violation}");
+                }
+                if let Some(build) = &check.build_output {
+                    for directory in &build.directories {
+                        eprintln!("{}", build_measurement_line(directory));
+                    }
+                }
+            }
+            if check.passed {
+                Ok(())
+            } else {
+                std::process::exit(65)
+            }
+        }
+        AssignmentCommands::RecyclePlan {
+            id,
+            keep_build_output,
+        } => {
+            let plan = store.recycle_plan_keeping(&id, keep_build_output)?;
+            if json {
+                print_assignment_json(&plan)
+            } else {
+                println!(
+                    "{} [{}] safe={} plan={}",
+                    plan.assignment_id, plan.state, plan.safe, plan.plan_hash
+                );
+                for entry in &plan.entries {
+                    println!(
+                        "  {} {}{}: {}",
+                        entry.action,
+                        entry.allocation_id,
+                        entry
+                            .path
+                            .as_ref()
+                            .map(|p| format!(" ({})", p.display()))
+                            .unwrap_or_default(),
+                        entry.reasons.join("; ")
+                    );
+                }
+                for entry in &plan.build_output {
+                    println!(
+                        "  {} build {}{}: {}",
+                        entry.action,
+                        entry.directory,
+                        entry
+                            .path
+                            .as_ref()
+                            .map(|p| format!(" ({})", p.display()))
+                            .unwrap_or_default(),
+                        entry.reasons.join("; ")
+                    );
+                    println!("{}", build_measurement_line(&entry.measurement));
+                }
+                println!("{}", plan.note);
+                Ok(())
+            }
+        }
+        AssignmentCommands::Recycle {
+            id,
+            plan_hash,
+            keep_build_output,
+            mutation,
+        } => {
+            let report = store.recycle_keeping(
+                &assignment_mutation(&mutation)?,
+                &id,
+                plan_hash.as_deref(),
+                keep_build_output,
+            )?;
+            if json {
+                print_assignment_json(&report)?;
+            } else {
+                for removed in &report.removed {
+                    println!("removed {removed}");
+                }
+                for removed in &report.build_output_removed {
+                    println!(
+                        "removed build {} ({} allocated bytes)",
+                        removed.path, removed.allocated_bytes
+                    );
+                }
+                for kept in &report.build_output_kept {
+                    println!(
+                        "kept build {} ({} allocated bytes, recorded until eviction)",
+                        kept.path, kept.allocated_bytes
+                    );
+                }
+                for kept in &report.kept {
+                    println!("kept {kept}");
+                }
+                println!("{}", assignment_line(&report.assignment));
+            }
+            if !report.kept.is_empty() {
+                std::process::exit(3);
+            }
+            Ok(())
+        }
+        AssignmentCommands::Prune { closed_before } => {
+            let report = store.prune(Timestamp::parse(&closed_before)?)?;
+            if json {
+                print_assignment_json(&report)
+            } else {
+                println!(
+                    "Dry run: {} closed assignments before {}.",
+                    report.candidates.len(),
+                    report.closed_before
+                );
+                for candidate in &report.candidates {
+                    println!("  {candidate}");
+                }
+                println!("{}", report.note);
+                Ok(())
+            }
+        }
+        AssignmentCommands::Redact {
+            events,
+            apply,
+            assert_unpublished,
+            op,
+            at,
+            actor,
+        } => {
+            let mutation = assignments::Mutation::new(
+                assignments::OpId::parse(&op)?,
+                assignment_actor(&actor)?,
+                recorded_at(&at, AtUse::Record)?,
+            );
+            let report = store.redact(&mutation, &events, apply, assert_unpublished)?;
+            if json {
+                print_assignment_json(&report)
+            } else {
+                println!(
+                    "{}: {} event(s) {}, {} named event(s) needed nothing.",
+                    if report.dry_run {
+                        "Dry run"
+                    } else {
+                        "Redacted"
+                    },
+                    report.events.len(),
+                    if report.dry_run {
+                        "would change, and nothing was written"
+                    } else {
+                        "changed"
+                    },
+                    report.unchanged.len()
+                );
+                for event in &report.events {
+                    println!(
+                        "  seq {} {} [{}] {} op={}",
+                        event.sequence,
+                        event.assignment_id,
+                        event.kind,
+                        event.event_id,
+                        event.op_id
+                    );
+                    for change in &event.changes {
+                        println!(
+                            "    {}: {} -> {}",
+                            change.field,
+                            assignments::one_line(&change.from),
+                            assignments::one_line(&change.to)
+                        );
+                    }
+                }
+                for problem in &report.problems {
+                    println!("  won't rewrite: {problem}");
+                }
+                if report.dry_run && events.is_empty() {
+                    println!(
+                        "This list says nothing about which of these are unpublished. Name the ones that are with --event, then add --assert-unpublished --apply."
+                    );
+                }
+                println!("{}", report.note);
+                Ok(())
+            }
+        }
+        AssignmentCommands::Observe { command } => {
+            let record = match command {
+                AssignmentObserveCommands::List => {
+                    let records = store.observations()?;
+                    if json {
+                        return print_assignment_json(&records);
+                    }
+                    if records.is_empty() {
+                        println!(
+                            "No observations. An empty log is insufficient data, not a quiet team."
+                        );
+                    }
+                    for record in &records {
+                        println!("{}", observation_line(record));
+                    }
+                    return Ok(());
+                }
+                AssignmentObserveCommands::Capacity {
+                    idle_partition,
+                    idle_lanes,
+                    total_lanes,
+                    source,
+                    human_holds,
+                    note,
+                    observation,
+                } => store.observe_capacity(
+                    &assignment_observation(&observation)?,
+                    CapacityRequest {
+                        idle_partition: PartitionId::parse(&idle_partition)?,
+                        idle_lanes: IdleLaneCount(idle_lanes),
+                        total_lanes: total_lanes.map(LaneCount),
+                        source: ObservationSource::parse(&source)?,
+                        human_holds,
+                        note,
+                        supersedes: observation.supersedes.clone(),
+                    },
+                )?,
+                AssignmentObserveCommands::Attention {
+                    minutes,
+                    reason,
+                    source,
+                    occurred_at,
+                    partition,
+                    assignment,
+                    observation,
+                } => {
+                    let m = assignment_observation(&observation)?;
+                    store.observe_attention(
+                        &m,
+                        AttentionRequest {
+                            occurred_at: occurred_at
+                                .as_deref()
+                                .map(Timestamp::parse)
+                                .transpose()?
+                                .unwrap_or(m.at),
+                            partition: partition.as_deref().map(PartitionId::parse).transpose()?,
+                            minutes: Minutes(minutes),
+                            reason,
+                            source: ObservationSource::parse(&source)?,
+                            assignment_id: assignment,
+                            supersedes: observation.supersedes.clone(),
+                        },
+                    )?
+                }
+                AssignmentObserveCommands::Handoff {
+                    from_partition,
+                    to_partition,
+                    assignment,
+                    crossing_minutes,
+                    source,
+                    occurred_at,
+                    note,
+                    observation,
+                } => {
+                    let m = assignment_observation(&observation)?;
+                    store.observe_handoff(
+                        &m,
+                        HandoffRequest {
+                            occurred_at: occurred_at
+                                .as_deref()
+                                .map(Timestamp::parse)
+                                .transpose()?
+                                .unwrap_or(m.at),
+                            from_partition: PartitionId::parse(&from_partition)?,
+                            to_partition: PartitionId::parse(&to_partition)?,
+                            assignment_id: assignment,
+                            crossing_minutes: Minutes(crossing_minutes),
+                            source: ObservationSource::parse(&source)?,
+                            note,
+                            supersedes: observation.supersedes.clone(),
+                        },
+                    )?
+                }
+                AssignmentObserveCommands::Coverage {
+                    counter,
+                    covers_from,
+                    covers_until,
+                    source,
+                    note,
+                    observation,
+                } => store.observe_coverage(
+                    &assignment_observation(&observation)?,
+                    CoverageRequest {
+                        counter: counter.parse()?,
+                        covers_from: Timestamp::parse(&covers_from)?,
+                        covers_until: Timestamp::parse(&covers_until)?,
+                        source: ObservationSource::parse(&source)?,
+                        note,
+                        supersedes: observation.supersedes.clone(),
+                    },
+                )?,
+            };
+            if json {
+                print_assignment_json(&record)
+            } else {
+                println!("{}", observation_line(&record));
+                Ok(())
+            }
+        }
+        AssignmentCommands::Counters { at } => {
+            let counters = store.counters(assignment_timestamp(&at)?)?;
+            if json {
+                print_assignment_json(&counters)
+            } else {
+                println!("partition {}", counters.partition);
+                for (state, count) in &counters.states {
+                    println!("  {state}: {count}");
+                }
+                println!(
+                    "claim refusals duplicate={} stale={} other={}; finish refusals={}; offline conflicts={}; merge conflicts={} resolutions={}; outbox={}",
+                    counters.duplicate_claim_refusals, counters.stale_claim_refusals,
+                    counters.other_claim_refusals, counters.finish_refusals,
+                    counters.offline_conflicts, counters.merge_claim_conflicts,
+                    counters.merge_resolutions, counters.outbox_queued
+                );
+                for duration in &counters.ready_to_claim {
+                    println!(
+                        "  {} ready to claim: {}s",
+                        duration.assignment_id, duration.seconds
+                    );
+                }
+                for summary in &counters.build_output {
+                    for line in build_summary_lines(summary) {
+                        println!("{line}");
+                    }
+                }
+                println!(
+                    "D50 ({} observation(s), {} unreadable):",
+                    counters.d50.observations,
+                    counters.d50.unreadable_observations.len()
+                );
+                for threshold in counters.d50.thresholds() {
+                    println!(
+                        "  {}: {}: {}",
+                        threshold.counter,
+                        threshold.status.label(),
+                        assignments::one_line(&threshold.detail)
+                    );
+                    println!("    threshold: {}", threshold.threshold);
+                    if threshold.status == ThresholdStatus::Crossed {
+                        println!("    graduation: {}", threshold.graduation);
+                    }
+                }
+                for missing in &counters.unavailable {
+                    println!("  unavailable: {missing}");
+                }
+                Ok(())
+            }
+        }
+        AssignmentCommands::Doctor { at } => {
+            let report = store.doctor(assignment_timestamp(&at)?)?;
+            if json {
+                print_assignment_json(&report)?;
+            } else {
+                // "queued" is also an assignment state, and a store can hold
+                // seven queued assignments with an empty outbox, so this
+                // count says which queue it is.
+                println!(
+                    "partition {}: {} assignments, {} events, {} observations, {} in the outbox",
+                    report.partition,
+                    report.assignments,
+                    report.events,
+                    report.observations,
+                    report.outbox
+                );
+                for conflict in &report.conflicts {
+                    println!(
+                        "  {}: {}",
+                        conflict.name,
+                        assignments::one_line(&conflict.detail)
+                    );
+                }
+                for summary in &report.build_output {
+                    for line in build_summary_lines(summary) {
+                        println!("{line}");
+                    }
+                }
+                for note in &report.notes {
+                    println!("  note: {note}");
+                }
+            }
+            // Exit 3 for live trouble only; refused claims stay in the
+            // record without making a healthy store look broken forever.
+            if report.needs_attention() {
+                std::process::exit(3);
+            }
+            Ok(())
+        }
+        AssignmentCommands::Conflicts { at } => {
+            let conflicts = store.conflicts(assignment_timestamp(&at)?)?;
+            if json {
+                print_assignment_json(&conflicts)
+            } else {
+                for conflict in &conflicts {
+                    let who: Vec<String> = conflict
+                        .holder
+                        .iter()
+                        .map(|h| format!("holder: {h}"))
+                        .chain(
+                            conflict
+                                .attempted_by
+                                .iter()
+                                .map(|a| format!("attempted by: {a}")),
+                        )
+                        .collect();
+                    println!(
+                        "{}: {}{}",
+                        conflict.name,
+                        assignments::one_line(&conflict.detail),
+                        if who.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", who.join("; "))
+                        }
+                    );
+                }
+                if conflicts.is_empty() {
+                    println!("No conflicts.");
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -1742,10 +4224,33 @@ fn report_stored_body(field: &str, body: &str) {
     }
 }
 
+/// Run the CLI on a stack sized for its parser. Clap's debug frames for
+/// this many verbs — core, GitHub, and assignments together — outgrew a
+/// 2 MiB test thread and were already past a 2 MiB `ulimit -s` on the main
+/// thread, and boxing the subcommands doesn't shrink clap's own building
+/// frames. Sizing the stack we actually run on is the honest fix, and the
+/// one in-thread parser test uses this same helper.
+fn on_cli_stack<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .name("mb".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(work)
+        .expect("the CLI thread starts")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 fn main() {
-    if let Err(e) = run() {
+    if let Err(e) = on_cli_stack(run) {
         eprintln!("Error: {:#}", e);
-        std::process::exit(1);
+        // A lock wait that elapsed wrote nothing and is safe to retry, so it
+        // gets its own status instead of the general failure's 1.
+        let busy = e.downcast_ref::<lock::LockTimeout>().is_some()
+            || matches!(
+                e.downcast_ref::<assignments::AssignmentError>(),
+                Some(assignments::AssignmentError::LockBusy(_))
+            );
+        std::process::exit(if busy { lock::BUSY_EXIT_CODE } else { 1 });
     }
 }
 
@@ -3465,6 +5970,15 @@ fn run() -> Result<()> {
 
         Commands::MergeDriver { command } => run_merge_driver_command(command),
 
+        Commands::Assignment { command } => {
+            // Assignment code doesn't open Storage, because Storage bootstraps
+            // issue config and the layers shouldn't reach into each other. It
+            // also skips the command log, so opting in and rolling back leaves
+            // no assignment trace in core files.
+            let beads_dir = resolve_beads_dir(mb_beads_dir, db)?;
+            run_assignment_command(&beads_dir, *command, json)
+        }
+
         Commands::MbMigrate {
             to,
             dry_run,
@@ -3656,6 +6170,16 @@ fn get_storage(
     // 5. BEADS_DB environment variable (for upstream compatibility)
     // 6. Search for .minibeads first, then .beads, in current directory and ancestors
 
+    let beads_dir = resolve_beads_dir(mb_beads_dir, db)?;
+    if readonly {
+        Storage::open_readonly(beads_dir)
+    } else {
+        Storage::open(beads_dir)
+    }
+    .context("Failed to open storage")
+}
+
+fn resolve_beads_dir(mb_beads_dir: &Option<PathBuf>, db: &Option<PathBuf>) -> Result<PathBuf> {
     let beads_dir = if let Some(dir) = mb_beads_dir {
         // --mb-beads-dir: use directly
         dir.clone()
@@ -3689,12 +6213,7 @@ fn get_storage(
         find_beads_dir()?
     };
 
-    if readonly {
-        Storage::open_readonly(beads_dir)
-    } else {
-        Storage::open(beads_dir)
-    }
-    .context("Failed to open storage")
+    Ok(beads_dir)
 }
 
 fn find_beads_dir() -> Result<PathBuf> {
@@ -3964,44 +6483,47 @@ mod body_input_tests {
 
     #[test]
     fn github_sync_parses_intersecting_selection_flags() {
-        let cli = Cli::try_parse_from([
-            "mb",
-            "github",
-            "sync",
-            "minibeads-42",
-            "minibeads-43",
-            "--label",
-            "documentation",
-            "--label",
-            "review",
-            "--since",
-            "24h",
-            "--dry-run",
-        ])
-        .unwrap();
-        assert!(cli.command.is_read_only());
-        let Commands::Github {
-            command:
-                GithubCommands::Sync {
-                    issue_ids,
-                    labels,
-                    since,
-                    dry_run,
-                    ..
-                },
-            ..
-        } = cli.command
-        else {
-            panic!("expected GitHub sync command");
-        };
-        assert_eq!(issue_ids, ["minibeads-42", "minibeads-43"]);
-        assert!(labels
-            .iter()
-            .map(github::GithubSyncLabel::as_str)
-            .eq(["documentation", "review"]));
-        assert!(since.is_some());
-        assert!(dry_run);
-        assert!(Cli::try_parse_from(["mb", "github", "sync", "--label", " "]).is_err());
+        // The stack production runs on; clap's debug frames don't fit a
+        // test thread's default any more.
+        on_cli_stack(|| {
+            let cli = Cli::try_parse_from([
+                "mb",
+                "github",
+                "sync",
+                "minibeads-42",
+                "minibeads-43",
+                "--label",
+                "documentation",
+                "--label",
+                "review",
+                "--since",
+                "24h",
+                "--dry-run",
+            ])
+            .unwrap();
+            assert!(cli.command.is_read_only());
+            let Commands::Github { command, .. } = cli.command else {
+                panic!("expected GitHub sync command");
+            };
+            let GithubCommands::Sync {
+                issue_ids,
+                labels,
+                since,
+                dry_run,
+                ..
+            } = command
+            else {
+                panic!("expected GitHub sync command");
+            };
+            assert_eq!(issue_ids, ["minibeads-42", "minibeads-43"]);
+            assert!(labels
+                .iter()
+                .map(github::GithubSyncLabel::as_str)
+                .eq(["documentation", "review"]));
+            assert!(since.is_some());
+            assert!(dry_run);
+            assert!(Cli::try_parse_from(["mb", "github", "sync", "--label", " "]).is_err());
+        })
     }
 
     /// Inline stays inline when no file is given.
@@ -4115,5 +6637,121 @@ mod body_input_tests {
         )
         .expect_err("linking and editing in one command must not bypass the guard");
         assert!(err.to_string().contains("minibeads-2"));
+    }
+
+    #[test]
+    fn assignment_human_line_notes_a_task_absent_at_dispatch() {
+        let task = assignments::TaskRef::parse("agent-utils-3402").unwrap();
+        assert_eq!(
+            assignment_task_ref_label(Some(&task), false).as_deref(),
+            Some("task_ref=agent-utils-3402 (absent at dispatch)")
+        );
+        assert_eq!(
+            assignment_task_ref_label(Some(&task), true).as_deref(),
+            Some("task_ref=agent-utils-3402")
+        );
+        // No pointer at all isn't a dangling pointer, so it earns no note.
+        assert_eq!(assignment_task_ref_label(None, false), None);
+    }
+
+    /// The machine clock is an argument to `bounded_at`, so these tests put
+    /// it where they like and never read a real one.
+    fn at_clock() -> assignments::Timestamp {
+        assignments::Timestamp::parse("2026-12-24T12:00:00Z").unwrap()
+    }
+
+    fn at_flag(text: &str) -> Option<String> {
+        Some(text.to_owned())
+    }
+
+    #[test]
+    fn an_absent_at_is_the_machine_clock_for_every_use() {
+        for use_ in [AtUse::Lease, AtUse::Record] {
+            assert_eq!(
+                bounded_at(&None, at_clock(), false, use_).unwrap(),
+                at_clock()
+            );
+        }
+    }
+
+    #[test]
+    fn at_is_held_to_the_bound_on_both_sides_and_the_edge_is_inside() {
+        for use_ in [AtUse::Lease, AtUse::Record] {
+            for inside in [
+                "2026-12-24T12:00:00Z",
+                "2026-12-24T12:05:00Z",
+                "2026-12-24T11:55:00Z",
+                // The same instant written in another zone.
+                "2026-12-24T07:04:00-05:00",
+            ] {
+                let given = bounded_at(&at_flag(inside), at_clock(), false, use_).unwrap();
+                assert_eq!(
+                    given,
+                    assignments::Timestamp::parse(inside).unwrap(),
+                    "{inside}"
+                );
+            }
+            for outside in [
+                "2026-12-24T12:05:01Z",
+                "2026-12-24T11:54:59Z",
+                "2099-01-01T00:00:00Z",
+                "1970-01-01T00:00:00Z",
+                // A stray date a day off is the skew the counters would show.
+                "2026-12-23T12:00:00Z",
+            ] {
+                let refused = bounded_at(&at_flag(outside), at_clock(), false, use_)
+                    .expect_err(outside)
+                    .to_string();
+                assert!(refused.starts_with("at-outside-clock-bound:"), "{refused}");
+                assert!(refused.contains(outside), "{refused}");
+                assert!(
+                    refused.contains("MB_ASSIGNMENT_INJECTED_CLOCK"),
+                    "{refused}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_refusal_names_what_the_time_is_used_for() {
+        let stray = at_flag("2099-01-01T00:00:00Z");
+        let lease = bounded_at(&stray, at_clock(), false, AtUse::Lease)
+            .unwrap_err()
+            .to_string();
+        let record = bounded_at(&stray, at_clock(), false, AtUse::Record)
+            .unwrap_err()
+            .to_string();
+        assert!(lease.contains("lease expiry"), "{lease}");
+        assert!(!record.contains("lease expiry"), "{record}");
+        assert!(record.contains("counters bucket by it"), "{record}");
+        // The gap is in the message so a caller sees how far off the date was.
+        let a_day_ahead = bounded_at(
+            &at_flag("2026-12-25T12:00:00Z"),
+            at_clock(),
+            false,
+            AtUse::Record,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            a_day_ahead.contains("is 86400 seconds from"),
+            "{a_day_ahead}"
+        );
+    }
+
+    #[test]
+    fn a_lifted_bound_takes_any_date_and_still_refuses_one_that_is_not_a_date() {
+        for use_ in [AtUse::Lease, AtUse::Record] {
+            for modelled in ["1970-01-01T00:00:00Z", "2099-01-01T00:00:00Z"] {
+                assert_eq!(
+                    bounded_at(&at_flag(modelled), at_clock(), true, use_).unwrap(),
+                    assignments::Timestamp::parse(modelled).unwrap()
+                );
+            }
+            let garbled = bounded_at(&at_flag("yesterday"), at_clock(), true, use_)
+                .unwrap_err()
+                .to_string();
+            assert!(garbled.contains("invalid timestamp"), "{garbled}");
+        }
     }
 }

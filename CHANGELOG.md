@@ -6,6 +6,147 @@ issue tracker; the binary is named `mb`.
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-12-24
+
+### Changed
+
+- A merged dependency cycle holds its members instead of quarantining one
+  edge. Two machines that each admit one edge now keep both: none is ready,
+  the claim door names the cycle and who wrote each edge, and doctor reports
+  it until a coordinator removes an edge. An older mb keeps one edge, so
+  rebuild every lane before relying on the hold.
+
+## [0.31.0] - 2026-12-24
+
+### Added
+
+- **`mb assignment amend` changes a live writable set by name.** A coordinator
+  can widen or narrow its prefixes for a recorded reason, and earlier checks
+  stop counting either way. An older `mb` reads the new event kind as
+  unreadable and fences mutations on that store, so rebuild every lane before
+  amending a shared store.
+
+## [0.30.0] - 2026-12-24
+
+### Added
+
+- **`mb assignment`: typed operational assignments, opt-in per store.**
+  Nothing exists until `mb assignment init --partition NAME` runs, and
+  ordinary issue commands never read or mention assignment state. An
+  assignment may point at a human issue through its `task_ref`; issues never
+  point back. Deleting `assignments/` rolls a store back, though that is not a
+  supported downgrade path. The verbs are `init`, `create`, `backfill`,
+  `backfill-decision`, `list`, `show`, `ready`, `claim`, `renew`, `release`,
+  `takeover`, `resolve-merge`, `dep`, `evidence`, `deliverable`,
+  `deliverable-head`, `link-message`, `state`, `report`, `close`, `reopen`,
+  `abandon`, `outbox`, `check-writable`, `recycle-plan`, `recycle`, `prune`
+  (which only reports in this release), `redact`, `observe`, `counters`,
+  `doctor`, and `conflicts`. Every mutation carries an operation id (a retry
+  reuses it and gets the original result) and an actor identity, which
+  `MB_ASSIGNMENT_REGISTRY`, `MB_ASSIGNMENT_LANE`, and
+  `MB_ASSIGNMENT_GENERATION_DIGEST` supply once per session; `--json` covers
+  scripts. A second `init` adds the scratch root, coordinator lane, and
+  standing lanes a store lacks, names each addition, and refuses a different
+  partition or scratch root before anything is written.
+- **Claims, authority, and the typed finish door.** `claim` hands out the next
+  claim generation, and every later holder verb carries it as
+  `--claim-generation`, so a superseded session is refused as stale instead of
+  moving the assignment. `claim` itself may pass the generation it is about to
+  hand out (1 for a first claim) or omit it. Holder work needs the active
+  holder. Dependency edits, closing, reopening, abandoning, releasing work
+  outright, and recycling belong to a lane the store's config declares as
+  coordinator. Actors are self-asserted, so this is protocol, not security.
+  `report` (finished, blocked, or waiting) prints the `DONE:`/`BLOCKED:` line
+  generated from the record; a refused finish stays in the journal with the
+  missing fact named and exits 75.
+- **A git merge freezes competing claims instead of picking one.** Two
+  machines claiming or taking over one assignment from a common base leave it
+  at its pre-merge state with a `merge-claim-conflict` naming the contenders
+  and their operations. Every later event is quarantined in the journal rather
+  than discarded, and independent work and new dispatch keep going.
+  `mb assignment resolve-merge --winner-op OP` records a coordinator's choice
+  as an ordinary journal event, replays the chosen claim and the work that
+  followed it, and fences every earlier token at a fresh generation. Growing
+  records such as evidence fold from either side without a person, and
+  concurrent dependency edges that close a cycle quarantine one as
+  `cyclic-dependency`. An event this binary cannot read (conflict markers, or
+  a kind or variant from a newer binary) fences every mutation while reads
+  stay available.
+- **Optional disk declarations.** A dispatch may declare a writable set,
+  scratch allocations, and build-output directories (`--build-dir`, with one
+  shared `--build-byte-bound`). `check-writable` measures the declared paths
+  and trees itself, in allocated bytes with the apparent size beside them,
+  counts a hardlink once, never follows a symlink, and exits 65 when a path is
+  outside the set or a tree is over its bound (the human refusal goes to
+  stderr and the `--json` verdict stays on stdout). The finish door refuses
+  without a check at the current claim generation. `recycle-plan` shows what a
+  recycle would remove, keep, and why; `recycle` removes only scratch
+  allocations and build trees this store prepared, after rechecking the plan,
+  and keeps and reports anything unknown, unsure, shared, or pinned. A
+  relative scratch root resolves against the beads directory, so it travels
+  with a committed store. Every locked section that walks trees spends one
+  shared budget (a million entry visits and 2 GiB of hashed content), and a
+  tree that does not fit is kept by name rather than stalling the store.
+- **`mb assignment observe` and `counters`.** `observe` appends typed capacity
+  samples, coordinator attention, partition handoffs, and coverage
+  attestations to their own collection under `assignments/observations/`.
+  `counters` reads the assignment plan's five D50 thresholds, each reported as
+  crossed, not crossed, or insufficient data, with its window and denominator.
+  `doctor` and `conflicts` report store health and every named conflict;
+  `doctor`, `outbox flush`, and `recycle` exit 3 when live trouble needs a
+  person.
+- **Portable references and unknown fields.** Assignment admission, the
+  offline outbox, and observations refuse an absolute local path in evidence,
+  deliverable heads, handoff and validation pointers, non-code output, and an
+  observation's source, including a path inside a command and `file://` URLs.
+  Records written before the rule still read unchanged. `mb assignment redact`
+  is a coordinator verb and a dry run by default; it rewrites such paths in
+  events named with `--event` and asserted unpublished, and records who
+  changed what in the envelope as `mb_redactions`. Fields this binary does not
+  know are kept at every depth and covered by the event hash, so editing one
+  without resealing quarantines the event as `altered-event-hash`.
+- **`mb assignment` refuses a distant `--at`.** A verb that records or judges
+  `--at` holds it within five minutes of this machine's clock, because a
+  lease verb judges expiry against it and the counters bucket by it; the
+  refusal is `at-outside-clock-bound`. `MB_ASSIGNMENT_INJECTED_CLOCK=1` lifts
+  the bound for fixtures and drills that model time on purpose. A reader's
+  `--at` (counters, doctor, conflicts) records nothing and stays unbounded.
+
+### Changed
+
+- **The store lock waits two minutes and exits 69 when that elapses.** It used
+  to give up after about five seconds with a generic failure and exit 1.
+  Waiters now poll at least every 50 ms for two minutes of elapsed time, then
+  exit 69 ("store busy": nothing was written, so a retry is safe), and
+  `MB_LOCK_WAIT_MS` replaces the wait for one process. An empty or unreadable
+  lock file stops wedging the store after a 30-second grace for an older
+  binary's PID write.
+- Atomic store writes also sync the parent directory on Unix, so a crash
+  cannot lose the rename of a write that was already reported final.
+- JSON input is parsed with `serde_json`'s `float_roundtrip`, so a long
+  decimal parses to the nearest `f64` and prints back as written instead of a
+  nearby value.
+- `mb` runs its command line on a thread with a 16 MiB stack, so the larger
+  command set cannot overflow the default stack when clap builds its parser in
+  a debug build.
+
+### Fixed
+
+- **A stale lock could be reclaimed by two processes at once, so both held the
+  store.** The lock read a dead PID and deleted the file unconditionally, and
+  releasing removed whatever sat at the lock path; twelve rounds of 24
+  claimants over a dead holder's lock handed one assignment to two lanes. A
+  lock is now created by linking a fully written `pid token` file into place.
+  On Unix the process judging an existing lock holds an exclusive `flock` on
+  that inode and rechecks that the path still names it, and releasing removes
+  only the file this process created. A holder is recognized as dead by its
+  recorded start time and boot, so a recycled PID, a zombie, and a lock from
+  before a reboot no longer count as held. A lock that recorded a PID namespace
+  this process cannot read counts as held. Old and new binaries still exclude
+  each other for a live holder, but an older `mb` in another PID namespace can
+  still take a live holder's lock, and Windows keeps a narrowed race rather
+  than a closed one because the `flock` is Unix only.
+
 ## [0.29.0] - 2026-10-03
 
 ### Added

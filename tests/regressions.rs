@@ -646,8 +646,19 @@ fn jsonl_sync_waits_for_the_database_lock_instead_of_writing_through_it() {
     let (_temp, storage) = fixture(IssueStorageLayout::Flat);
     create(&storage, "r-1", "keep").unwrap();
     let _lock = minibeads::lock::Lock::acquire(&storage.get_beads_dir()).unwrap();
-    let output = run_cli(&storage, &["sync"]);
+    // The default wait is two minutes, priced from the walk budget the
+    // longest locked sections spend (`assignments::walk`), so this test
+    // asks for a short one.
+    let output = Command::new(env!("CARGO_BIN_EXE_mb"))
+        .env("MB_LOCK_WAIT_MS", "300")
+        .args(["--mb-no-cmd-logging", "--json", "--mb-beads-dir"])
+        .arg(storage.get_beads_dir())
+        .arg("sync")
+        .output()
+        .unwrap();
     assert!(!output.status.success());
+    // A wait that elapsed is retryable and says so with its own status.
+    assert_eq!(output.status.code(), Some(69), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("Failed to acquire lock"));
     assert!(!storage.get_beads_dir().join("issues.jsonl").exists());
 }
@@ -969,4 +980,92 @@ fn readonly_reads_do_not_bootstrap_or_log_and_refuse_recovery() {
         fs::read_to_string(&journal).unwrap(),
         "pending recovery sentinel"
     );
+}
+
+/// Git hands `merge.<name>.driver` its three versions as bare temporary
+/// filenames in the working tree (`.merge_file_a12345`), so `OURS` has an empty
+/// parent. Writing the merged bytes there must work like any other path: the
+/// first version of the directory sync after the rename tried to open `""`,
+/// merged correctly, and then exited nonzero so git left clean merges
+/// conflicted.
+#[test]
+fn merge_driver_writes_its_result_to_a_bare_filename() {
+    let run = |base: &str, ours: &str, theirs: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".merge_file_o1"), base).unwrap();
+        fs::write(dir.path().join(".merge_file_a1"), ours).unwrap();
+        fs::write(dir.path().join(".merge_file_b1"), theirs).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_mb"))
+            .current_dir(dir.path())
+            .args([
+                "merge-driver",
+                "run",
+                ".merge_file_o1",
+                ".merge_file_a1",
+                ".merge_file_b1",
+                "--marker-size",
+                "7",
+                "--path",
+                "notes.txt",
+            ])
+            .output()
+            .expect("run the actual CLI binary");
+        let merged = fs::read_to_string(dir.path().join(".merge_file_a1")).unwrap();
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".mb-write-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "staging file left behind: {leftovers:?}"
+        );
+        (output, merged)
+    };
+
+    let (output, merged) = run("a\nb\nc\n", "A\nb\nc\n", "a\nb\nC\n");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "a clean merge must exit 0 so git keeps it: {stderr}"
+    );
+    assert_eq!(merged, "A\nb\nC\n");
+    assert!(!stderr.contains("Failed to write"), "{stderr}");
+
+    let (output, merged) = run("a\n", "ours\n", "theirs\n");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a real conflict is exit 1, not an error: {stderr}"
+    );
+    assert!(
+        merged.contains("<<<<<<<") && merged.contains(">>>>>>>"),
+        "{merged}"
+    );
+    assert!(!stderr.contains("Failed to write"), "{stderr}");
+}
+
+/// `mb sync --jsonl <name>` with a bare name outside the database writes through
+/// `atomic_write` too, so it hit the same empty parent as the merge driver:
+/// the file was written and the command then exited 1.
+#[test]
+fn sync_writes_a_jsonl_file_named_by_a_bare_filename() {
+    let dir = tempfile::tempdir().unwrap();
+    let mb = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_mb"))
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .expect("run the actual CLI binary")
+    };
+    assert!(mb(&["init", "--prefix", "t"]).status.success());
+    assert!(mb(&["create", "bare name probe"]).status.success());
+    let output = mb(&["sync", "--jsonl", "bare.jsonl"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    let written = fs::read_to_string(dir.path().join("bare.jsonl")).unwrap();
+    assert!(written.contains("bare name probe"), "{written}");
 }
