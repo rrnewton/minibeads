@@ -24,6 +24,12 @@ The binary composes safe-Rust modules around Markdown issue storage:
 - `diff3.rs` is the line-level three-way merge and conflict-hunk writer under it.
 - `merge_driver.rs` implements `mb merge-driver run|install|show`: git's merge
   driver protocol, path classification, and `git config`/`.gitattributes` setup.
+- `output.rs` shadows `print!`, `println!`, `eprint!` and `eprintln!` for the
+  whole binary (it is declared first, with `#[macro_use]`, and macro scope is
+  textual). A closed pipe, as in `mb list | head -1`, ends that stream quietly
+  instead of panicking, and the command keeps its own exit status; any other
+  write failure still panics as std's macros do. Plain `println!` in a new module
+  gets this for free. `tests/closed_pipe.rs` pins it against the real binary.
 
 GitHub field synchronization follows this sequence: select local issues, read the
 remote snapshot, derive a three-way plan from the common checkpoint, revalidate

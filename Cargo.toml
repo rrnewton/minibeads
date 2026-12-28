@@ -1,6 +1,6 @@
 [package]
 name = "minibeads"
-version = "0.29.0"
+version = "0.32.0"
 edition = "2021"
 rust-version = "1.87"
 description = "A minimal, markdown-based drop-in replacement for the beads issue tracker"
@@ -42,7 +42,16 @@ required-features = ["test-tools"]
 clap = { version = "4.5", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_yaml = "0.9"
-serde_json = "1.0"
+# Deliberately no preserve_order, but this line can't pin it off: Cargo has
+# no negative features, and unification would let any future dependency
+# enable it. Assignment hashes therefore sort object keys themselves in
+# canonical_hash rather than resting on serde_json's map, so enabling the
+# feature elsewhere wouldn't change a hash. float_roundtrip is the other
+# half of the same problem, and this line can pin it on: without it
+# serde_json parses a long decimal to a nearby f64 it doesn't print back,
+# so an unknown field like 123456789.123456789 sealed, wrote, and then
+# failed its own hash on the next read.
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 chrono = { version = "0.4", features = ["serde"] }
 anyhow = "1.0.103"
 thiserror = "2.0"
