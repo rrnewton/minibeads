@@ -983,24 +983,49 @@ root are and what its lane, aggregate, and salvage quotas are, because those
 are coordinator decisions rather than defaults, and a re-init can add them to
 a store that lacks them without moving them later.
 
-The receipt is the hook a teardown or remote adapter reads, and it has four
-shapes. Exported is the only one that allows deleting the slot. Refused and
-partial keep it, and lost says the slot root wasn't there, with the named
-objects as the loss report. Quotas are judged over the whole export before a
-byte moves, expired bytes included, while upload failures are the partial
-case: each item that reads back is recorded before the next starts, and a
-retry under the same operation id attempts only what's missing. The operation
-is stable per incarnation and nothing more. With `--rescue-required`, which
-teardown always passes, the declared bundle of unpushed commits and
-uncommitted changes has to be collectable or the export refuses whole as
-`rescue-missing`; the bundle counts against the salvage quota rather than the
-evidence bounds. A request may also carry its deadline as T0 plus the quiesce
+The receipt is the hook a teardown or remote adapter reads, and it has three
+shapes. Exported is the only one that allows deleting the slot, while refused
+and partial keep it. Lost isn't a fourth shape, because a synchronous call on
+a vanished node returns nothing at all; a slot root that isn't there refuses
+by name as `slot-root-missing` on the live call, and that refusal says nothing
+about the node. Quotas are judged over the whole export before a byte moves,
+expired bytes included, while upload failures are the partial case: each item
+that reads back is recorded before the next starts, and a retry under the same
+operation id attempts only what's missing. The operation is stable per
+incarnation and nothing more.
+
+`mb assignment export-status --op OP` is the reconciliation a coordinator
+asks for once the platform reports a reservation gone. The channel frames
+each operation in the journal before it collects a byte, refused attempts
+included, so the reading can name the assignment beside all of what it holds,
+some of it, or nothing. An object counts as held only while the journal still
+carries it and its destination still produces the recorded hash, and an
+operation the channel never saw reads as refused with nothing held rather than
+as an error. Recording the result belongs to the coordinator, since its row
+isn't this store's to write.
+
+With `--rescue-required`, which teardown always passes, the rescue has to be
+present or proven empty. The reaper makes a present bundle on its own side,
+after quiesce, with `git bundle` and `git stash create`; this channel doesn't
+run git, so it accepts the bytes at the declared path, verifies them by hash
+on the read-back, and charges them to the salvage quota rather than the
+evidence bounds. A clean lane has no bundle to make, so the reaper sends an
+empty rescue instead: HEAD, its upstream comparison, and a clean porcelain
+status captured after quiesce, which the receipt and the journal both carry.
+A bundle that actually arrives wins over the record, a record that doesn't
+prove the lane clean settles nothing, and `rescue-missing` means the export
+had neither one. A request may also carry its deadline as T0 plus the quiesce
 and export budgets, so both sides compute one instant, although the adapter
 owns the timer: the door doesn't read a clock during a copy.
 
 Provenance rides in the journal as one `output-exported` event per object,
 naming the assignment, commit, hash, destination, expiry, and the owner
-record the lane's quota rides on. That owner stays an opaque name until the
+record the lane's quota rides on, beside an `output-export-started` frame
+per operation and an `output-export-rescue-proven-empty` record when a clean
+lane settles its rescue that way. The same bytes a later incarnation
+re-exports get an event of their own, although the fold keeps one provenance
+record, because a status reading has to know that operation holds the object
+rather than an earlier version of it. That owner stays an opaque name until the
 admission ledger agrees its shape, and this code doesn't invent the ledger:
 it counts quotas from the journal and carries the reference. New event kinds
 rather than nested fields are deliberate, for the amendment's reason, since an
@@ -1016,9 +1041,12 @@ names undeclared bytes as staying behind without inventorying them with sizes,
 since walking a slot under the store lock needs the walk budget recycling has.
 Outputs are declared at dispatch only, so evidence nobody foresaw needs a
 redispatch until there's an amendment verb for declarations. One expiry covers
-one export, a re-export of the same bytes doesn't extend it, files are read
-into memory whole, and the store lock covers the copies, which a real cold
-backend should replace with a reservation phase. The local directory standing
+one export, a re-export of the same bytes doesn't extend it, and a framed
+operation id won't take a different request even when its first attempt
+landed nothing, although a retry may always supply the bundle or the proof
+that attempt lacked. Files are read into memory whole, a status reading
+re-reads what it calls held the same way, and the store lock covers the
+copies, which a real cold backend should replace with a reservation phase. The local directory standing
 in for cold storage won't overwrite a corrupt object, so a read-back keeps
 failing by name until a person clears it. Doctor and the counters don't read
 exports yet, and nothing here has run against a real slot or a real store.

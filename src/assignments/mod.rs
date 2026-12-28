@@ -48,9 +48,10 @@ pub use observations::{
     ReadyToClaimCounter, ReadyWorkSample, ThresholdReport, ThresholdStatus,
 };
 pub use outputs::{
-    DeclaredOutput, ExportDeadline, ExportReceipt, ExportRequest, ExportStatus, ExportedOutput,
-    KeptOutput, OutputCitation, OutputDestination, OutputKind, OutputPruneReport, OutputRefusal,
-    OutputsConfig, PrunedOutput, RecordedOutput, RescueRequirement, DEFAULT_SMALL_TEXT_MAX_BYTES,
+    DeclaredOutput, EmptyRescue, ExportDeadline, ExportOperation, ExportReceipt, ExportRequest,
+    ExportStatus, ExportStatusReport, ExportedOutput, KeptOutput, OutputCitation,
+    OutputDestination, OutputKind, OutputPruneReport, OutputRefusal, OutputsConfig, PrunedOutput,
+    RecordedExportOperation, RecordedOutput, RescueRequirement, DEFAULT_SMALL_TEXT_MAX_BYTES,
 };
 pub use redact::{RedactReport, RedactedEvent, RedactionChange};
 pub use store::{
@@ -348,6 +349,12 @@ string_id!(
     "commit",
     validate_opaque,
     "The commit an exported output describes, as the exporter names it. This layer doesn't run git, so it's provenance rather than a verified head."
+);
+string_id!(
+    UpstreamRef,
+    "upstream",
+    validate_opaque,
+    "The upstream an empty rescue compared HEAD against, as the reaper names it, for example origin/main. This layer doesn't run git, so it records the reaper's comparison rather than making its own."
 );
 string_id!(
     ObservationSource,
@@ -2122,6 +2129,29 @@ pub enum EventKind {
         #[serde(flatten)]
         extra: Map<String, Value>,
     },
+    /// The frame of one export operation, admitted before the channel
+    /// collects a byte. A call that crashes or vanishes mid-export
+    /// returns nothing, so the frame is what lets a later
+    /// `export_status(operation_id)` name the assignment, the declared
+    /// outputs, and the rescue requirement beside whatever objects
+    /// actually landed. The event's own operation is the export's
+    /// operation, which spends that id in the journal's one namespace.
+    OutputExportStarted {
+        operation: Box<ExportOperation>,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    },
+    /// The reaper's proof that a required rescue had nothing to carry:
+    /// HEAD, its upstream comparison, and a clean porcelain status
+    /// captured after quiesce. It rides separately from the frame
+    /// because a retry may supply a proof the first attempt lacked,
+    /// while the operation it belongs to stays the same.
+    OutputExportRescueProvenEmpty {
+        operation_id: OpId,
+        empty_rescue: Box<EmptyRescue>,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    },
     /// One declared output that read back from its destination, with its
     /// provenance. A new kind rather than a field nested in an old one,
     /// for the amendment's reason: an older binary that merely preserved
@@ -2183,6 +2213,14 @@ impl EventKind {
                 check_portable_ref("deliverable head", &head.head)
             }
             Self::FinishClaimed { request, .. } => request.check_refs(),
+            Self::OutputExportStarted { operation, .. } => {
+                check_portable_ref("export operation commit", operation.commit.as_str())?;
+                check_portable_ref("export operation owner record", operation.owner.as_str())
+            }
+            Self::OutputExportRescueProvenEmpty { empty_rescue, .. } => {
+                check_portable_ref("empty rescue head", empty_rescue.head.as_str())?;
+                check_portable_ref("empty rescue upstream", empty_rescue.upstream.as_str())
+            }
             Self::OutputExported { output, .. } => {
                 check_portable_ref("exported output commit", output.commit.as_str())?;
                 check_portable_ref("exported output owner record", output.owner.as_str())
@@ -2217,6 +2255,8 @@ impl EventKind {
             Self::Released { .. } => "released",
             Self::Abandoned { .. } => "abandoned",
             Self::Recycled { .. } => "recycled",
+            Self::OutputExportStarted { .. } => "output-export-started",
+            Self::OutputExportRescueProvenEmpty { .. } => "output-export-rescue-proven-empty",
             Self::OutputExported { .. } => "output-exported",
             Self::OutputPruned { .. } => "output-pruned",
             Self::OutputCited { .. } => "output-cited",

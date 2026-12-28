@@ -11983,8 +11983,38 @@ fn export_request(slot: &Path, owner: &str, expires: i64) -> ExportRequest {
         owner: OwnerRecordRef::parse(owner).unwrap(),
         expires_at: at(expires),
         rescue: RescueRequirement::NotRequired,
+        empty_rescue: None,
         deadline: None,
     }
+}
+
+/// The reaper's reading of a clean lane: HEAD is the export's commit,
+/// nothing stands ahead of the upstream, and the porcelain status came
+/// back clean after the quiesce. Being behind is ordinary, since the
+/// upstream may have moved while the lane sat frozen.
+fn proven_empty() -> EmptyRescue {
+    EmptyRescue {
+        head: CommitRef::parse("abc123").unwrap(),
+        upstream: UpstreamRef::parse("origin/main").unwrap(),
+        ahead: 0,
+        behind: 2,
+        porcelain_status: String::new(),
+        quiesced_at: at(25),
+        captured_at: at(28),
+        extra: Default::default(),
+    }
+}
+
+fn remaining_names(reading: &ExportStatusReport) -> Vec<&str> {
+    reading
+        .remaining
+        .iter()
+        .map(|problem| problem.name.as_str())
+        .collect()
+}
+
+fn op(value: &str) -> OpId {
+    OpId::parse(value).unwrap()
 }
 
 fn slot_with(f: &Fixture, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
@@ -12423,7 +12453,7 @@ fn exported_same_evidence_from_two_lanes_lands_once() {
 }
 
 #[test]
-fn exported_rescue_is_required_separately_bounded_and_a_gone_slot_is_lost() {
+fn exported_rescue_is_required_separately_bounded_and_a_gone_slot_refuses_by_name() {
     let f = Fixture::new();
     let (tree, cold) = configure_outputs(&f, 5, 1_000, 1_000);
     f.dispatch_with("a", |facts| {
@@ -12438,9 +12468,10 @@ fn exported_rescue_is_required_separately_bounded_and_a_gone_slot_is_lost() {
         .unwrap();
     assert_eq!(receipt.status, ExportStatus::Refused);
     assert_eq!(refusal_names(&receipt), ["rescue-missing"]);
+    assert!(receipt.empty_rescue.is_none());
 
-    // Declared but not collectable refuses the export whole, handoff
-    // included, rather than landing evidence over unrescued work.
+    // Neither a collectable bundle nor a proof refuses the export whole,
+    // handoff included, rather than landing evidence over unrescued work.
     f.dispatch_with("b", |facts| {
         facts.outputs = vec![
             declared("handoff", OutputKind::CoordinationText, "h.md"),
@@ -12488,21 +12519,604 @@ fn exported_rescue_is_required_separately_bounded_and_a_gone_slot_is_lost() {
     assert_eq!(refusal_names(&receipt), ["outputs-lane-quota"]);
     assert_eq!(snapshot(&cold).len(), 1);
 
-    // The node vanished before the export could finish.
+    // A slot root that isn't there is a refusal on this live call. It
+    // doesn't claim the node vanished, since a call on a vanished node
+    // returns nothing at all; the frame this attempt admitted is what
+    // lets a later status reading name the handoff instead.
     f.dispatch_with("d", |facts| {
         facts.outputs = vec![declared("handoff", OutputKind::CoordinationText, "h.md")];
     });
     let receipt = f
         .store
         .export_outputs(
-            &f.m(coord(), 30),
+            &manual("export-d", coord(), 30),
             &id("d"),
             export_request(&f.work_root().join("slot-d-gone"), "lane-w1", 100_000),
         )
         .unwrap();
-    assert_eq!(receipt.status, ExportStatus::Lost, "{receipt:?}");
+    assert_eq!(receipt.status, ExportStatus::Refused, "{receipt:?}");
     assert!(!receipt.teardown_allowed);
-    assert_eq!(refusal_names(&receipt), ["node-lost"]);
+    assert_eq!(refusal_names(&receipt), ["slot-root-missing"]);
+    assert!(receipt.refused[0]
+        .detail
+        .contains("says nothing about the node"));
+    let reading = f.store.export_status(&op("export-d")).unwrap();
+    assert_eq!(reading.assignment_id, Some(id("d")));
+    assert_eq!(reading.status, ExportStatus::Refused, "{reading:?}");
+    assert!(reading.exported.is_empty());
+    assert_eq!(remaining_names(&reading), ["output-not-held"]);
+    assert_eq!(
+        reading.remaining[0]
+            .output_id
+            .as_ref()
+            .map(|id| id.as_str()),
+        Some("handoff")
+    );
+}
+
+#[test]
+fn exported_clean_lane_proves_its_rescue_empty_instead_of_bundling_nothing() {
+    let f = Fixture::new();
+    // The salvage bound holds one byte, because a proof in the journal
+    // isn't salvage and shouldn't spend any of it.
+    let (_tree, cold) = configure_outputs(&f, 10_000, 100_000, 1);
+    let fake = HalfUploadCold {
+        inner: LocalColdStore::new(cold.clone()),
+        remaining: Cell::new(0),
+    };
+    f.dispatch_with("a", |facts| {
+        facts.outputs = vec![
+            declared("handoff", OutputKind::CoordinationText, "handoff.md"),
+            declared("evidence", OutputKind::LargeEvidence, "evidence.bin"),
+            declared("rescue", OutputKind::RescueBundle, "rescue.bundle"),
+        ];
+    });
+    // The reaper quiesced a clean lane, so it made no bundle at all.
+    let slot = slot_with(
+        &f,
+        "slot-a",
+        &[
+            ("handoff.md", b"the handoff\n"),
+            ("evidence.bin", b"\x00\x01evidence"),
+        ],
+    );
+    let mut request = export_request(&slot, "lane-w1", 100_000);
+    request.rescue = RescueRequirement::Required;
+    request.empty_rescue = Some(proven_empty());
+    request.deadline = Some(ExportDeadline {
+        t0: at(0),
+        quiesce_seconds: 300,
+        export_seconds: 1_200,
+    });
+    let receipt = f
+        .store
+        .export_with(
+            &manual("export-a", coord(), 30),
+            &id("a"),
+            request.clone(),
+            Some(&fake),
+        )
+        .unwrap();
+    assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
+    assert!(receipt.teardown_allowed);
+    assert_eq!(receipt.exported.len(), 2);
+    assert!(receipt.refused.is_empty());
+    assert_eq!(receipt.empty_rescue, Some(proven_empty()));
+    assert_eq!(snapshot(&cold).len(), 1, "only the evidence travels cold");
+    let view = f.store.show(&id("a")).unwrap();
+    assert_eq!(view.exported_outputs.len(), 2);
+    assert_eq!(view.export_operations.len(), 1);
+    assert_eq!(view.export_operations[0].empty_rescue, Some(proven_empty()));
+
+    // The slot dies, and the channel still holds all of it. A retry that
+    // recaptures the clean lane at a later time gets the proof the
+    // channel accepted, since a new capture time shouldn't spend the
+    // incarnation's operation.
+    fs::remove_dir_all(&slot).unwrap();
+    let reading = f
+        .store
+        .export_status_with(&op("export-a"), Some(&fake))
+        .unwrap();
+    assert_eq!(reading.status, ExportStatus::Exported, "{reading:?}");
+    assert!(reading.teardown_allowed);
+    assert_eq!(reading.exported.len(), 2);
+    assert_eq!(reading.empty_rescue, Some(proven_empty()));
+    assert_eq!(reading.deadline, Some(at(1_500)));
+    request.empty_rescue = Some(EmptyRescue {
+        captured_at: at(35),
+        behind: 3,
+        ..proven_empty()
+    });
+    let retry = f
+        .store
+        .export_with(
+            &manual("export-a", coord(), 40),
+            &id("a"),
+            request,
+            Some(&fake),
+        )
+        .unwrap();
+    assert_eq!(retry.status, ExportStatus::Exported, "{retry:?}");
+    assert_eq!(retry.empty_rescue, Some(proven_empty()));
+
+    // A lane that declared only its rescue still gets an exported
+    // answer from the proof, and so does one that declared no bundle
+    // for the proof to stand in for.
+    f.dispatch_with("b", |facts| {
+        facts.outputs = vec![declared(
+            "rescue",
+            OutputKind::RescueBundle,
+            "rescue.bundle",
+        )];
+    });
+    let slot_b = f.work_root().join("slot-b");
+    fs::create_dir_all(&slot_b).unwrap();
+    let mut request = export_request(&slot_b, "lane-w1", 100_000);
+    request.rescue = RescueRequirement::Required;
+    request.empty_rescue = Some(proven_empty());
+    let receipt = f
+        .store
+        .export_with(
+            &manual("export-b", coord(), 30),
+            &id("b"),
+            request,
+            Some(&fake),
+        )
+        .unwrap();
+    assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
+    assert!(receipt.teardown_allowed);
+    assert!(receipt.exported.is_empty());
+    assert_eq!(receipt.empty_rescue, Some(proven_empty()));
+    f.dispatch_with("c", |facts| {
+        facts.outputs = vec![declared("handoff", OutputKind::CoordinationText, "h.md")];
+    });
+    let slot_c = slot_with(&f, "slot-c", &[("h.md", b"hi\n")]);
+    let mut request = export_request(&slot_c, "lane-w1", 100_000);
+    request.rescue = RescueRequirement::Required;
+    request.empty_rescue = Some(proven_empty());
+    let receipt = f
+        .store
+        .export_with(
+            &manual("export-c", coord(), 30),
+            &id("c"),
+            request,
+            Some(&fake),
+        )
+        .unwrap();
+    assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
+    assert_eq!(receipt.empty_rescue, Some(proven_empty()));
+
+    // A proof nobody asked for is a caller error, not a record the
+    // channel quietly keeps.
+    let mut request = export_request(&slot_c, "lane-w1", 100_000);
+    request.empty_rescue = Some(proven_empty());
+    error_named(
+        f.store
+            .export_outputs(&manual("export-loose", coord(), 30), &id("c"), request),
+        "doesn't require the rescue",
+    );
+}
+
+#[test]
+fn exported_a_record_that_doesnt_prove_the_lane_clean_leaves_the_rescue_missing() {
+    let f = Fixture::new();
+    let (tree, cold) = configure_outputs(&f, 10_000, 100_000, 10_000);
+    let fake = HalfUploadCold {
+        inner: LocalColdStore::new(cold.clone()),
+        remaining: Cell::new(0),
+    };
+    // Ahead of the upstream, dirty, captured before the quiesce, and
+    // naming another HEAD: each one leaves the export with neither a
+    // bundle nor a proof, which is the whole meaning of rescue-missing.
+    let unproven = [
+        EmptyRescue {
+            ahead: 1,
+            ..proven_empty()
+        },
+        EmptyRescue {
+            porcelain_status: " M src/lib.rs\n".into(),
+            ..proven_empty()
+        },
+        EmptyRescue {
+            captured_at: at(20),
+            ..proven_empty()
+        },
+        EmptyRescue {
+            head: CommitRef::parse("def456").unwrap(),
+            ..proven_empty()
+        },
+    ];
+    for (index, proof) in unproven.into_iter().enumerate() {
+        let name = format!("lane-{index}");
+        f.dispatch_with(&name, |facts| {
+            facts.outputs = vec![
+                declared("handoff", OutputKind::CoordinationText, "h.md"),
+                declared("rescue", OutputKind::RescueBundle, "rescue.bundle"),
+            ];
+        });
+        let slot = slot_with(&f, &format!("slot-{index}"), &[("h.md", b"hi\n")]);
+        let mut request = export_request(&slot, "lane-w1", 100_000);
+        request.rescue = RescueRequirement::Required;
+        request.empty_rescue = Some(proof);
+        let receipt = f
+            .store
+            .export_with(
+                &manual(&format!("export-{index}"), coord(), 30),
+                &id(&name),
+                request,
+                Some(&fake),
+            )
+            .unwrap();
+        assert_eq!(receipt.status, ExportStatus::Refused, "{receipt:?}");
+        assert!(receipt.empty_rescue.is_none());
+        assert!(
+            refusal_names(&receipt)
+                .iter()
+                .all(|name| *name == "rescue-missing"),
+            "{receipt:?}"
+        );
+        assert!(
+            receipt
+                .refused
+                .iter()
+                .any(|problem| problem.detail.contains("doesn't prove it empty")),
+            "{receipt:?}"
+        );
+    }
+    assert!(snapshot(&tree).is_empty());
+    assert!(snapshot(&cold).is_empty());
+
+    // The frame doesn't freeze the rescue, so the reaper's next fire can
+    // supply the proof its first attempt lacked under the same operation.
+    let slot = f.work_root().join("slot-0");
+    let mut request = export_request(&slot, "lane-w1", 100_000);
+    request.rescue = RescueRequirement::Required;
+    request.empty_rescue = Some(proven_empty());
+    let receipt = f
+        .store
+        .export_with(
+            &manual("export-0", coord(), 40),
+            &id("lane-0"),
+            request,
+            Some(&fake),
+        )
+        .unwrap();
+    assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
+    assert_eq!(receipt.empty_rescue, Some(proven_empty()));
+
+    // A bundle that actually arrives wins over the record. The reaper
+    // made these bytes with git bundle and git stash create; the channel
+    // only accepts them, reads them back by hash, and charges salvage.
+    f.dispatch_with("dirty", |facts| {
+        facts.outputs = vec![
+            declared("handoff", OutputKind::CoordinationText, "h.md"),
+            declared("rescue", OutputKind::RescueBundle, "rescue.bundle"),
+        ];
+    });
+    let slot = slot_with(
+        &f,
+        "slot-dirty",
+        &[
+            ("h.md", b"hi\n"),
+            ("rescue.bundle", b"unpushed and uncommitted"),
+        ],
+    );
+    let mut request = export_request(&slot, "lane-w1", 100_000);
+    request.rescue = RescueRequirement::Required;
+    request.empty_rescue = Some(proven_empty());
+    let receipt = f
+        .store
+        .export_with(
+            &manual("export-dirty", coord(), 30),
+            &id("dirty"),
+            request,
+            Some(&fake),
+        )
+        .unwrap();
+    assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
+    assert!(receipt.empty_rescue.is_none());
+    assert_eq!(receipt.exported.len(), 2);
+    assert_eq!(
+        cold_bytes(&cold, &receipt.exported[1]),
+        b"unpushed and uncommitted"
+    );
+
+    // The proof alone is some of the export rather than none of it, so a
+    // handoff an evidence bound refuses leaves a partial reading that
+    // won't send the reaper back for a bundle nobody can make.
+    let f = Fixture::new();
+    let (_tree, cold) = configure_outputs(&f, 2, 100_000, 10_000);
+    let fake = HalfUploadCold {
+        inner: LocalColdStore::new(cold),
+        remaining: Cell::new(0),
+    };
+    f.dispatch_with("a", |facts| {
+        facts.outputs = vec![
+            declared("handoff", OutputKind::CoordinationText, "h.md"),
+            declared("rescue", OutputKind::RescueBundle, "rescue.bundle"),
+        ];
+    });
+    let slot = slot_with(&f, "slot-a", &[("h.md", b"hi\n")]);
+    let mut request = export_request(&slot, "lane-w1", 100_000);
+    request.rescue = RescueRequirement::Required;
+    request.empty_rescue = Some(proven_empty());
+    let receipt = f
+        .store
+        .export_with(
+            &manual("export-a", coord(), 30),
+            &id("a"),
+            request,
+            Some(&fake),
+        )
+        .unwrap();
+    assert_eq!(receipt.status, ExportStatus::Partial, "{receipt:?}");
+    assert_eq!(refusal_names(&receipt), ["outputs-lane-quota"]);
+    let reading = f
+        .store
+        .export_status_with(&op("export-a"), Some(&fake))
+        .unwrap();
+    assert_eq!(reading.status, ExportStatus::Partial, "{reading:?}");
+    assert_eq!(reading.empty_rescue, Some(proven_empty()));
+    assert_eq!(remaining_names(&reading), ["output-not-held"]);
+}
+
+#[test]
+fn exported_status_says_all_some_or_nothing_after_the_call_never_returns() {
+    let f = Fixture::new();
+    let (tree, cold) = configure_outputs(&f, 10_000, 100_000, 10_000);
+    let fake = HalfUploadCold {
+        inner: LocalColdStore::new(cold.clone()),
+        remaining: Cell::new(1),
+    };
+    // A call that vanished before it arrived left no frame and no
+    // objects, and nothing held is the reading rather than an error.
+    let reading = f
+        .store
+        .export_status_with(&op("export-never"), Some(&fake))
+        .unwrap();
+    assert_eq!(reading.status, ExportStatus::Refused, "{reading:?}");
+    assert!(!reading.teardown_allowed);
+    assert_eq!(reading.assignment_id, None);
+    assert!(reading.exported.is_empty());
+    assert_eq!(remaining_names(&reading), ["export-operation-unknown"]);
+
+    // Some of it: the evidence upload landed half its bytes, the handoff
+    // and the reaper's bundle read back whole, and then the slot went
+    // before anybody could retry. The coordinator asks the channel
+    // instead of trusting a receipt it may never have received.
+    f.dispatch_with("a", |facts| {
+        facts.outputs = vec![
+            declared("handoff", OutputKind::CoordinationText, "h.md"),
+            declared("evidence", OutputKind::LargeEvidence, "e.bin"),
+            declared("rescue", OutputKind::RescueBundle, "rescue.bundle"),
+        ];
+    });
+    let slot = slot_with(
+        &f,
+        "slot-a",
+        &[
+            ("h.md", b"handoff\n"),
+            ("e.bin", b"0123456789abcdef"),
+            ("rescue.bundle", b"unpushed and uncommitted"),
+        ],
+    );
+    let mut request = export_request(&slot, "lane-w1", 100_000);
+    request.rescue = RescueRequirement::Required;
+    let receipt = f
+        .store
+        .export_with(
+            &manual("export-a", coord(), 30),
+            &id("a"),
+            request,
+            Some(&fake),
+        )
+        .unwrap();
+    assert_eq!(receipt.status, ExportStatus::Partial, "{receipt:?}");
+    fs::remove_dir_all(&slot).unwrap();
+    let reading = f
+        .store
+        .export_status_with(&op("export-a"), Some(&fake))
+        .unwrap();
+    assert_eq!(reading.assignment_id, Some(id("a")));
+    assert_eq!(reading.status, ExportStatus::Partial, "{reading:?}");
+    assert!(!reading.teardown_allowed);
+    assert_eq!(
+        reading
+            .exported
+            .iter()
+            .map(|output| output.output_id.as_str())
+            .collect::<Vec<_>>(),
+        ["handoff", "rescue"]
+    );
+    assert_eq!(remaining_names(&reading), ["output-not-held"]);
+    assert_eq!(
+        reading.remaining[0]
+            .output_id
+            .as_ref()
+            .map(|id| id.as_str()),
+        Some("evidence")
+    );
+
+    // All of it, and nothing framed: a finished lane reads exported
+    // after its slot dies, while an attempt the rescue refused whole
+    // still names every object the channel doesn't hold.
+    f.dispatch_with("b", |facts| {
+        facts.outputs = vec![
+            declared("handoff", OutputKind::CoordinationText, "h.md"),
+            declared("rescue", OutputKind::RescueBundle, "rescue.bundle"),
+        ];
+    });
+    let slot = slot_with(
+        &f,
+        "slot-b",
+        &[("h.md", b"done\n"), ("rescue.bundle", b"the bundle")],
+    );
+    let mut request = export_request(&slot, "lane-w2", 100_000);
+    request.rescue = RescueRequirement::Required;
+    f.store
+        .export_with(
+            &manual("export-b", coord(), 30),
+            &id("b"),
+            request,
+            Some(&fake),
+        )
+        .unwrap();
+    fs::remove_dir_all(&slot).unwrap();
+    let reading = f
+        .store
+        .export_status_with(&op("export-b"), Some(&fake))
+        .unwrap();
+    assert_eq!(reading.status, ExportStatus::Exported, "{reading:?}");
+    assert!(reading.teardown_allowed);
+    assert!(reading.remaining.is_empty());
+    f.dispatch_with("c", |facts| {
+        facts.outputs = vec![
+            declared("handoff", OutputKind::CoordinationText, "h.md"),
+            declared("rescue", OutputKind::RescueBundle, "rescue.bundle"),
+        ];
+    });
+    let slot = slot_with(&f, "slot-c", &[("h.md", b"hi\n")]);
+    let mut request = export_request(&slot, "lane-w3", 100_000);
+    request.rescue = RescueRequirement::Required;
+    f.store
+        .export_with(
+            &manual("export-c", coord(), 30),
+            &id("c"),
+            request,
+            Some(&fake),
+        )
+        .unwrap();
+    let reading = f
+        .store
+        .export_status_with(&op("export-c"), Some(&fake))
+        .unwrap();
+    assert_eq!(reading.status, ExportStatus::Refused, "{reading:?}");
+    assert_eq!(
+        remaining_names(&reading),
+        ["output-not-held", "rescue-missing"]
+    );
+
+    // Held means the destination still produces the recorded hash. A
+    // cold object deleted without a prune and a corrupt tree object
+    // both move to remaining, and a pruned export reads as gone however
+    // honestly it landed once.
+    f.dispatch_with("d", |facts| {
+        facts.outputs = vec![
+            declared("handoff", OutputKind::CoordinationText, "h.md"),
+            declared("evidence", OutputKind::LargeEvidence, "e.bin"),
+        ];
+    });
+    let slot = slot_with(&f, "slot-d", &[("h.md", b"hi\n"), ("e.bin", b"evidence")]);
+    let receipt = f
+        .store
+        .export_with(
+            &manual("export-d", coord(), 30),
+            &id("d"),
+            export_request(&slot, "lane-w4", 100_000),
+            Some(&fake),
+        )
+        .unwrap();
+    let OutputDestination::Cold(locator) = &receipt.exported[1].destination else {
+        panic!("expected cold storage")
+    };
+    fs::remove_file(cold.join(locator)).unwrap();
+    let reading = f
+        .store
+        .export_status_with(&op("export-d"), Some(&fake))
+        .unwrap();
+    assert_eq!(reading.status, ExportStatus::Partial, "{reading:?}");
+    assert_eq!(remaining_names(&reading), ["output-not-held"]);
+    let OutputDestination::Tree(locator) = &receipt.exported[0].destination else {
+        panic!("expected the tree")
+    };
+    fs::write(tree.join(locator), b"tampered\n").unwrap();
+    let reading = f
+        .store
+        .export_status_with(&op("export-d"), Some(&fake))
+        .unwrap();
+    assert_eq!(reading.status, ExportStatus::Refused, "{reading:?}");
+    assert_eq!(
+        remaining_names(&reading),
+        ["output-read-back-failed", "output-not-held"]
+    );
+    f.dispatch_with("e", |facts| {
+        facts.outputs = vec![declared("handoff", OutputKind::CoordinationText, "h.md")];
+    });
+    let slot = slot_with(&f, "slot-e", &[("h.md", b"hi\n")]);
+    f.store
+        .export_with(
+            &manual("export-e", coord(), 30),
+            &id("e"),
+            export_request(&slot, "lane-w5", 100),
+            Some(&fake),
+        )
+        .unwrap();
+    f.store
+        .prune_outputs_with(&manual("prune-e", coord(), 200), Some(&fake))
+        .unwrap();
+    let reading = f
+        .store
+        .export_status_with(&op("export-e"), Some(&fake))
+        .unwrap();
+    assert_eq!(reading.status, ExportStatus::Refused, "{reading:?}");
+    assert_eq!(remaining_names(&reading), ["output-pruned"]);
+
+    // One operation answers only for itself. The same bytes a later
+    // incarnation re-exports count as held under its own operation,
+    // while an earlier handoff doesn't answer for an incarnation whose
+    // slot wasn't there.
+    f.dispatch_with("g", |facts| {
+        facts.outputs = vec![declared("handoff", OutputKind::CoordinationText, "h.md")];
+    });
+    let slot = slot_with(&f, "slot-g", &[("h.md", b"first\n")]);
+    for operation in ["export-g1", "export-g2"] {
+        let receipt = f
+            .store
+            .export_with(
+                &manual(operation, coord(), 30),
+                &id("g"),
+                export_request(&slot, "lane-w6", 100_000),
+                Some(&fake),
+            )
+            .unwrap();
+        assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
+    }
+    assert_eq!(f.store.show(&id("g")).unwrap().exported_outputs.len(), 1);
+    let reading = f
+        .store
+        .export_status_with(&op("export-g2"), Some(&fake))
+        .unwrap();
+    assert_eq!(reading.status, ExportStatus::Exported, "{reading:?}");
+    let receipt = f
+        .store
+        .export_with(
+            &manual("export-g3", coord(), 30),
+            &id("g"),
+            export_request(&f.work_root().join("slot-g-gone"), "lane-w6", 100_000),
+            Some(&fake),
+        )
+        .unwrap();
+    assert_eq!(refusal_names(&receipt), ["slot-root-missing"]);
+    let reading = f
+        .store
+        .export_status_with(&op("export-g3"), Some(&fake))
+        .unwrap();
+    assert_eq!(reading.status, ExportStatus::Refused, "{reading:?}");
+    assert!(reading.exported.is_empty());
+    assert_eq!(remaining_names(&reading), ["output-not-held"]);
+
+    // A different request under a framed operation spends it, even when
+    // the first attempt landed nothing, because the frame is what a
+    // status reading measures the operation against.
+    error_named(
+        f.store.export_with(
+            &manual("export-c", coord(), 40),
+            &id("c"),
+            export_request(&f.work_root().join("elsewhere"), "lane-w3", 100_000),
+            Some(&fake),
+        ),
+        "spent-op",
+    );
 }
 
 #[test]

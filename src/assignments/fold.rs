@@ -308,6 +308,13 @@ pub struct AssignmentView {
     /// never exported keeps its exact shape.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exported_outputs: Vec<RecordedOutput>,
+    /// Export operations the channel framed for this assignment, oldest
+    /// first, each with the empty rescue accepted for it. An operation
+    /// stands here even when nothing under it landed, which is what lets
+    /// a status reading name what's remaining instead of reporting an
+    /// operation it never saw.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub export_operations: Vec<RecordedExportOperation>,
     /// Other assignments' exported items this record points at. An
     /// item's expiry waits while a citing record like this one is live.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1056,7 +1063,11 @@ fn growing_record(event: &Event) -> bool {
             // about bytes rather than authority over work, so one written
             // under a claim that didn't stand still stands. Quotas may
             // read over their bound after such a merge, which is the
-            // honest sum of what two machines spent.
+            // honest sum of what two machines spent. An operation's
+            // frame and its empty rescue belong with them, since a status
+            // reading that lost the frame couldn't name the objects.
+            | EventKind::OutputExportStarted { .. }
+            | EventKind::OutputExportRescueProvenEmpty { .. }
             | EventKind::OutputExported { .. }
             | EventKind::OutputPruned { .. }
             | EventKind::OutputCited { .. }
@@ -1885,6 +1896,7 @@ fn apply(
                 .as_ref()
                 .map(|_| BackfillVerification::held()),
             exported_outputs: Vec::new(),
+            export_operations: Vec::new(),
             output_citations: Vec::new(),
             history: vec![event.event_id.clone()],
             created_at: event.recorded_at,
@@ -2344,6 +2356,94 @@ fn apply_growing_record(
                 view.messages.push(message.clone());
             }
             true
+        }
+        EventKind::OutputExportStarted { operation, .. } => {
+            // The frame's own operation is the export's operation. A
+            // sealed hand-written frame naming another id would let one
+            // operation's status reading borrow a different request.
+            if operation.operation_id != event.op_id {
+                conflicts.push(
+                    Conflict::new("output-export-operation-mismatch", ConflictCategory::Illegal, format!("{} carries an export frame for {} under operation {}, so the fold won't frame an operation with a request that isn't its own", view.assignment_id, operation.operation_id, event.op_id))
+                        .on(event).held_by(event.actor.label()),
+                );
+                return false;
+            }
+            match view
+                .export_operations
+                .iter()
+                .find(|recorded| recorded.operation.operation_id == operation.operation_id)
+            {
+                // Two machines framing one operation the same way is
+                // already true. Two different requests under one id
+                // aren't, and keeping the first is what stops the second
+                // from redefining what a status reading measures.
+                Some(recorded) if recorded.operation == **operation => true,
+                Some(_) => {
+                    conflicts.push(
+                        Conflict::new("output-export-operation-mismatch", ConflictCategory::Duplicate, format!("{} already framed export {} with a different request, so the fold keeps the first frame rather than letting a merge redefine the operation", view.assignment_id, operation.operation_id))
+                            .on(event).held_by(event.actor.label()),
+                    );
+                    false
+                }
+                None => {
+                    view.export_operations.push(RecordedExportOperation {
+                        operation: (**operation).clone(),
+                        recorded_at: event.recorded_at,
+                        event_id: event.event_id.clone(),
+                        empty_rescue: None,
+                    });
+                    true
+                }
+            }
+        }
+        EventKind::OutputExportRescueProvenEmpty {
+            operation_id,
+            empty_rescue,
+            ..
+        } => {
+            let Some(recorded) = view
+                .export_operations
+                .iter_mut()
+                .find(|recorded| recorded.operation.operation_id == *operation_id)
+            else {
+                conflicts.push(
+                    Conflict::new("output-export-unknown", ConflictCategory::Missing, format!("{} carries an empty rescue for export {operation_id}, which the journal never framed, so there's no operation for the proof to settle", view.assignment_id))
+                        .on(event).held_by(event.actor.label()),
+                );
+                return false;
+            };
+            // The same face check the door ran, because a sealed
+            // hand-written proof shouldn't settle a rescue the door
+            // would have called missing.
+            if recorded.operation.rescue != RescueRequirement::Required
+                || empty_rescue
+                    .problem(
+                        &recorded.operation.commit,
+                        recorded.operation.deadline,
+                        event.recorded_at,
+                    )
+                    .is_some()
+            {
+                conflicts.push(
+                    Conflict::new("output-export-rescue-not-empty", ConflictCategory::Illegal, format!("{} carries an empty rescue for export {operation_id} that doesn't prove a required rescue empty, so the fold won't settle the rescue on it", view.assignment_id))
+                        .on(event).held_by(event.actor.label()),
+                );
+                return false;
+            }
+            match &recorded.empty_rescue {
+                Some(existing) if existing == empty_rescue.as_ref() => true,
+                Some(_) => {
+                    conflicts.push(
+                        Conflict::new("output-export-rescue-not-empty", ConflictCategory::Duplicate, format!("{} already settled export {operation_id} with a different empty rescue, so the fold keeps the first proof the channel accepted", view.assignment_id))
+                            .on(event).held_by(event.actor.label()),
+                    );
+                    false
+                }
+                None => {
+                    recorded.empty_rescue = Some((**empty_rescue).clone());
+                    true
+                }
+            }
         }
         EventKind::OutputExported { output, .. } => {
             // The door collects only what the dispatch declared, but a

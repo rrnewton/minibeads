@@ -1975,20 +1975,24 @@ enum AssignmentCommands {
     /// cold store under their hash, and every object reads back before it
     /// counts as exported. Lane, aggregate, and salvage quotas are judged
     /// before a byte moves, expired bytes included, and the answer is
-    /// exported, refused, partial, or lost: only exported allows teardown
-    /// to delete the slot, and this verb deletes no slot itself. A partial
+    /// exported, refused, or partial: only exported allows teardown to
+    /// delete the slot, and this verb deletes no slot itself. There's no
+    /// lost answer, because a call on a vanished node returns nothing;
+    /// export-status is what a coordinator asks afterwards. A partial
     /// export records what read back, and a retry under the same --op
     /// attempts only what's missing. The operation id is stable per
-    /// incarnation, since a teardown happens once per incarnation.
-    /// Refused, partial, and lost exit 3 with the receipt still printed.
+    /// incarnation, since a teardown happens once per incarnation, and
+    /// the channel frames it before it collects a byte, so one id always
+    /// means one request. Refused and partial exit 3 with the receipt
+    /// still printed.
     ///
     /// Example: mb assignment export fix-parser --op export-1 --slot-root ../slots/fix --commit abc123 --owner-record lane-w1 --expires-at 2027-01-28T00:00:00Z --rescue-required
     #[command(mut_arg("claim_generation", generation_help_holder_or_coordinator))]
     Export {
         id: assignments::AssignmentId,
         /// The slot to collect declared outputs from (required). A root
-        /// that isn't there answers lost, with the named objects as the
-        /// loss report.
+        /// that isn't there refuses by name (slot-root-missing) on this
+        /// live call, which says nothing about the node.
         #[arg(long, required = true)]
         slot_root: PathBuf,
         /// The commit the outputs describe, read after quiesce (required)
@@ -2003,11 +2007,23 @@ enum AssignmentCommands {
         /// alone frees nothing; prune-outputs proves bytes gone.
         #[arg(long, required = true)]
         expires_at: String,
-        /// Refuse the export whole (rescue-missing) unless the declared
-        /// rescue bundle of unpushed commits and uncommitted changes is
-        /// collectable. Teardown and remote adapters always pass this.
+        /// Refuse the export whole (rescue-missing) unless the rescue is
+        /// present or proven empty. The reaper makes the bundle itself,
+        /// after quiesce, with git bundle and git stash create; this
+        /// channel accepts the bytes at the declared path, verifies them
+        /// by hash, and charges them to the salvage quota. A clean lane
+        /// has no bundle, so it sends --empty-rescue-json instead.
+        /// Teardown and remote adapters always pass this.
         #[arg(long)]
         rescue_required: bool,
+        /// The proof that a required rescue had nothing to carry, as
+        /// JSON, for example '{"head":"abc123","upstream":"origin/main","ahead":0,"behind":2,"porcelain_status":"","quiesced_at":"2026-12-28T17:00:00Z","captured_at":"2026-12-28T17:01:00Z"}'.
+        /// HEAD has to be --commit, it can't be ahead of the upstream,
+        /// the porcelain status has to be clean, and the capture can't
+        /// predate the quiesce. A bundle that actually arrives wins over
+        /// the record.
+        #[arg(long)]
+        empty_rescue_json: Option<String>,
         /// When teardown started, as RFC 3339. With its two budgets it
         /// names the hook's deadline: T0 + quiesce + export.
         #[arg(long)]
@@ -2020,6 +2036,27 @@ enum AssignmentCommands {
         export_seconds: Option<u64>,
         #[command(flatten)]
         mutation: AssignmentMutationArgs,
+    },
+    /// Say what the channel holds under one export operation: all of it,
+    /// some, or nothing.
+    ///
+    /// A coordinator asks this once the platform reports a reservation
+    /// gone, when the export that would have answered may never have
+    /// returned, and records the reading as the reconciliation. An
+    /// object counts as held only while the journal still carries it and
+    /// its destination still produces the same hash, and an operation
+    /// the channel never saw reads as refused with nothing held. Refused
+    /// and partial exit 3 with the reading still printed. This verb
+    /// records nothing itself, since the coordinator's row isn't this
+    /// store's to write.
+    ///
+    /// Example: mb assignment export-status --op export-1
+    ExportStatus {
+        /// The export operation to reconcile (required). It's the --op
+        /// the incarnation's export carried, whether or not that call
+        /// ever returned.
+        #[arg(long, required = true)]
+        op: String,
     },
     /// Point this assignment at an exported item it read, for example a
     /// review citing evidence. The item's expiry waits while this record
@@ -2604,6 +2641,46 @@ fn print_assignment(view: &assignments::AssignmentView, json: bool) -> Result<()
     } else {
         println!("{}", assignment_line(view));
         Ok(())
+    }
+}
+
+/// The objects and names under a receipt or a status reading, which a
+/// person reads the same way in both. Only the word for what's missing
+/// differs, since an attempt refused it and a later reading finds it
+/// remaining.
+fn print_export_objects(
+    exported: &[assignments::ExportedOutput],
+    problems: &[assignments::OutputRefusal],
+    word: &str,
+    empty_rescue: Option<&assignments::EmptyRescue>,
+    deadline: Option<assignments::Timestamp>,
+) {
+    for output in exported {
+        println!(
+            "  exported {} {} {} bytes at {} until {}",
+            output.output_id,
+            output.kind,
+            output.bytes,
+            output.destination.label(),
+            output.expires_at
+        );
+    }
+    if let Some(proof) = empty_rescue {
+        println!(
+            "  rescue proven empty: HEAD {} is {} ahead and {} behind {}, clean porcelain status captured {} after quiescing {}",
+            proof.head,
+            proof.ahead,
+            proof.behind,
+            proof.upstream,
+            proof.captured_at,
+            proof.quiesced_at
+        );
+    }
+    for problem in problems {
+        println!("  {word} {}: {}", problem.name, problem.detail);
+    }
+    if let Some(deadline) = deadline {
+        println!("  deadline {deadline}");
     }
 }
 
@@ -3519,6 +3596,7 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
             owner_record,
             expires_at,
             rescue_required,
+            empty_rescue_json,
             t0,
             quiesce_seconds,
             export_seconds,
@@ -3535,6 +3613,18 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                     "a deadline needs --t0, --quiesce-seconds, and --export-seconds together, because the deadline is T0 + quiesce + export and a missing budget would invent a piece of the timeline"
                 ),
             };
+            let empty_rescue = match empty_rescue_json {
+                Some(text) => {
+                    let value: serde_json::Value = serde_json::from_str(&text)
+                        .context("--empty-rescue-json isn't valid JSON")?;
+                    refuse_forbidden_keys(&value)?;
+                    Some(
+                        serde_json::from_value(value)
+                            .context("--empty-rescue-json doesn't name an empty rescue")?,
+                    )
+                }
+                None => None,
+            };
             let receipt = store.export_outputs(
                 &assignment_mutation(&mutation)?,
                 &id,
@@ -3548,6 +3638,7 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                     } else {
                         RescueRequirement::NotRequired
                     },
+                    empty_rescue,
                     deadline,
                 },
             )?;
@@ -3560,29 +3651,58 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                     receipt.status.as_str(),
                     match receipt.status {
                         ExportStatus::Exported => "allowed",
-                        ExportStatus::Lost => "not allowed; the slot wasn't there",
+                        _ if receipt
+                            .refused
+                            .iter()
+                            .any(|problem| problem.name == "slot-root-missing") =>
+                        {
+                            "not allowed; the slot root wasn't there on this live call"
+                        }
                         _ => "not allowed; the slot stays",
                     }
                 );
-                for output in &receipt.exported {
-                    println!(
-                        "  exported {} {} {} bytes at {} until {}",
-                        output.output_id,
-                        output.kind,
-                        output.bytes,
-                        output.destination.label(),
-                        output.expires_at
-                    );
-                }
-                for problem in &receipt.refused {
-                    println!("  refused {}: {}", problem.name, problem.detail);
-                }
-                if let Some(deadline) = receipt.deadline {
-                    println!("  deadline {deadline}");
-                }
+                print_export_objects(
+                    &receipt.exported,
+                    &receipt.refused,
+                    "refused",
+                    receipt.empty_rescue.as_ref(),
+                    receipt.deadline,
+                );
                 println!("  {}", receipt.undeclared);
             }
             if receipt.status == ExportStatus::Exported {
+                Ok(())
+            } else {
+                std::process::exit(3)
+            }
+        }
+        AssignmentCommands::ExportStatus { op } => {
+            let reading = store.export_status(&assignments::OpId::parse(&op)?)?;
+            if json {
+                print_assignment_json(&reading)?;
+            } else {
+                println!(
+                    "{}: {} (teardown {})",
+                    reading
+                        .assignment_id
+                        .as_ref()
+                        .map(|id| id.to_string())
+                        .unwrap_or_else(|| format!("export {}", reading.operation_id)),
+                    reading.status.as_str(),
+                    match reading.status {
+                        ExportStatus::Exported => "allowed",
+                        _ => "not allowed; the channel doesn't hold all of it",
+                    }
+                );
+                print_export_objects(
+                    &reading.exported,
+                    &reading.remaining,
+                    "remaining",
+                    reading.empty_rescue.as_ref(),
+                    reading.deadline,
+                );
+            }
+            if reading.status == ExportStatus::Exported {
                 Ok(())
             } else {
                 std::process::exit(3)
