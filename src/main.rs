@@ -2147,7 +2147,7 @@ enum AssignmentDepCommands {
         #[command(flatten)]
         mutation: AssignmentMutationArgs,
     },
-    /// Remove a blocker. Removing an absent edge writes nothing. This is how a coordinator ends a dependency cycle a merge brought in: doctor names the cycle and its edges, nothing in it is ready or claimable meanwhile, and removing exactly one edge ends it. Settle it on one machine and merge before another coordinator looks.
+    /// Remove a blocker. Removing an absent edge writes nothing. This is how a coordinator ends a dependency cycle a merge brought in: doctor names the cycle and its edges, nothing in it is ready or claimable meanwhile, and removing an edge ends the cycle that edge sits on; a group holding two cycles stays conflicted until no cycle remains. Settle it on one machine and merge before another coordinator looks.
     #[command(mut_arg("claim_generation", generation_help_coordinator))]
     Remove {
         id: assignments::AssignmentId,

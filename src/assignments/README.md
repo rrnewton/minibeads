@@ -362,8 +362,14 @@ means depends on the set it lands on, and `outbox queue` refuses it as not a
 queueable intent. Sets aren't compared across assignments, at amendment as at
 dispatch, so two live lanes can be amended into overlapping prefixes. A finish
 one machine accepted before another machine's amendment folds stays accepted:
-the fold rechecks the request facts it can see and not the guards, so the
-amendment lands as `amendment-not-live` and moves nothing. And no drill covers
+the fold rechecks the request facts it can see and not the guards. What the
+amendment then does depends on event-id order, and both outcomes are
+deterministic across merge direction. When it folds after the finish, it lands
+as `amendment-not-live` and doctor stays at exit 3, since no verb clears a
+journal-derived conflict. When it folds first, it applies silently to the
+finished lane with doctor quiet, so the set in force isn't the set the accepted
+check judged, and a coordinator who narrowed the bound isn't told that a finish
+landed over it. Making both outcomes report themselves is open work. And no drill covers
 it yet; the merge cases above are unit tests over copied stores, not the
 recovery drills.
 
@@ -832,7 +838,9 @@ remains. A cycle with a closed member isn't one: a closed blocker holds
 nothing back.
 
 A coordinator ends it with the ordinary `mb assignment dep remove ID BLOCKER
---op OP`, which removes exactly one edge, either one. There's no separate
+--op OP`. Doctor reports one conflict per strongly connected group rather than
+per cycle, so a removal ends the cycle that edge sits on, and a group holding
+two cycles stays conflicted until no cycle remains. There's no separate
 verb because the verb that already existed does the whole job, and because a
 new event kind would fence every older `mb` on a shared store.
 
@@ -865,8 +873,10 @@ Three limits are worth stating plainly:
   neither, so that edge is still quarantined as a bad write.
 - **A mixed fleet disagrees until it's rebuilt.** An `mb` from before this
   change folds the same events but keeps one edge of a cycle, so it reads the
-  quarantined side as ready. Rebuild every lane before relying on the hold in
-  a shared store.
+  quarantined side as ready and will claim it. The hold adds no event kind, so
+  no older binary is fenced, unlike the amend verb: the hold is a property of
+  the binaries that write the store, not of the store itself. Rebuild every
+  lane before relying on it.
 
 A journal written before predecessors existed still freezes by generation.
 What it can't do is attribute every event to a lineage, so the fold uses what

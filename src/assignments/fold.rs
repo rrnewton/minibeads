@@ -427,7 +427,7 @@ impl DependencyCycle {
             "cyclic-dependency",
             ConflictCategory::Cyclic,
             format!(
-                "{}; a coordinator ends it by removing exactly one edge with `mb assignment dep remove ID BLOCKER --op OP` (here `mb assignment dep remove {} {} --op OP`, or any other edge listed), and the conflict ends when no cycle remains. Settle it on one machine and merge before another coordinator looks: two who each break it from the same merged store remove different edges and leave none",
+                "{}; a coordinator removes an edge with `mb assignment dep remove ID BLOCKER --op OP` (here `mb assignment dep remove {} {} --op OP`, or any other edge listed); that ends the cycle the edge sits on, and this conflict ends when no cycle remains in the group. Settle it on one machine and merge before another coordinator looks: two who each break it from the same merged store remove different edges and leave none",
                 self.explain(),
                 first.assignment_id,
                 first.blocker
