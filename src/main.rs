@@ -1391,6 +1391,13 @@ struct AssignmentDispatchArgs {
     /// Assignment that must close first (repeatable)
     #[arg(long = "dep")]
     dependencies: Vec<assignments::AssignmentId>,
+    /// Declared output as NAME=KIND:PATH (repeatable), for example
+    /// handoff=coordination-text:handoff.md. Kinds are coordination-text,
+    /// small-text, large-evidence, and rescue-bundle, and the path is
+    /// relative to the slot root the export door is handed. The export
+    /// door collects only these, so anything else dies with the slot.
+    #[arg(long = "output")]
+    outputs: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -1429,6 +1436,29 @@ enum AssignmentCommands {
         /// Standing lane allowed several active assignments, as REGISTRY/LANE
         #[arg(long = "standing-lane")]
         standing_lanes: Vec<String>,
+        /// The tree exported coordination and small text live in, keyed by
+        /// assignment. It needs the other outputs flags with it, because
+        /// there's no default home or quota: both are coordinator
+        /// decisions. A relative path resolves against the beads directory.
+        #[arg(long)]
+        outputs_root: Option<PathBuf>,
+        /// The local directory standing in for cold storage, where large
+        /// evidence and rescue bundles go under their hash
+        #[arg(long)]
+        cold_root: Option<PathBuf>,
+        /// Bytes one lane's owner record may hold, expired included
+        #[arg(long)]
+        outputs_lane_quota_bytes: Option<u64>,
+        /// Bytes every lane together may hold, expired included
+        #[arg(long)]
+        outputs_aggregate_quota_bytes: Option<u64>,
+        /// Bytes rescue bundles together may hold, under their own bound
+        /// rather than the evidence one
+        #[arg(long)]
+        outputs_salvage_quota_bytes: Option<u64>,
+        /// Largest text object the output tree holds (defaults to 2 MiB)
+        #[arg(long)]
+        small_text_max_bytes: Option<u64>,
         /// Operation id recorded when the config is first created (optional;
         /// a later merge keeps the original creation facts)
         #[arg(long)]
@@ -1937,6 +1967,96 @@ enum AssignmentCommands {
     Prune {
         #[arg(long, required = true)]
         closed_before: String,
+    },
+    /// Export every output the dispatch declared, and nothing else.
+    ///
+    /// Coordination text and small text go to the configured output tree
+    /// keyed by assignment, large evidence and rescue bundles go to the
+    /// cold store under their hash, and every object reads back before it
+    /// counts as exported. Lane, aggregate, and salvage quotas are judged
+    /// before a byte moves, expired bytes included, and the answer is
+    /// exported, refused, partial, or lost: only exported allows teardown
+    /// to delete the slot, and this verb deletes no slot itself. A partial
+    /// export records what read back, and a retry under the same --op
+    /// attempts only what's missing. The operation id is stable per
+    /// incarnation, since a teardown happens once per incarnation.
+    /// Refused, partial, and lost exit 3 with the receipt still printed.
+    ///
+    /// Example: mb assignment export fix-parser --op export-1 --slot-root ../slots/fix --commit abc123 --owner-record lane-w1 --expires-at 2027-01-28T00:00:00Z --rescue-required
+    #[command(mut_arg("claim_generation", generation_help_holder_or_coordinator))]
+    Export {
+        id: assignments::AssignmentId,
+        /// The slot to collect declared outputs from (required). A root
+        /// that isn't there answers lost, with the named objects as the
+        /// loss report.
+        #[arg(long, required = true)]
+        slot_root: PathBuf,
+        /// The commit the outputs describe, read after quiesce (required)
+        #[arg(long, required = true)]
+        commit: String,
+        /// The owner record this lane's quota rides on (required). It's an
+        /// opaque name until the admission ledger agrees its shape, and a
+        /// lane keeps the same one across exports.
+        #[arg(long, required = true)]
+        owner_record: String,
+        /// When these outputs expire, as RFC 3339 (required). Expiry
+        /// alone frees nothing; prune-outputs proves bytes gone.
+        #[arg(long, required = true)]
+        expires_at: String,
+        /// Refuse the export whole (rescue-missing) unless the declared
+        /// rescue bundle of unpushed commits and uncommitted changes is
+        /// collectable. Teardown and remote adapters always pass this.
+        #[arg(long)]
+        rescue_required: bool,
+        /// When teardown started, as RFC 3339. With its two budgets it
+        /// names the hook's deadline: T0 + quiesce + export.
+        #[arg(long)]
+        t0: Option<String>,
+        /// Seconds quiesce may take, before the export window opens
+        #[arg(long)]
+        quiesce_seconds: Option<u64>,
+        /// Seconds the export itself may take
+        #[arg(long)]
+        export_seconds: Option<u64>,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+    /// Point this assignment at an exported item it read, for example a
+    /// review citing evidence. The item's expiry waits while this record
+    /// is live, and finishing or closing it is what lets the expiry fire.
+    ///
+    /// Example: mb assignment cite-output review-1 --op cite-1 --of fix-parser --output gate-evidence
+    #[command(mut_arg("claim_generation", generation_help_holder_or_coordinator))]
+    CiteOutput {
+        id: assignments::AssignmentId,
+        /// The assignment whose exported item this record cites
+        #[arg(long = "of", required = true)]
+        of: assignments::AssignmentId,
+        /// The exported output's name
+        #[arg(long, required = true)]
+        output: assignments::OutputId,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
+    },
+    /// Delete expired exported bytes that no live record cites, as the
+    /// coordinator. Only a delete that leaves an object provably absent
+    /// frees its quota, a cold object two lanes share stays whole while
+    /// any record for it stands, and slot sources are never touched.
+    /// Kept items exit 3, named with why.
+    ///
+    /// Example: mb assignment prune-outputs --op prune-1
+    PruneOutputs {
+        /// Operation id. A retry reuses it and answers for the whole
+        /// operation rather than only its second half.
+        #[arg(long, required = true)]
+        op: String,
+        /// Clock reading (RFC 3339; defaults to now). Held within five
+        /// minutes of this machine's clock unless
+        /// MB_ASSIGNMENT_INJECTED_CLOCK=1.
+        #[arg(long)]
+        at: Option<String>,
+        #[command(flatten)]
+        actor: AssignmentActorArgs,
     },
     /// Rewrite absolute local references in named events nobody has
     /// published yet, as the coordinator. Dry run by default.
@@ -2448,6 +2568,14 @@ fn assignment_line(view: &assignments::AssignmentView) -> String {
             view.writable_amendments.len()
         ));
     }
+    if !view.exported_outputs.is_empty() {
+        let present = view
+            .exported_outputs
+            .iter()
+            .filter(|recorded| recorded.is_present())
+            .count();
+        line.push_str(&format!(" exported-outputs={present}"));
+    }
     if !view.dependencies.is_empty() {
         line.push_str(&format!(
             " deps=[{}]",
@@ -2585,6 +2713,7 @@ fn assignment_dispatch_facts(
         build_byte_bound,
         allocation,
         dependencies,
+        outputs,
     } = args;
     if !continued.is_empty() && revival_of.is_none() {
         anyhow::bail!("--continued-deliverable needs --revival-of, because continuation is a recorded revival");
@@ -2638,6 +2767,19 @@ fn assignment_dispatch_facts(
         .map(|t| Timestamp::parse(&t))
         .transpose()?;
     facts.dependencies = dependencies;
+    for text in &outputs {
+        let (name, rest) = text
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("a declared output is NAME=KIND:PATH, not {text:?}"))?;
+        let (kind, path) = rest
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("a declared output is NAME=KIND:PATH, not {text:?}"))?;
+        facts.outputs.push(DeclaredOutput::new(
+            OutputId::parse(name)?,
+            kind.parse()?,
+            path,
+        ));
+    }
     Ok((id, facts))
 }
 
@@ -2650,6 +2792,12 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
             scratch_root,
             coordinator_lanes,
             standing_lanes,
+            outputs_root,
+            cold_root,
+            outputs_lane_quota_bytes,
+            outputs_aggregate_quota_bytes,
+            outputs_salvage_quota_bytes,
+            small_text_max_bytes,
             op,
             at,
         } => {
@@ -2660,12 +2808,40 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
             for lane in &standing_lanes {
                 exemptions.push(lane_exemption(lane, ExemptionKind::Standing)?);
             }
+            // All of the outputs flags or none of them: a tree without a
+            // quota is scratch with a better name, and a quota without a
+            // tree bounds nothing.
+            let outputs = match (
+                outputs_root,
+                cold_root,
+                outputs_lane_quota_bytes,
+                outputs_aggregate_quota_bytes,
+                outputs_salvage_quota_bytes,
+            ) {
+                (Some(root), Some(cold_root), Some(lane), Some(aggregate), Some(salvage)) => {
+                    Some(OutputsConfig {
+                        root,
+                        cold_root,
+                        lane_quota_bytes: lane,
+                        aggregate_quota_bytes: aggregate,
+                        salvage_quota_bytes: salvage,
+                        small_text_max_bytes: small_text_max_bytes
+                            .unwrap_or(DEFAULT_SMALL_TEXT_MAX_BYTES),
+                        extra: Default::default(),
+                    })
+                }
+                (None, None, None, None, None) if small_text_max_bytes.is_none() => None,
+                _ => anyhow::bail!(
+                    "the outputs flags go together: --outputs-root, --cold-root, --outputs-lane-quota-bytes, --outputs-aggregate-quota-bytes, and --outputs-salvage-quota-bytes, because an output tree without quotas is scratch with a better name"
+                ),
+            };
             let outcome = store.init(InitRequest {
                 partition: PartitionId::parse(&partition)?,
                 at: recorded_at(&at, AtUse::Record)?,
                 op_id: op.map(|op| OpId::parse(&op)).transpose()?,
                 scratch_root,
                 lane_exemptions: exemptions,
+                outputs,
             })?;
             if json {
                 // The config stays flat, as scripts already read it, and the
@@ -3334,6 +3510,130 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                 }
                 println!("{}", report.note);
                 Ok(())
+            }
+        }
+        AssignmentCommands::Export {
+            id,
+            slot_root,
+            commit,
+            owner_record,
+            expires_at,
+            rescue_required,
+            t0,
+            quiesce_seconds,
+            export_seconds,
+            mutation,
+        } => {
+            let deadline = match (t0, quiesce_seconds, export_seconds) {
+                (Some(t0), Some(quiesce_seconds), Some(export_seconds)) => Some(ExportDeadline {
+                    t0: Timestamp::parse(&t0)?,
+                    quiesce_seconds,
+                    export_seconds,
+                }),
+                (None, None, None) => None,
+                _ => anyhow::bail!(
+                    "a deadline needs --t0, --quiesce-seconds, and --export-seconds together, because the deadline is T0 + quiesce + export and a missing budget would invent a piece of the timeline"
+                ),
+            };
+            let receipt = store.export_outputs(
+                &assignment_mutation(&mutation)?,
+                &id,
+                ExportRequest {
+                    slot_root,
+                    commit: CommitRef::parse(&commit)?,
+                    owner: OwnerRecordRef::parse(&owner_record)?,
+                    expires_at: Timestamp::parse(&expires_at)?,
+                    rescue: if rescue_required {
+                        RescueRequirement::Required
+                    } else {
+                        RescueRequirement::NotRequired
+                    },
+                    deadline,
+                },
+            )?;
+            if json {
+                print_assignment_json(&receipt)?;
+            } else {
+                println!(
+                    "{}: {} (teardown {})",
+                    receipt.assignment_id,
+                    receipt.status.as_str(),
+                    match receipt.status {
+                        ExportStatus::Exported => "allowed",
+                        ExportStatus::Lost => "not allowed; the slot wasn't there",
+                        _ => "not allowed; the slot stays",
+                    }
+                );
+                for output in &receipt.exported {
+                    println!(
+                        "  exported {} {} {} bytes at {} until {}",
+                        output.output_id,
+                        output.kind,
+                        output.bytes,
+                        output.destination.label(),
+                        output.expires_at
+                    );
+                }
+                for problem in &receipt.refused {
+                    println!("  refused {}: {}", problem.name, problem.detail);
+                }
+                if let Some(deadline) = receipt.deadline {
+                    println!("  deadline {deadline}");
+                }
+                println!("  {}", receipt.undeclared);
+            }
+            if receipt.status == ExportStatus::Exported {
+                Ok(())
+            } else {
+                std::process::exit(3)
+            }
+        }
+        AssignmentCommands::CiteOutput {
+            id,
+            of,
+            output,
+            mutation,
+        } => print_assignment(
+            &store.cite_output(
+                &assignment_mutation(&mutation)?,
+                &id,
+                OutputCitation {
+                    assignment_id: of,
+                    output_id: output,
+                    extra: Default::default(),
+                },
+            )?,
+            json,
+        ),
+        AssignmentCommands::PruneOutputs { op, at, actor } => {
+            let report = store.prune_outputs(&assignments::Mutation::new(
+                assignments::OpId::parse(&op)?,
+                assignment_actor(&actor)?,
+                recorded_at(&at, AtUse::Record)?,
+            ))?;
+            if json {
+                print_assignment_json(&report)?;
+            } else {
+                for pruned in &report.pruned {
+                    println!(
+                        "pruned {} {} ({} bytes, provably gone)",
+                        pruned.assignment_id, pruned.output_id, pruned.bytes
+                    );
+                }
+                for kept in &report.kept {
+                    println!(
+                        "kept {} {}: {}: {}",
+                        kept.assignment_id, kept.output_id, kept.name, kept.detail
+                    );
+                }
+                if report.pruned.is_empty() && report.kept.is_empty() {
+                    println!("Nothing expired stands in the way of anyone.");
+                }
+            }
+            if report.kept.is_empty() {
+                Ok(())
+            } else {
+                std::process::exit(3)
             }
         }
         AssignmentCommands::Redact {

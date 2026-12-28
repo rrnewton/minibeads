@@ -36,6 +36,8 @@ when it repeats what's already there.
   what makes them safe within one partition on one machine.
 - `redact.rs` is the one verb that rewrites history, and only events a
   coordinator names and asserts haven't been published yet.
+- `outputs.rs` is the exported-output channel: declared outputs, quotas,
+  the cold-store interface, read-back, citations, and the expiry prune.
 - `observations.rs` holds the sampled evidence the journal can't derive —
   capacity samples, coordinator attention, partition handoffs, and coverage
   attestations — plus the D50 counters that compare it against the plan's
@@ -964,3 +966,59 @@ reporting a reassuring zero. A torn, altered, or newer observation file
 doesn't wedge claims — evidence carries no authority over work — but doctor
 names it and no observation-based threshold reads as uncrossed while it
 stands.
+
+## Exported outputs
+
+Everything in a slot should die with the slot, except declared outputs that
+leave through this channel first. A dispatch declares them with
+`--output NAME=KIND:PATH`, and `mb assignment export` collects only those
+from the slot root it's handed. Coordination text (handoffs, briefs, packets)
+and small text go to the configured output tree under
+`<assignment>/<output>/<hash>`, so a coordinator finds the current packet by
+asking the record and a newer version doesn't overwrite the one a review
+cited. Large evidence and rescue bundles go to the cold store under their
+hash, which means two lanes exporting the same evidence land one object with
+two provenance records. The store has to have said where its tree and cold
+root are and what its lane, aggregate, and salvage quotas are, because those
+are coordinator decisions rather than defaults, and a re-init can add them to
+a store that lacks them without moving them later.
+
+The receipt is the hook a teardown or remote adapter reads, and it has four
+shapes. Exported is the only one that allows deleting the slot. Refused and
+partial keep it, and lost says the slot root wasn't there, with the named
+objects as the loss report. Quotas are judged over the whole export before a
+byte moves, expired bytes included, while upload failures are the partial
+case: each item that reads back is recorded before the next starts, and a
+retry under the same operation id attempts only what's missing. The operation
+is stable per incarnation and nothing more. With `--rescue-required`, which
+teardown always passes, the declared bundle of unpushed commits and
+uncommitted changes has to be collectable or the export refuses whole as
+`rescue-missing`; the bundle counts against the salvage quota rather than the
+evidence bounds. A request may also carry its deadline as T0 plus the quiesce
+and export budgets, so both sides compute one instant, although the adapter
+owns the timer: the door doesn't read a clock during a copy.
+
+Provenance rides in the journal as one `output-exported` event per object,
+naming the assignment, commit, hash, destination, expiry, and the owner
+record the lane's quota rides on. That owner stays an opaque name until the
+admission ledger agrees its shape, and this code doesn't invent the ledger:
+it counts quotas from the journal and carries the reference. New event kinds
+rather than nested fields are deliberate, for the amendment's reason, since an
+older binary that merely preserved an export would count no quota and honor no
+citation. `cite-output` points a live record at an item it read, and
+`prune-outputs` deletes only expired bytes that no live record cites and that
+the delete leaves provably absent. Expiry alone frees nothing, a cold object
+two lanes share stays whole while any record for it stands, and slot sources
+are never touched.
+
+Limits worth stating plainly. No teardown calls this yet, and the receipt
+names undeclared bytes as staying behind without inventorying them with sizes,
+since walking a slot under the store lock needs the walk budget recycling has.
+Outputs are declared at dispatch only, so evidence nobody foresaw needs a
+redispatch until there's an amendment verb for declarations. One expiry covers
+one export, a re-export of the same bytes doesn't extend it, files are read
+into memory whole, and the store lock covers the copies, which a real cold
+backend should replace with a reservation phase. The local directory standing
+in for cold storage won't overwrite a corrupt object, so a read-back keeps
+failing by name until a person clears it. Doctor and the counters don't read
+exports yet, and nothing here has run against a real slot or a real store.

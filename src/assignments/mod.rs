@@ -28,6 +28,7 @@
 mod build;
 mod fold;
 mod observations;
+mod outputs;
 mod redact;
 mod store;
 #[cfg(test)]
@@ -45,6 +46,11 @@ pub use observations::{
     DuplicateClaimCounter, HandoffCounter, HandoffRequest, IdleLaneCount, LaneCount, Minutes,
     Observation, ObservationCoverage, ObservationRecord, ObserverKind, PartitionHandoff,
     ReadyToClaimCounter, ReadyWorkSample, ThresholdReport, ThresholdStatus,
+};
+pub use outputs::{
+    DeclaredOutput, ExportDeadline, ExportReceipt, ExportRequest, ExportStatus, ExportedOutput,
+    KeptOutput, OutputCitation, OutputDestination, OutputKind, OutputPruneReport, OutputRefusal,
+    OutputsConfig, PrunedOutput, RecordedOutput, RescueRequirement, DEFAULT_SMALL_TEXT_MAX_BYTES,
 };
 pub use redact::{RedactReport, RedactedEvent, RedactionChange};
 pub use store::{
@@ -328,6 +334,20 @@ string_id!(
     "backfill source",
     validate_opaque,
     "Where a coordinator learned what a backfill asserts, for example an agent registry listing, an archived record, or a named roster command. Provenance without a source can't be weighed."
+);
+string_id!(OutputId, "output id", validate_portable,
+    "Identity of one declared output within its assignment, for example handoff or gate-evidence. It names a directory in the output tree.");
+string_id!(
+    OwnerRecordRef,
+    "owner record",
+    validate_opaque,
+    "The owner record an export charges, kept as an opaque name until the admission ledger agrees its shape. One lane's quota rides on it, so a lane keeps the same reference across exports."
+);
+string_id!(
+    CommitRef,
+    "commit",
+    validate_opaque,
+    "The commit an exported output describes, as the exporter names it. This layer doesn't run git, so it's provenance rather than a verified head."
 );
 string_id!(
     ObservationSource,
@@ -698,6 +718,12 @@ pub struct Config {
     /// those derive one from their creation facts instead of migrating.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_id: Option<String>,
+    /// Where exported outputs live and what bounds them, if this store
+    /// has said. Absent means the export door refuses by name, because
+    /// the output tree's home and its quotas are coordinator decisions
+    /// rather than defaults this code invents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outputs: Option<OutputsConfig>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -1571,6 +1597,16 @@ pub struct DispatchFacts {
     /// views keep their exact shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backfill: Option<BackfillFacts>,
+    /// The outputs this dispatch may export, by name, kind, and
+    /// slot-relative path. The export door collects only these, so this
+    /// list is the one record of what may leave the slot; anything else
+    /// stays behind and dies with it. Skipped while empty, so a record
+    /// written before outputs existed keeps its exact shape, and an
+    /// older binary captures the field as unknown rather than enforcing
+    /// it (the exported event itself is a new kind, which fences that
+    /// binary instead).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<DeclaredOutput>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -1598,6 +1634,7 @@ impl DispatchFacts {
             allocation_lease_until: None,
             dependencies: Vec::new(),
             backfill: None,
+            outputs: Vec::new(),
             extra: Map::new(),
         }
     }
@@ -1620,6 +1657,7 @@ impl DispatchFacts {
         if let Some(build) = &self.build_output {
             build.validate(self.writable_set.as_ref())?;
         }
+        outputs::validate_declared(&self.outputs, self.build_output.as_ref())?;
         match (self.fresh_session, self.continued_deliverables.is_empty()) {
             (FreshSession::RevivalSameDeliverable, true) => Err(invalid(
                 "revival is only for the same recorded deliverable, so a revival dispatch must name the continued deliverable and its previous assignment",
@@ -2084,6 +2122,41 @@ pub enum EventKind {
         #[serde(flatten)]
         extra: Map<String, Value>,
     },
+    /// One declared output that read back from its destination, with its
+    /// provenance. A new kind rather than a field nested in an old one,
+    /// for the amendment's reason: an older binary that merely preserved
+    /// an export would count no quota, honor no citation, and recycle a
+    /// slot over bytes it couldn't see, so it meets an unreadable kind
+    /// and fences mutations by name instead. One event per output is
+    /// what lets a partial export stand as history while a retry under
+    /// the same operation attempts only what's missing; `operation_id`
+    /// is that top-level operation, and the event's own operation
+    /// derives from it and the output.
+    OutputExported {
+        output: Box<ExportedOutput>,
+        operation_id: OpId,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    },
+    /// An expired output a prune proved gone. Expiry alone writes
+    /// nothing and frees nothing, because expired bytes count until
+    /// they're provably gone; this event is that proof's record.
+    OutputPruned {
+        output_id: OutputId,
+        sha256: String,
+        destination: OutputDestination,
+        operation_id: OpId,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    },
+    /// This assignment pointing at another's exported item, for example
+    /// a review citing evidence. The item's expiry waits while the
+    /// citing record is live.
+    OutputCited {
+        citation: OutputCitation,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    },
 }
 
 impl EventKind {
@@ -2110,6 +2183,10 @@ impl EventKind {
                 check_portable_ref("deliverable head", &head.head)
             }
             Self::FinishClaimed { request, .. } => request.check_refs(),
+            Self::OutputExported { output, .. } => {
+                check_portable_ref("exported output commit", output.commit.as_str())?;
+                check_portable_ref("exported output owner record", output.owner.as_str())
+            }
             _ => Ok(()),
         }
     }
@@ -2140,6 +2217,9 @@ impl EventKind {
             Self::Released { .. } => "released",
             Self::Abandoned { .. } => "abandoned",
             Self::Recycled { .. } => "recycled",
+            Self::OutputExported { .. } => "output-exported",
+            Self::OutputPruned { .. } => "output-pruned",
+            Self::OutputCited { .. } => "output-cited",
         }
     }
 }

@@ -65,6 +65,11 @@ pub struct InitRequest {
     pub op_id: Option<OpId>,
     pub scratch_root: Option<PathBuf>,
     pub lane_exemptions: Vec<LaneExemption>,
+    /// The output tree, cold root, and quotas, if this store exports.
+    /// A re-init can add them to a store that lacks them; it can't move
+    /// the roots or change a bound, because who may raise a lane's bound
+    /// is still an open coordinator decision.
+    pub outputs: Option<OutputsConfig>,
 }
 
 /// What one `init` call did, so its receipt can't claim more than it wrote.
@@ -510,6 +515,12 @@ impl AssignmentStore {
             };
             self.expect_scratch_safe(&resolved)?;
         }
+        if let Some(outputs) = &mut request.outputs {
+            outputs.validate()?;
+            outputs.root = stored_scratch_root(&outputs.root);
+            outputs.cold_root = stored_scratch_root(&outputs.cold_root);
+            self.expect_outputs_safe(outputs, request.scratch_root.as_deref())?;
+        }
         let _lock = Self::busy_aware(Lock::acquire_without_recovery(&self.beads_dir))?;
         if self.is_initialized() {
             return self.reinit(request);
@@ -533,6 +544,7 @@ impl AssignmentStore {
                     .map(|byte| format!("{byte:02x}"))
                     .collect(),
             ),
+            outputs: request.outputs,
             extra: Map::new(),
         };
         write_json(&self.config_path(), &config)?;
@@ -605,6 +617,38 @@ impl AssignmentStore {
             added.push(exemption.label());
             config.lane_exemptions.push(exemption);
         }
+        if let Some(outputs) = request.outputs {
+            match &config.outputs {
+                None => {
+                    added.push(format!(
+                        "outputs tree {} with cold root {}, lane quota {} bytes and aggregate {} bytes",
+                        outputs.root.display(),
+                        outputs.cold_root.display(),
+                        outputs.lane_quota_bytes,
+                        outputs.aggregate_quota_bytes
+                    ));
+                    config.outputs = Some(outputs);
+                }
+                Some(existing) if self.same_outputs(existing, &outputs) => {}
+                Some(existing) => {
+                    return Err(conflict(
+                        "outputs-config-conflict",
+                        format!(
+                            "this store already exports to {} (cold {}, lane quota {} bytes, aggregate {} bytes), so a re-init won't move the roots or change a bound; provenance locators are relative to those roots, and who may raise a lane's bound is still an open coordinator decision, so re-run without the outputs flags to keep what's configured",
+                            existing.root.display(),
+                            existing.cold_root.display(),
+                            existing.lane_quota_bytes,
+                            existing.aggregate_quota_bytes
+                        ),
+                    ));
+                }
+            }
+        }
+        // The roots and the scratch may have arrived in different calls,
+        // so judge the config this merge would actually produce.
+        if let Some(outputs) = &config.outputs {
+            self.expect_outputs_safe(outputs, config.scratch_root.as_deref())?;
+        }
         if added.is_empty() {
             return Ok(InitOutcome {
                 config,
@@ -660,7 +704,7 @@ impl AssignmentStore {
     /// in either direction with anything the store itself owns. The
     /// portable `assignments/scratch` stays legal, since it overlaps none
     /// of it.
-    fn scratch_overlap(&self, root: &Path) -> Option<String> {
+    pub(super) fn scratch_overlap(&self, root: &Path) -> Option<String> {
         let root = resolved_path(root);
         let beads = resolved_path(&self.beads_dir);
         let mut protected: Vec<PathBuf> = [
@@ -1092,13 +1136,13 @@ impl AssignmentStore {
 /// generation; coordinator work needs a lane the config declares; growing
 /// records take either, because both sides legitimately write them.
 #[derive(Clone, Copy)]
-enum Authority {
+pub(super) enum Authority {
     Holder,
     Coordinator,
     HolderOrCoordinator,
 }
 
-fn fp(action: &str, m: &Mutation, id: &AssignmentId, payload: Value) -> String {
+pub(super) fn fp(action: &str, m: &Mutation, id: &AssignmentId, payload: Value) -> String {
     let mut value = json!({
         "action": action,
         "assignment_id": id.as_str(),
@@ -1243,7 +1287,7 @@ fn lease_until(m: &Mutation, lease_seconds: u64) -> Result<Timestamp> {
 }
 
 impl AssignmentStore {
-    fn view_of(loaded: &Loaded, id: &AssignmentId) -> Result<AssignmentView> {
+    pub(super) fn view_of(loaded: &Loaded, id: &AssignmentId) -> Result<AssignmentView> {
         loaded.folded.get(id).cloned().ok_or_else(|| {
             invalid(format!(
                 "no assignment {id} in this store; `mb assignment list` shows what exists"
@@ -1254,7 +1298,7 @@ impl AssignmentStore {
     /// The event this operation already admitted, if any. A different payload
     /// under the same operation is a spent-op conflict, and a recorded refusal
     /// replays as the same refusal.
-    fn prior(loaded: &Loaded, m: &Mutation, fingerprint: &str) -> Result<Option<Event>> {
+    pub(super) fn prior(loaded: &Loaded, m: &Mutation, fingerprint: &str) -> Result<Option<Event>> {
         if loaded.observations.iter().any(|r| r.op_id == m.op_id) {
             return Err(AssignmentError::SpentOp {
                 op_id: m.op_id.clone(),
@@ -1289,7 +1333,7 @@ impl AssignmentStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn admit(
+    pub(super) fn admit(
         &self,
         loaded: &Loaded,
         m: &Mutation,
@@ -1463,7 +1507,7 @@ impl AssignmentStore {
     /// work whose later history is still quarantined would judge a record
     /// the fold hasn't admitted. Independent assignments keep moving, and
     /// dispatching new work isn't a mutation of this one.
-    fn expect_uncontested(view: &AssignmentView) -> Result<()> {
+    pub(super) fn expect_uncontested(view: &AssignmentView) -> Result<()> {
         let Some(merge) = &view.merge_conflict else {
             return Ok(());
         };
@@ -1609,7 +1653,7 @@ impl AssignmentStore {
         ))
     }
 
-    fn authorize(
+    pub(super) fn authorize(
         loaded: &Loaded,
         view: &AssignmentView,
         m: &Mutation,
@@ -2720,7 +2764,7 @@ impl AssignmentStore {
     /// One growing or coordinator operation: check the operation, let `plan`
     /// decide whether anything changes, and append only a real change. That
     /// last part is why re-encoding unchanged facts writes nothing.
-    fn simple(
+    pub(super) fn simple(
         &self,
         m: &Mutation,
         id: &AssignmentId,

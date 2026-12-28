@@ -6,6 +6,21 @@ issue tracker; the binary is named `mb`.
 
 ## [Unreleased]
 
+### Added
+
+- **Exported outputs, first slice: `mb assignment export`, `cite-output`,
+  and `prune-outputs`.** A dispatch declares its outputs by name, kind, and
+  slot-relative path, and the export door collects only those. It writes
+  coordination and small text to a configured output tree keyed by
+  assignment, sends large evidence and rescue bundles through a cold-store
+  interface with a local directory behind it, reads every object back before
+  calling it exported, and records provenance as typed history. Lane,
+  aggregate, and salvage quotas refuse by name before a byte moves, expired
+  bytes count until a prune proves them gone, and the receipt answers
+  exported, refused, partial, or lost. Only exported allows teardown to
+  delete a slot, and no teardown calls this yet. An older `mb` reads the new
+  event kinds as unreadable and fences mutations on that store.
+
 ## [0.32.0] - 2026-12-24
 
 ### Changed

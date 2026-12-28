@@ -302,6 +302,16 @@ pub struct AssignmentView {
     /// absent hold means.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backfill_verification: Option<BackfillVerification>,
+    /// Declared outputs that read back from their destination, oldest
+    /// first, pruned ones included at their recorded cost until a reader
+    /// filters on `pruned_at`. Skipped while empty, so an assignment that
+    /// never exported keeps its exact shape.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exported_outputs: Vec<RecordedOutput>,
+    /// Other assignments' exported items this record points at. An
+    /// item's expiry waits while a citing record like this one is live.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_citations: Vec<OutputCitation>,
     pub history: Vec<EventId>,
     pub created_at: Timestamp,
     pub created_by: Actor,
@@ -1042,6 +1052,14 @@ fn growing_record(event: &Event) -> bool {
         } | EventKind::DeliverableAdded { .. }
             | EventKind::DeliverableHeadAdded { .. }
             | EventKind::MessageLinked { .. }
+            // Exported bytes, a prune's proof, and a citation are facts
+            // about bytes rather than authority over work, so one written
+            // under a claim that didn't stand still stands. Quotas may
+            // read over their bound after such a merge, which is the
+            // honest sum of what two machines spent.
+            | EventKind::OutputExported { .. }
+            | EventKind::OutputPruned { .. }
+            | EventKind::OutputCited { .. }
     )
 }
 
@@ -1866,6 +1884,8 @@ fn apply(
                 .backfill
                 .as_ref()
                 .map(|_| BackfillVerification::held()),
+            exported_outputs: Vec::new(),
+            output_citations: Vec::new(),
             history: vec![event.event_id.clone()],
             created_at: event.recorded_at,
             created_by: event.actor.clone(),
@@ -2322,6 +2342,80 @@ fn apply_growing_record(
         EventKind::MessageLinked { message, .. } => {
             if !view.messages.contains(message) {
                 view.messages.push(message.clone());
+            }
+            true
+        }
+        EventKind::OutputExported { output, .. } => {
+            // The door collects only what the dispatch declared, but a
+            // sealed hand-written event can skip the door. Provenance for
+            // an output nobody declared, or for another assignment, isn't
+            // a record of anything leaving this slot.
+            let declared = view
+                .facts
+                .outputs
+                .iter()
+                .find(|declared| declared.output_id == output.output_id);
+            if output.assignment_id != view.assignment_id
+                || declared.is_none_or(|declared| declared.kind != output.kind)
+            {
+                conflicts.push(
+                    Conflict::new("output-not-declared", ConflictCategory::Illegal, format!("{} carries exported provenance for {} ({}) that its dispatch didn't declare that way, so the fold won't count bytes nobody declared", view.assignment_id, output.output_id, output.kind))
+                        .on(event).held_by(event.actor.label()),
+                );
+                return false;
+            }
+            let present = view.exported_outputs.iter().any(|recorded| {
+                recorded.is_present()
+                    && recorded.output.output_id == output.output_id
+                    && recorded.output.sha256 == output.sha256
+                    && recorded.output.destination == output.destination
+            });
+            if !present {
+                view.exported_outputs.push(RecordedOutput {
+                    output: (**output).clone(),
+                    exported_at: event.recorded_at,
+                    event_id: event.event_id.clone(),
+                    pruned_at: None,
+                });
+            }
+            true
+        }
+        EventKind::OutputPruned {
+            output_id,
+            sha256,
+            destination,
+            ..
+        } => {
+            let known = view.exported_outputs.iter().any(|recorded| {
+                recorded.output.output_id == *output_id
+                    && recorded.output.sha256 == *sha256
+                    && recorded.output.destination == *destination
+            });
+            match view.exported_outputs.iter_mut().find(|recorded| {
+                recorded.is_present()
+                    && recorded.output.output_id == *output_id
+                    && recorded.output.sha256 == *sha256
+                    && recorded.output.destination == *destination
+            }) {
+                Some(recorded) => {
+                    recorded.pruned_at = Some(event.recorded_at);
+                    true
+                }
+                // A second prune of the same bytes is already true. A
+                // prune of bytes the journal never exported isn't.
+                None if known => true,
+                None => {
+                    conflicts.push(
+                        Conflict::new("output-pruned-missing", ConflictCategory::Missing, format!("{} carries a prune for {output_id} at {}, which the journal never exported there, so nothing is freed on it", view.assignment_id, destination.label()))
+                            .on(event).held_by(event.actor.label()),
+                    );
+                    false
+                }
+            }
+        }
+        EventKind::OutputCited { citation, .. } => {
+            if !view.output_citations.contains(citation) {
+                view.output_citations.push(citation.clone());
             }
             true
         }
