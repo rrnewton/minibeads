@@ -1299,6 +1299,20 @@ impl AssignmentStore {
     /// under the same operation is a spent-op conflict, and a recorded refusal
     /// replays as the same refusal.
     pub(super) fn prior(loaded: &Loaded, m: &Mutation, fingerprint: &str) -> Result<Option<Event>> {
+        Self::prior_any(loaded, m, &[fingerprint.to_owned()])
+    }
+
+    /// [`Self::prior`] for an intent whose fingerprint spelling has
+    /// changed since some admitted history was written. Every candidate
+    /// has to bind the same request, differing only in a field the
+    /// operation no longer carries, so an old event still spends its id
+    /// against any other request. New events admit under the first,
+    /// current spelling alone; the rest only recognize what's stored.
+    pub(super) fn prior_any(
+        loaded: &Loaded,
+        m: &Mutation,
+        fingerprints: &[String],
+    ) -> Result<Option<Event>> {
         if loaded.observations.iter().any(|r| r.op_id == m.op_id) {
             return Err(AssignmentError::SpentOp {
                 op_id: m.op_id.clone(),
@@ -1309,7 +1323,7 @@ impl AssignmentStore {
         let Some(event) = loaded.folded.events.iter().find(|e| e.op_id == m.op_id) else {
             return Ok(None);
         };
-        if event.op_fingerprint != fingerprint {
+        if !fingerprints.contains(&event.op_fingerprint) {
             return Err(AssignmentError::SpentOp {
                 op_id: m.op_id.clone(),
             });

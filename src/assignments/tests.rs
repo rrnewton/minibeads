@@ -12621,11 +12621,19 @@ fn exported_clean_lane_proves_its_rescue_empty_instead_of_bundling_nothing() {
     assert!(reading.teardown_allowed);
     assert_eq!(reading.exported.len(), 2);
     assert_eq!(reading.empty_rescue, Some(proven_empty()));
-    assert_eq!(reading.deadline, Some(at(1_500)));
+    // A reading isn't an attempt, so it carries no deadline at all.
     request.empty_rescue = Some(EmptyRescue {
         captured_at: at(35),
         behind: 3,
         ..proven_empty()
+    });
+    // The retry arrives under its own later deadline. The operation
+    // doesn't carry the first attempt's, so a vanished node's timeline
+    // can't refuse the attempt that replaces it.
+    request.deadline = Some(ExportDeadline {
+        t0: at(10_000),
+        quiesce_seconds: 300,
+        export_seconds: 1_200,
     });
     let retry = f
         .store
@@ -12638,6 +12646,7 @@ fn exported_clean_lane_proves_its_rescue_empty_instead_of_bundling_nothing() {
         .unwrap();
     assert_eq!(retry.status, ExportStatus::Exported, "{retry:?}");
     assert_eq!(retry.empty_rescue, Some(proven_empty()));
+    assert_eq!(retry.deadline, Some(at(11_500)));
 
     // A lane that declared only its rescue still gets an exported
     // answer from the proof, and so does one that declared no bundle

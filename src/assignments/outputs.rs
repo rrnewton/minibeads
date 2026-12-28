@@ -21,7 +21,12 @@
 //! before it collects a byte, and [`AssignmentStore::export_status`]
 //! answers later with what it actually holds under that operation, all of
 //! it, some, or nothing, which is what a coordinator records once the
-//! platform reports a reservation gone.
+//! platform reports a reservation gone. The hook's deadline belongs to
+//! one attempt rather than to the operation, so it rides in that
+//! attempt's request and receipt and nowhere in the journal: a retry
+//! after a node vanishes comes back under a fresh timeline, and an
+//! operation that had kept the first attempt's deadline would refuse
+//! it for arriving late to a teardown that's already over.
 
 use super::store::{absolute_path, fp, resolved_path, Authority};
 use super::*;
@@ -350,11 +355,20 @@ impl EmptyRescue {
     }
 }
 
-/// When the hook has to be done, as the timeline states it: teardown
-/// starts at `t0`, quiesce runs first, and the export's deadline is
-/// `t0 + quiesce + export`. The door records no clock during a copy, so
-/// it can't interrupt itself at the deadline; the adapter owns the timer,
-/// and this type is what keeps both sides computing one instant.
+/// When one attempt of the hook has to be done, as the timeline states
+/// it: teardown starts at `t0`, quiesce runs first, and the export's
+/// deadline is `t0 + quiesce + export`. The door records no clock during
+/// a copy, so it can't interrupt itself at the deadline; the adapter
+/// owns the timer, and this type is what keeps both sides computing one
+/// instant.
+///
+/// It isn't part of the operation. The operation id is stable per
+/// incarnation, while every attempt gets its own timeline, so the
+/// deadline rides in the request and the receipt for the attempt that
+/// carried it and stays out of the stored frame, the fingerprints that
+/// spend the id, and a later status reading, which isn't an attempt at
+/// all. A retry after a vanished node therefore can't inherit a dead
+/// deadline, and a later one doesn't read as a different request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportDeadline {
     pub t0: Timestamp,
@@ -384,6 +398,8 @@ pub struct ExportRequest {
     /// it, because exporting bytes that exist is always the safer reading
     /// of a caller that sent both.
     pub empty_rescue: Option<EmptyRescue>,
+    /// This attempt's deadline, and only this attempt's. The receipt
+    /// resolves it to one instant; nothing stores it.
     pub deadline: Option<ExportDeadline>,
 }
 
@@ -393,9 +409,24 @@ pub struct ExportRequest {
 /// The slot root isn't here. It's a path on one machine, and assignment
 /// records travel between checkouts, so it rides only in the operation's
 /// fingerprint, where it keeps a retry honest without being stored. The
-/// declared outputs aren't copied either: a status reading judges the
-/// operation against the assignment's own declarations, so a hand-written
-/// frame can't shrink the list it's measured against.
+/// declared outputs aren't copied either, although the fingerprint
+/// carries them too: a status reading judges the operation against the
+/// assignment's own declarations, so a hand-written frame can't shrink
+/// the list it's measured against. The deadline isn't here in either
+/// place, because it belongs to an attempt and the operation outlives
+/// every attempt of it. Neither is a destination, which the store's
+/// configuration decides when an object lands rather than the request
+/// naming one.
+///
+/// A frame written before the deadline left still carries the field, and
+/// it reads back through `extra` like any other field this binary
+/// doesn't define. Keeping it there rather than dropping it is what
+/// holds the event's canonical hash together, since the hash covers the
+/// re-serialized event, unknown fields and all. Nothing acts on it
+/// again: [`ExportOperation::same_request`] doesn't let it tell two
+/// frames of one operation apart, a status reading doesn't report it,
+/// and a retry recognizes the old fingerprint spelling that bound it
+/// without having to arrive under it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExportOperation {
     pub operation_id: OpId,
@@ -403,10 +434,37 @@ pub struct ExportOperation {
     pub owner: OwnerRecordRef,
     pub expires_at: Timestamp,
     pub rescue: RescueRequirement,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deadline: Option<ExportDeadline>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl ExportOperation {
+    /// Whether two frames name one request. A deadline an old frame
+    /// still carries in `extra` isn't part of the request any more, so
+    /// it can't be the difference that makes a merge keep one frame and
+    /// conflict the other; every other unknown field still counts,
+    /// because this binary can't say what a newer one meant by it.
+    pub(crate) fn same_request(&self, other: &Self) -> bool {
+        let without_deadline = |operation: &Self| {
+            let mut extra = operation.extra.clone();
+            extra.remove("deadline");
+            extra
+        };
+        self.operation_id == other.operation_id
+            && self.commit == other.commit
+            && self.owner == other.owner
+            && self.expires_at == other.expires_at
+            && self.rescue == other.rescue
+            && without_deadline(self) == without_deadline(other)
+    }
+
+    /// The deadline an old frame stored, as the JSON its fingerprints
+    /// bound, or null where there wasn't one. A retry reads it only to
+    /// recognize those fingerprints; the attempt's own deadline never
+    /// has to match it.
+    fn legacy_deadline(&self) -> Value {
+        self.extra.get("deadline").cloned().unwrap_or(Value::Null)
+    }
 }
 
 /// An export operation as the fold keeps it, with the empty rescue the
@@ -489,7 +547,9 @@ pub struct ExportReceipt {
     /// and nothing refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub empty_rescue: Option<EmptyRescue>,
-    /// The deadline the request carried, resolved to one instant.
+    /// The deadline this attempt's request carried, resolved to one
+    /// instant. It's here and nowhere in the journal, so the next
+    /// attempt answers under its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline: Option<Timestamp>,
     /// What happened to everything the assignment didn't declare, said
@@ -508,7 +568,10 @@ pub struct ExportReceipt {
 /// nobody recorded, or a corrupt cold object all move it to `remaining`
 /// by name. The names there say what's missing now rather than why an
 /// attempt refused it then, because the attempt that could have said so
-/// may be the one that never returned.
+/// may be the one that never returned. There's no deadline here for the
+/// same reason: a reading isn't an attempt, the operation doesn't carry
+/// one, and reporting the first attempt's would hand a coordinator a
+/// timeline that's already over.
 #[derive(Clone, Debug, Serialize)]
 pub struct ExportStatusReport {
     pub operation_id: OpId,
@@ -522,8 +585,6 @@ pub struct ExportStatusReport {
     pub remaining: Vec<OutputRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub empty_rescue: Option<EmptyRescue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deadline: Option<Timestamp>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1167,24 +1228,32 @@ impl AssignmentStore {
             owner: request.owner.clone(),
             expires_at: request.expires_at,
             rescue: request.rescue,
-            deadline: request.deadline,
             extra: Map::new(),
         };
-        let frame_fingerprint = fp(
-            "export-outputs",
-            m,
-            id,
-            json!({
-                "slot_root": absolute_path(&request.slot_root).display().to_string(),
-                "outputs": view.facts.outputs,
-                "commit": request.commit.as_str(),
-                "owner": request.owner.as_str(),
-                "expires_at": request.expires_at,
-                "rescue": request.rescue.as_str(),
-                "deadline": request.deadline,
-            }),
-        );
-        match Self::prior(&loaded, m, &frame_fingerprint)? {
+        let frame_fields = json!({
+            "slot_root": absolute_path(&request.slot_root).display().to_string(),
+            "outputs": view.facts.outputs,
+            "commit": request.commit.as_str(),
+            "owner": request.owner.as_str(),
+            "expires_at": request.expires_at,
+            "rescue": request.rescue.as_str(),
+        });
+        let frame_fingerprint = fp("export-outputs", m, id, frame_fields.clone());
+        // A frame written before the deadline left bound it, at whatever
+        // value that attempt carried. Recognize that spelling from the
+        // stored frame so its operation stays spent against other requests,
+        // without making this attempt arrive under a dead deadline.
+        let mut frame_spellings = vec![frame_fingerprint.clone()];
+        if let Some(recorded) = view
+            .export_operations
+            .iter()
+            .find(|r| r.operation.operation_id == m.op_id)
+        {
+            let mut legacy = frame_fields;
+            legacy["deadline"] = recorded.operation.legacy_deadline();
+            frame_spellings.push(fp("export-outputs", m, id, legacy));
+        }
+        match Self::prior_any(&loaded, m, &frame_spellings)? {
             Some(event) => {
                 if !matches!(event.event, EventKind::OutputExportStarted { .. })
                     || event.assignment_id != *id
@@ -1295,7 +1364,6 @@ impl AssignmentStore {
                     "owner": request.owner.as_str(),
                     "expires_at": request.expires_at,
                     "rescue": request.rescue.as_str(),
-                    "deadline": request.deadline,
                 }),
             )
         };
@@ -1734,8 +1802,7 @@ impl AssignmentStore {
         let report = |assignment_id: Option<AssignmentId>,
                       exported: Vec<ExportedOutput>,
                       remaining: Vec<OutputRefusal>,
-                      empty_rescue: Option<EmptyRescue>,
-                      deadline: Option<Timestamp>| {
+                      empty_rescue: Option<EmptyRescue>| {
             let status = ExportStatus::of(&exported, &remaining, empty_rescue.is_some());
             ExportStatusReport {
                 operation_id: operation_id.clone(),
@@ -1745,7 +1812,6 @@ impl AssignmentStore {
                 exported,
                 remaining,
                 empty_rescue,
-                deadline,
             }
         };
         // This operation's landed objects, by the event that links each
@@ -1771,14 +1837,10 @@ impl AssignmentStore {
                 .find(|recorded| recorded.operation.operation_id == *operation_id)
                 .map(|recorded| (view.clone(), recorded.clone()))
         });
-        let (view, rescue, deadline, empty_rescue) = match framed {
+        let (view, rescue, empty_rescue) = match framed {
             Some((view, recorded)) => (
                 view,
                 recorded.operation.rescue,
-                recorded
-                    .operation
-                    .deadline
-                    .and_then(|deadline| deadline.at()),
                 recorded.empty_rescue,
             ),
             None => {
@@ -1798,7 +1860,6 @@ impl AssignmentStore {
                             ),
                         }],
                         None,
-                        None,
                     ));
                 };
                 if landed.iter().any(|(other, _)| other != assignment_id) {
@@ -1812,7 +1873,6 @@ impl AssignmentStore {
                 (
                     Self::view_of(&loaded, assignment_id)?,
                     RescueRequirement::NotRequired,
-                    None,
                     None,
                 )
             }
@@ -1926,7 +1986,6 @@ impl AssignmentStore {
             exported,
             remaining,
             empty_rescue,
-            deadline,
         ))
     }
 

@@ -2419,7 +2419,7 @@ fn apply_growing_record(
                 || empty_rescue
                     .problem(
                         &recorded.operation.commit,
-                        recorded.operation.deadline,
+                        None,
                         event.recorded_at,
                     )
                     .is_some()
