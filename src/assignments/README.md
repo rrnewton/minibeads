@@ -1007,10 +1007,15 @@ verb: a bound that could shrink under exported bytes needs its own decision.
 
 The receipt is the hook a teardown or remote adapter reads, and it has three
 shapes. Exported is the only one that allows deleting the slot, while refused
-and partial keep it. Lost isn't a fourth shape, because a synchronous call on
+and partial keep it, and this fresh receipt is the only answer that carries
+`teardown_allowed` at all, because only that call read the slot as it stands.
+Lost isn't a fourth shape, because a synchronous call on
 a vanished node returns nothing at all; a slot root that isn't there refuses
 by name as `slot-root-missing` on the live call, and that refusal says nothing
-about the node. Quotas are judged over the whole export before a byte moves,
+about the node. A root the channel can't even look at is
+`slot-root-unreadable` instead, since permissions on a parent directory can
+hide a bundle that's standing inside, and no clean proof settles that.
+Quotas are judged over the whole export before a byte moves,
 expired bytes included, while upload failures are the partial case, with each
 item that reads back recorded before the next starts.
 
@@ -1033,8 +1038,11 @@ each operation in the journal before it collects a byte, refused attempts
 included, so the reading can name the assignment beside all of what it holds,
 some of it, or nothing. An object counts as held only while the journal still
 carries it, its destination still produces the recorded hash, and the record
-grants the expiry that attempt asked for. An operation the channel never saw
-reads as refused with nothing held rather than as an error. Recording the
+grants the expiry that attempt asked for. A framed attempt also reports when
+the channel recorded its frame and when it asked to keep its bytes until, both
+taken from that frame, since the reading itself takes no clock. An operation
+the channel never saw reads as refused with nothing held rather than as an
+error, and it has no dates to report. Recording the
 result belongs to the coordinator, since its row isn't this store's to write.
 
 A coordinator that doesn't already know every id asks
@@ -1059,6 +1067,21 @@ attempts did, since an old refusal shouldn't make every later query fail;
 the status is the answer. Both readings run under `--readonly`, and neither
 records anything.
 
+Only a fresh export receipt authorizes teardown. A reading carries no
+`teardown_allowed`, in JSON or in text, and the field is absent rather than
+false, since a false on an attempt whose bytes all landed would invite a
+coordinator to reconcile it as a loss. What a reading says is what the channel
+holds for that attempt, and it can see neither the slot nor the clock. Attempts
+can therefore disagree: a lane that runs on can rewrite its handoff and delete
+its evidence while the earlier attempt's destinations still hash correctly, so
+an exported entry can stand beside a later partial one. Expired bytes nobody
+has pruned still read as held until a prune proves them gone, which the
+frame's expiry lets a caller see. The latest attempt doesn't automatically
+govern either, because the journal can't say whether the slot changed again
+after it, and an exit code that reports what's held isn't permission to delete
+anything. A coordinator that wants to tear a slot down has to run a fresh
+export under a fresh operation and read that receipt.
+
 With `--rescue-required`, which teardown always passes, the rescue has to be
 present or proven empty. The reaper makes a present bundle on its own side,
 after quiesce, with `git bundle` and `git stash create`, and it runs
@@ -1080,10 +1103,15 @@ budgets, with the quiesce inside that teardown and the export itself inside the
 window. Without a timeline there's no freshness bound at all, and the door
 won't let a reading from three days ago settle today's export. The adapter still
 owns the timer during a copy, since the door reads no clock of its own. A bundle
-that actually arrives wins over the record, while a malformed file beside a
-clean proof refuses, because those readings contradict each other.
-`rescue-missing` means the export had neither a bundle nor a proof that proves
-the checkout empty.
+that actually arrives wins over the record. The proof fills an absence and
+nothing else, so anything uncollectable standing where the bundle was declared
+blocks it and refuses the export whole under its own name, whether that's a
+malformed file, a symlink, a directory, a bundle nobody can read, or a path
+the channel can't even look at, because a standing bundle beside a clean proof
+is two readings that contradict each other. The collector itself says which of
+its problems is a plain absence, so that judgement doesn't rest on a refusal's
+spelling. `rescue-missing` is left for the case it names, a bundle that simply
+isn't there and no proof that proves the checkout empty.
 
 Provenance rides in the journal as one `output-exported` event per object,
 naming the assignment, commit, hash, destination, expiry, and the owner

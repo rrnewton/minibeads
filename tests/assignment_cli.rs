@@ -2722,11 +2722,25 @@ fn export_and_export_status_run_through_the_real_binary() {
         None,
         &["assignment", "export-status", "--op", "export-1"],
     );
+    // The reading holds everything and still doesn't allow teardown,
+    // in either spelling. The fresh receipt above could say so because
+    // that call read the slot; this one can't see the slot at all.
+    assert!(reading.contains("a1: exported"), "{reading}");
     assert!(
-        reading.contains("a1: exported (teardown allowed)"),
+        !reading.contains("teardown allowed"),
+        "a reading authorizes nothing: {reading}"
+    );
+    assert!(
+        reading.contains("doesn't authorize teardown")
+            && reading.contains("only a fresh export receipt does"),
         "{reading}"
     );
     assert!(reading.contains("exported a1 handoff"), "{reading}");
+    assert!(
+        reading.contains("framed 2026-01-01T00:01:00")
+            && reading.contains("bytes asked for until 2026-02-01T00:00:00"),
+        "the frame's own dates: {reading}"
+    );
     assert!(reading.contains("stay local only"), "{reading}");
     assert!(
         !reading.contains("deadline"),
@@ -2738,7 +2752,12 @@ fn export_and_export_status_run_through_the_real_binary() {
         &["--json", "assignment", "export-status", "--op", "export-1"],
     ));
     assert_eq!(reading["status"], "exported");
-    assert_eq!(reading["teardown_allowed"], true);
+    assert!(
+        reading.get("teardown_allowed").is_none(),
+        "absent, not false, since the bytes really landed: {reading}"
+    );
+    assert_eq!(reading["recorded_at"], "2026-01-01T00:01:00Z");
+    assert_eq!(reading["expires_at"], "2026-02-01T00:00:00Z");
     assert!(reading.get("deadline").is_none(), "{reading}");
 
     // That id covered one attempt. Reusing it collects nothing and exits
@@ -2828,22 +2847,33 @@ fn export_and_export_status_run_through_the_real_binary() {
         "{}",
         text(&malformed)
     );
-    std::fs::remove_file(slot2.join("rescue.bundle")).unwrap();
     let proof = r#"{"head":"abc123","upstream":"origin/main","ahead":0,"behind":2,"porcelain_status":"","unpushed_refs":0,"stash_entries":0,"quiesced_at":"2026-01-01T00:00:25Z","captured_at":"2026-01-01T00:00:28Z"}"#;
-    let clean = export_a2(
-        "export-3",
-        "2026-01-01T00:01:30Z",
-        &[
-            "--empty-rescue-json",
-            proof,
-            "--t0",
-            "2026-01-01T00:00:00Z",
-            "--quiesce-seconds",
-            "300",
-            "--export-seconds",
-            "1200",
-        ],
+    let timeline = [
+        "--empty-rescue-json",
+        proof,
+        "--t0",
+        "2026-01-01T00:00:00Z",
+        "--quiesce-seconds",
+        "300",
+        "--export-seconds",
+        "1200",
+    ];
+    // Something standing where the bundle belongs blocks that proof,
+    // whatever shape it's in, and keeps its own name rather than
+    // borrowing the missing one.
+    std::fs::remove_file(slot2.join("rescue.bundle")).unwrap();
+    std::fs::create_dir(slot2.join("rescue.bundle")).unwrap();
+    let standing = export_a2("export-standing", "2026-01-01T00:01:25Z", &timeline);
+    assert_eq!(standing.status.code(), Some(3), "{}", text(&standing));
+    assert!(
+        text(&standing).contains("output-not-a-file")
+            && text(&standing).contains("refused whole")
+            && !text(&standing).contains("teardown allowed)"),
+        "{}",
+        text(&standing)
     );
+    std::fs::remove_dir(slot2.join("rescue.bundle")).unwrap();
+    let clean = export_a2("export-3", "2026-01-01T00:01:30Z", &timeline);
     assert!(clean.status.success(), "{}", text(&clean));
     assert!(
         text(&clean).contains("a2: exported (teardown allowed)")
@@ -2963,6 +2993,29 @@ fn export_and_export_status_run_through_the_real_binary() {
     let missing = mb(dir, None, &["assignment", "export-status", "--op", "never"]);
     assert_eq!(missing.status.code(), Some(3), "{}", text(&missing));
     assert!(!text(&missing).contains("deadline"), "{}", text(&missing));
+    assert!(
+        !text(&missing).contains("framed 2"),
+        "no frame, no invented dates: {}",
+        text(&missing)
+    );
+
+    // The help says it in so many words, since a status that looks
+    // like a receipt's is how a stale attempt gets deleted on.
+    let help = help_text(dir, &["export-status"]);
+    assert!(
+        help.contains("carries no teardown_allowed")
+            && help.contains("Only a fresh export receipt")
+            && help.contains("attempts can disagree")
+            && help.contains("still read as held until a prune proves them gone")
+            && help.contains("latest attempt doesn't automatically govern"),
+        "{help}"
+    );
+    let help = help_text(dir, &["export"]);
+    assert!(
+        help.contains("only answer that carries teardown_allowed")
+            && help.contains("a symlink, a directory, or a bundle nobody can read"),
+        "{help}"
+    );
 }
 
 #[test]
@@ -3114,7 +3167,14 @@ fn export_operations_list_every_frame_through_the_real_binary() {
             .collect::<Vec<_>>(),
         ["partial", "exported", "exported"]
     );
-    assert_eq!(operations[0]["teardown_allowed"], false);
+    assert!(
+        operations
+            .iter()
+            .all(|reading| reading.get("teardown_allowed").is_none()),
+        "no entry authorizes teardown, exported ones included: {report}"
+    );
+    assert_eq!(operations[0]["recorded_at"], "2026-01-01T00:01:00Z");
+    assert_eq!(operations[0]["expires_at"], "2026-02-01T00:00:00Z");
     assert_eq!(operations[0]["remaining"][0]["name"], "output-not-held");
     assert_eq!(operations[0]["remaining"][0]["output_id"], "evidence");
     // The entry is the single reading whole, as the same JSON.
@@ -3172,6 +3232,13 @@ fn export_operations_list_every_frame_through_the_real_binary() {
     assert!(human.contains("export:inc-1:9: partial"), "{human}");
     assert!(human.contains("export:inc-1:20: exported"), "{human}");
     assert!(human.contains("remaining output-not-held"), "{human}");
+    assert!(
+        !human.contains("teardown allowed")
+            && !human.contains("teardown not allowed")
+            && human.contains("doesn't authorize teardown"),
+        "the list grants nothing in either direction: {human}"
+    );
+    assert!(human.contains("framed 2026-01-01T00:01:00"), "{human}");
     assert!(!human.contains("inc-10"), "{human}");
     assert!(human.contains("stay local only"), "{human}");
 
@@ -3197,6 +3264,105 @@ fn export_operations_list_every_frame_through_the_real_binary() {
         text(&unknown)
     );
 
+    // The lane runs on after an exported attempt, rewrites its
+    // handoff, and loses the evidence. The listing then holds an
+    // exported attempt beside a later partial one, and neither one
+    // settles whether today's slot may die.
+    std::fs::write(slot.join("handoff.md"), "handoff v2\n").unwrap();
+    std::fs::remove_file(slot.join("evidence.bin")).unwrap();
+    let fresh_export = |op: &str, at: &str| {
+        mb(
+            dir,
+            Some("coord"),
+            &[
+                "--json",
+                "assignment",
+                "export",
+                "a1",
+                "--op",
+                op,
+                "--at",
+                at,
+                "--slot-root",
+                slot.to_str().unwrap(),
+                "--commit",
+                "abc123",
+                "--owner-record",
+                "lane-w1",
+                "--expires-at",
+                "2026-02-01T00:00:00Z",
+            ],
+        )
+    };
+    let partial = fresh_export("export:inc-1:21", "2026-01-01T00:02:00Z");
+    assert_eq!(partial.status.code(), Some(3), "{}", text(&partial));
+    let receipt = json(&partial);
+    assert_eq!(receipt["status"], "partial");
+    assert_eq!(
+        receipt["teardown_allowed"], false,
+        "a fresh receipt still carries it: {receipt}"
+    );
+    let report = json(&mb(
+        dir,
+        None,
+        &[
+            "--json",
+            "assignment",
+            "export-operations",
+            "a1",
+            "--op-prefix",
+            "export:inc-1:",
+        ],
+    ));
+    let operations = report["operations"].as_array().unwrap();
+    assert_eq!(
+        operations
+            .iter()
+            .map(|reading| {
+                (
+                    reading["operation_id"].as_str().unwrap(),
+                    reading["status"].as_str().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>(),
+        [
+            ("export:inc-1:9", "partial"),
+            ("export:inc-1:20", "exported"),
+            ("export:inc-1:21", "partial")
+        ],
+        "the exported attempt keeps its reading beside the later partial"
+    );
+    assert!(
+        operations
+            .iter()
+            .all(|reading| reading.get("teardown_allowed").is_none()),
+        "{report}"
+    );
+    let single = mb(
+        dir,
+        None,
+        &[
+            "--json",
+            "assignment",
+            "export-status",
+            "--op",
+            "export:inc-1:20",
+        ],
+    );
+    assert!(single.status.success(), "{}", text(&single));
+    let single = json(&single);
+    assert_eq!(single["status"], "exported");
+    assert!(single.get("teardown_allowed").is_none(), "{single}");
+    // Restoring the evidence revives no old reading into a licence.
+    // A fresh export reads the slot again, and its receipt is the one
+    // answer that allows teardown.
+    std::fs::write(slot.join("evidence.bin"), b"evidence bytes").unwrap();
+    let fresh = fresh_export("export:inc-1:22", "2026-01-01T00:03:00Z");
+    assert!(fresh.status.success(), "{}", text(&fresh));
+    let receipt = json(&fresh);
+    assert_eq!(receipt["status"], "exported");
+    assert_eq!(receipt["teardown_allowed"], true, "{receipt}");
+
     let help = help_text(dir, &["export-operations"]);
     assert!(
         help.contains("exact set from one locked journal snapshot"),
@@ -3204,4 +3370,13 @@ fn export_operations_list_every_frame_through_the_real_binary() {
     );
     assert!(help.contains("exits 0 whatever the attempts did"), "{help}");
     assert!(help.contains("include the separator"), "{help}");
+    assert!(
+        help.contains("No entry carries teardown_allowed")
+            && help.contains("Only a fresh export receipt")
+            && help.contains("attempts can disagree")
+            && help.contains("still read as held until a prune proves them gone")
+            && help.contains("latest attempt doesn't automatically govern")
+            && help.contains("rather than picking a winner here"),
+        "{help}"
+    );
 }

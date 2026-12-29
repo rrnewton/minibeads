@@ -12085,6 +12085,18 @@ fn remaining_names(reading: &ExportStatusReport) -> Vec<&str> {
         .collect()
 }
 
+/// A reading authorizes nothing, whatever it holds. The key has to be
+/// absent rather than false, since a false on a fully held attempt
+/// would invite a coordinator to reconcile it as bytes that never
+/// landed, and a true couldn't see the slot that exists now.
+fn assert_reading_allows_no_teardown(reading: &ExportStatusReport) {
+    let json = serde_json::to_value(reading).unwrap();
+    assert!(
+        json.get("teardown_allowed").is_none(),
+        "only a fresh receipt may carry teardown_allowed: {json}"
+    );
+}
+
 fn op(value: &str) -> OpId {
     OpId::parse(value).unwrap()
 }
@@ -12699,7 +12711,7 @@ fn exported_clean_lane_proves_its_rescue_empty_instead_of_bundling_nothing() {
         .export_status_with(&op("export-a"), Some(InjectedCold::Local(&fake)))
         .unwrap();
     assert_eq!(reading.status, ExportStatus::Exported, "{reading:?}");
-    assert!(reading.teardown_allowed);
+    assert_reading_allows_no_teardown(&reading);
     assert_eq!(reading.exported.len(), 2);
     assert_eq!(reading.empty_rescue, Some(proven_empty()));
     // A reading isn't an attempt, so it carries no deadline at all.
@@ -12979,8 +12991,12 @@ fn exported_status_says_all_some_or_nothing_after_the_call_never_returns() {
         .export_status_with(&op("export-never"), Some(InjectedCold::Local(&fake)))
         .unwrap();
     assert_eq!(reading.status, ExportStatus::Refused, "{reading:?}");
-    assert!(!reading.teardown_allowed);
+    assert_reading_allows_no_teardown(&reading);
     assert_eq!(reading.assignment_id, None);
+    // No frame stands, so there's no attempt time or expiry to report
+    // and the reading doesn't invent either one.
+    assert_eq!(reading.recorded_at, None);
+    assert_eq!(reading.expires_at, None);
     assert!(reading.exported.is_empty());
     assert_eq!(remaining_names(&reading), ["export-operation-unknown"]);
 
@@ -13023,7 +13039,7 @@ fn exported_status_says_all_some_or_nothing_after_the_call_never_returns() {
         .unwrap();
     assert_eq!(reading.assignment_id, Some(id("a")));
     assert_eq!(reading.status, ExportStatus::Partial, "{reading:?}");
-    assert!(!reading.teardown_allowed);
+    assert_reading_allows_no_teardown(&reading);
     assert_eq!(
         reading
             .exported
@@ -13071,7 +13087,7 @@ fn exported_status_says_all_some_or_nothing_after_the_call_never_returns() {
         .export_status_with(&op("export-b"), Some(InjectedCold::Local(&fake)))
         .unwrap();
     assert_eq!(reading.status, ExportStatus::Exported, "{reading:?}");
-    assert!(reading.teardown_allowed);
+    assert_reading_allows_no_teardown(&reading);
     assert!(reading.remaining.is_empty());
     f.dispatch_with("c", |facts| {
         facts.outputs = vec![
@@ -13660,7 +13676,7 @@ fn exported_a_fake_manifold_client_carries_hash_size_assignment_and_expiry() {
     let reading = f.store.export_status(&op("export-a")).unwrap();
     assert_eq!(reading.status, ExportStatus::Partial, "{reading:?}");
     assert_eq!(remaining_names(&reading), ["manifold-client-unavailable"]);
-    assert!(!reading.teardown_allowed);
+    assert_reading_allows_no_teardown(&reading);
 
     // A prune without a client proves nothing about the bucket, so the
     // evidence stays and keeps counting. The handoff still goes.
@@ -13888,7 +13904,7 @@ fn exported_a_spent_operation_doesnt_answer_for_destinations_that_vanished() {
     fs::remove_dir_all(&cold).unwrap();
     let reading = f.store.export_status(&op("export-1")).unwrap();
     assert_eq!(reading.status, ExportStatus::Refused, "{reading:?}");
-    assert!(!reading.teardown_allowed);
+    assert_reading_allows_no_teardown(&reading);
     assert_eq!(
         remaining_names(&reading),
         ["output-not-held", "output-not-held"]
@@ -14157,7 +14173,7 @@ fn exported_the_same_bytes_dont_answer_under_an_expiry_nobody_granted() {
     // reading either.
     let reading = f.store.export_status(&op("export-2")).unwrap();
     assert_eq!(reading.status, ExportStatus::Refused, "{reading:?}");
-    assert!(!reading.teardown_allowed);
+    assert_reading_allows_no_teardown(&reading);
 
     // Shorter than asked is the refusal, not merely already expired: a
     // record that runs to 1,000 can't answer a request for 2,000.
@@ -14227,7 +14243,7 @@ fn exported_the_same_bytes_dont_answer_under_an_expiry_nobody_granted() {
     // answer for the attempt that landed the bytes again.
     let reading = f.store.export_status(&op("export-3")).unwrap();
     assert_eq!(reading.status, ExportStatus::Exported, "{reading:?}");
-    assert!(reading.teardown_allowed);
+    assert_reading_allows_no_teardown(&reading);
 }
 
 #[test]
@@ -14301,6 +14317,248 @@ fn exported_an_empty_or_garbage_file_isnt_a_present_rescue() {
         );
         assert_eq!(cold_bytes(&cold, &receipt.exported[1]), bundle);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn exported_a_bundle_standing_in_any_shape_blocks_a_clean_proof() {
+    // A malformed bundle beside a clean proof already refused, because
+    // the two readings contradict each other. A symlink, a directory,
+    // and a bundle nobody can read stood in exactly that contradiction
+    // and still exported, since only the malformed name counted as
+    // standing. An absence is the only thing a proof may fill, so
+    // every other shape refuses the export whole under its own name.
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let f = Fixture::new();
+    let (_tree, cold) = configure_outputs(&f, 10_000, 100_000, 10_000);
+    // Root reads through a 0o000 file and directory, so there's no
+    // unreadable bundle to stage there.
+    let probe = f.work_root().join("probe");
+    fs::write(&probe, "probe").unwrap();
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o000)).unwrap();
+    let reads_anyway = fs::read(&probe).is_ok();
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o644)).unwrap();
+    let attempt = |name: &str, rescue_path: &str, slot: &Path, proof: bool| {
+        f.dispatch_with(name, |facts| {
+            facts.outputs = vec![
+                declared("handoff", OutputKind::CoordinationText, "handoff.md"),
+                declared("rescue", OutputKind::RescueBundle, rescue_path),
+            ];
+        });
+        let mut request = export_request(slot, "lane-w1", 100_000);
+        request.rescue = RescueRequirement::Required;
+        if proof {
+            request.empty_rescue = Some(proven_empty());
+            request.deadline = Some(teardown_deadline());
+        }
+        f.store
+            .export_outputs(
+                &manual(&format!("export-{name}"), coord(), 30),
+                &id(name),
+                request,
+            )
+            .unwrap()
+    };
+    let mut standing = vec![
+        ("linked", "rescue.bundle", "output-symlink"),
+        ("directory", "rescue.bundle", "output-not-a-file"),
+        ("escaping", "elsewhere/rescue.bundle", "output-escapes-slot"),
+        ("malformed", "rescue.bundle", "rescue-bundle-malformed"),
+    ];
+    if !reads_anyway {
+        standing.push(("unreadable", "rescue.bundle", "output-unreadable"));
+        // The metadata call itself fails here rather than the read. A
+        // refusal to look isn't an absence, so this mustn't borrow the
+        // missing name a proof can fill.
+        standing.push(("inaccessible", "private/rescue.bundle", "output-unreadable"));
+    }
+    for (name, rescue_path, expected) in standing {
+        let slot = slot_with(
+            &f,
+            &format!("slot-{name}"),
+            &[("handoff.md", b"hi\n".as_slice())],
+        );
+        match name {
+            "linked" => symlink("handoff.md", slot.join("rescue.bundle")).unwrap(),
+            "directory" => fs::create_dir(slot.join("rescue.bundle")).unwrap(),
+            "escaping" => {
+                let outside = f.work_root().join("outside-escaping");
+                fs::create_dir_all(&outside).unwrap();
+                fs::write(outside.join("rescue.bundle"), BUNDLE).unwrap();
+                symlink(&outside, slot.join("elsewhere")).unwrap();
+            }
+            "malformed" => fs::write(slot.join("rescue.bundle"), "not a bundle").unwrap(),
+            "unreadable" => {
+                fs::write(slot.join("rescue.bundle"), BUNDLE).unwrap();
+                fs::set_permissions(
+                    slot.join("rescue.bundle"),
+                    fs::Permissions::from_mode(0o000),
+                )
+                .unwrap();
+            }
+            "inaccessible" => {
+                fs::create_dir(slot.join("private")).unwrap();
+                fs::write(slot.join("private/rescue.bundle"), BUNDLE).unwrap();
+                fs::set_permissions(slot.join("private"), fs::Permissions::from_mode(0o000))
+                    .unwrap();
+            }
+            other => panic!("unshaped case {other}"),
+        }
+        let receipt = attempt(name, rescue_path, &slot, true);
+        if name == "unreadable" {
+            fs::set_permissions(
+                slot.join("rescue.bundle"),
+                fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+        }
+        if name == "inaccessible" {
+            fs::set_permissions(slot.join("private"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(receipt.status, ExportStatus::Refused, "{name}: {receipt:?}");
+        assert!(!receipt.teardown_allowed, "{name}");
+        assert!(receipt.exported.is_empty(), "{name}: {receipt:?}");
+        assert!(receipt.empty_rescue.is_none(), "{name}: {receipt:?}");
+        // The standing bundle keeps its own name, the way a malformed
+        // one always did. Calling it missing would send the reaper
+        // looking for a bundle that's standing right there, and the
+        // handoff beside it is the half that doesn't land either.
+        assert_eq!(
+            refusal_names(&receipt),
+            ["rescue-missing", expected],
+            "{name}: {receipt:?}"
+        );
+        assert_eq!(
+            receipt.refused[1]
+                .output_id
+                .as_ref()
+                .map(|output| output.as_str()),
+            Some("rescue"),
+            "{name}"
+        );
+    }
+    assert!(snapshot(&cold).is_empty(), "nothing standing travelled");
+
+    // The name doesn't depend on a proof arriving. Without one, a
+    // symlink is still a symlink rather than a bundle that's missing.
+    let slot = slot_with(
+        &f,
+        "slot-linked-alone",
+        &[("handoff.md", b"hi\n".as_slice())],
+    );
+    symlink("handoff.md", slot.join("rescue.bundle")).unwrap();
+    let receipt = attempt("linked-alone", "rescue.bundle", &slot, false);
+    assert_eq!(receipt.status, ExportStatus::Refused, "{receipt:?}");
+    assert_eq!(
+        refusal_names(&receipt),
+        ["rescue-missing", "output-symlink"]
+    );
+
+    // The root itself gets the same judgement. A slot behind a
+    // directory nobody can traverse isn't a slot that isn't there, so
+    // its rescue doesn't go to the proof the way a gone slot's does.
+    if !reads_anyway {
+        let parent = f.work_root().join("private-parent");
+        let slot = parent.join("slot");
+        fs::create_dir_all(&slot).unwrap();
+        fs::write(slot.join("handoff.md"), b"hi\n").unwrap();
+        fs::write(slot.join("rescue.bundle"), BUNDLE).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).unwrap();
+        let receipt = attempt("unreadable-root", "rescue.bundle", &slot, true);
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(receipt.status, ExportStatus::Refused, "{receipt:?}");
+        assert!(!receipt.teardown_allowed);
+        assert!(receipt.empty_rescue.is_none(), "{receipt:?}");
+        assert_eq!(
+            refusal_names(&receipt),
+            ["slot-root-unreadable", "slot-root-unreadable"],
+            "{receipt:?}"
+        );
+    }
+
+    // The two readings a proof is allowed to sit beside. Nothing
+    // standing is what it proves, so the clean lane exports on it.
+    let slot = slot_with(&f, "slot-missing", &[("handoff.md", b"hi\n".as_slice())]);
+    let receipt = attempt("missing", "rescue.bundle", &slot, true);
+    assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
+    assert!(receipt.teardown_allowed);
+    assert_eq!(receipt.empty_rescue, Some(proven_empty()));
+    assert_eq!(receipt.exported.len(), 1);
+    // A collectable bundle wins over the record, unchanged: the bytes
+    // travel and no proof is recorded for a lane that had work.
+    let slot = slot_with(
+        &f,
+        "slot-good",
+        &[
+            ("handoff.md", b"hi\n".as_slice()),
+            ("rescue.bundle", BUNDLE),
+        ],
+    );
+    let receipt = attempt("good", "rescue.bundle", &slot, true);
+    assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
+    assert!(receipt.teardown_allowed);
+    assert!(receipt.empty_rescue.is_none());
+    assert_eq!(receipt.exported.len(), 2);
+    assert_eq!(cold_bytes(&cold, &receipt.exported[1]), BUNDLE);
+}
+
+#[test]
+fn exported_a_bundle_refused_for_its_expiry_still_blocks_a_clean_proof() {
+    // The collector isn't the only place a rescue can fail. A
+    // collectable bundle whose record expires sooner than the request
+    // asks for lands in neither the prepared nor the exported list, so
+    // counting only those two let a second, missing bundle invite a
+    // clean proof in beside work that was standing right there. The
+    // reading then skipped every rescue on that proof.
+    let f = Fixture::new();
+    configure_outputs(&f, 10_000, 100_000, 10_000);
+    f.dispatch_with("a", |facts| {
+        facts.outputs = vec![
+            declared("handoff", OutputKind::CoordinationText, "handoff.md"),
+            declared("rescue-a", OutputKind::RescueBundle, "a.bundle"),
+            declared("rescue-b", OutputKind::RescueBundle, "b.bundle"),
+        ];
+    });
+    let slot = slot_with(&f, "slot-a", &[("a.bundle", BUNDLE)]);
+    let first = f
+        .store
+        .export_outputs(
+            &manual("export-1", coord(), 30),
+            &id("a"),
+            export_request(&slot, "lane-w1", 100),
+        )
+        .unwrap();
+    assert_eq!(first.status, ExportStatus::Partial, "{first:?}");
+    assert_eq!(first.exported.len(), 1);
+
+    fs::write(slot.join("handoff.md"), b"hi\n").unwrap();
+    let mut request = export_request(&slot, "lane-w1", 100_000);
+    request.rescue = RescueRequirement::Required;
+    request.empty_rescue = Some(proven_empty());
+    request.deadline = Some(teardown_deadline());
+    let receipt = f
+        .store
+        .export_outputs(&manual("export-2", coord(), 40), &id("a"), request)
+        .unwrap();
+    assert_eq!(receipt.status, ExportStatus::Refused, "{receipt:?}");
+    assert!(!receipt.teardown_allowed);
+    assert!(receipt.empty_rescue.is_none(), "{receipt:?}");
+    assert_eq!(
+        refusal_names(&receipt),
+        [
+            "output-expiry-shorter-than-requested",
+            "rescue-missing",
+            "rescue-missing"
+        ],
+        "{receipt:?}"
+    );
+    let reading = f.store.export_status(&op("export-2")).unwrap();
+    assert!(reading.empty_rescue.is_none(), "{reading:?}");
+    assert_eq!(
+        remaining_names(&reading),
+        ["output-not-held", "rescue-missing", "rescue-missing"],
+        "{reading:?}"
+    );
 }
 
 #[test]
@@ -14535,7 +14793,7 @@ fn exported_operations_name_every_frame_in_journal_order() {
     // The spent operation reads as what its one attempt holds. The
     // evidence that later attempts landed doesn't answer for it.
     let partial = &report.operations[0];
-    assert!(!partial.teardown_allowed);
+    assert_reading_allows_no_teardown(partial);
     assert_eq!(
         partial
             .exported
@@ -14560,6 +14818,7 @@ fn exported_operations_name_every_frame_in_journal_order() {
     // Each entry is the single-operation reading whole, so a caller
     // needs neither a follow-up call nor a second parser.
     for reading in &report.operations {
+        assert_reading_allows_no_teardown(reading);
         assert_eq!(reading.assignment_id, Some(id("a")));
         assert_eq!(
             serde_json::to_value(reading).unwrap(),
@@ -14630,4 +14889,168 @@ fn exported_operations_name_every_frame_in_journal_order() {
         f.store.export_operations(&id("a"), None),
         "unreadable-event",
     );
+}
+
+#[test]
+fn exported_readings_disagree_without_any_of_them_allowing_teardown() {
+    // A reading used to print the same teardown licence as a fresh
+    // receipt, although it can see neither the slot nor the clock. The
+    // first attempt below really does hold everything it collected,
+    // and that still isn't permission to delete the lane that ran on
+    // afterwards. Expired bytes nobody pruned read the same way.
+    let f = Fixture::new();
+    configure_outputs(&f, 10_000, 100_000, 10_000);
+    f.dispatch_with("a", |facts| {
+        facts.outputs = vec![
+            declared("handoff", OutputKind::CoordinationText, "handoff.md"),
+            declared("evidence", OutputKind::LargeEvidence, "evidence.bin"),
+        ];
+    });
+    let slot = slot_with(
+        &f,
+        "slot-a",
+        &[
+            ("handoff.md", b"handoff v1\n".as_slice()),
+            ("evidence.bin", b"evidence bytes"),
+        ],
+    );
+    let first = f
+        .store
+        .export_outputs(
+            &manual("export:inc-1:1", coord(), 30),
+            &id("a"),
+            export_request(&slot, "lane-w1", 100_000),
+        )
+        .unwrap();
+    assert_eq!(first.status, ExportStatus::Exported, "{first:?}");
+    assert!(first.teardown_allowed);
+    assert_eq!(
+        serde_json::to_value(&first).unwrap()["teardown_allowed"],
+        true,
+        "the fresh receipt is the one answer that carries it"
+    );
+
+    // The lane runs on, rewrites its handoff, and loses the evidence.
+    // A fresh attempt reads the slot as it stands and comes back
+    // partial, so its own receipt keeps the slot.
+    fs::write(slot.join("handoff.md"), b"handoff v2\n").unwrap();
+    fs::remove_file(slot.join("evidence.bin")).unwrap();
+    let second = f
+        .store
+        .export_outputs(
+            &manual("export:inc-1:2", coord(), 40),
+            &id("a"),
+            export_request(&slot, "lane-w1", 100_000),
+        )
+        .unwrap();
+    assert_eq!(second.status, ExportStatus::Partial, "{second:?}");
+    assert!(!second.teardown_allowed);
+    assert_eq!(refusal_names(&second), ["output-missing"]);
+    assert_eq!(
+        serde_json::to_value(&second).unwrap()["teardown_allowed"],
+        false
+    );
+
+    // Both attempts stand in the listing and they disagree, because
+    // the first attempt's destinations still hash correctly. Neither
+    // entry carries the key at all: the first isn't permission to
+    // delete today's slot, a false on it would say its bytes never
+    // landed, and the later partial doesn't govern on its own either.
+    let report = f
+        .store
+        .export_operations(&id("a"), Some("export:inc-1:"))
+        .unwrap();
+    assert_eq!(
+        report
+            .operations
+            .iter()
+            .map(|reading| (reading.operation_id.as_str(), reading.status))
+            .collect::<Vec<_>>(),
+        [
+            ("export:inc-1:1", ExportStatus::Exported),
+            ("export:inc-1:2", ExportStatus::Partial)
+        ]
+    );
+    for reading in &report.operations {
+        assert_reading_allows_no_teardown(reading);
+        assert_eq!(reading.expires_at, Some(at(100_000)), "{reading:?}");
+    }
+    assert_eq!(report.operations[0].recorded_at, Some(at(30)));
+    assert_eq!(report.operations[0].exported.len(), 2);
+    assert!(report.operations[0].remaining.is_empty());
+    assert_eq!(report.operations[1].recorded_at, Some(at(40)));
+    assert_eq!(
+        report.operations[1]
+            .exported
+            .iter()
+            .map(|output| output.output_id.as_str())
+            .collect::<Vec<_>>(),
+        ["handoff"]
+    );
+    assert_eq!(remaining_names(&report.operations[1]), ["output-not-held"]);
+    // One operation at a time answers the same way, key included in
+    // its absence, so a coordinator can't get a licence by asking the
+    // narrower question.
+    for reading in &report.operations {
+        let single = f.store.export_status(&reading.operation_id).unwrap();
+        assert_reading_allows_no_teardown(&single);
+        assert_eq!(
+            serde_json::to_value(&single).unwrap(),
+            serde_json::to_value(reading).unwrap(),
+            "{}",
+            reading.operation_id
+        );
+    }
+
+    // Bytes can also expire without going anywhere. This attempt asked
+    // to keep its handoff until 100 and nobody prunes it, while the
+    // fresh export below doesn't happen until 150.
+    f.dispatch_with("b", |facts| {
+        facts.outputs = vec![declared("handoff", OutputKind::CoordinationText, "h.md")];
+    });
+    let slot_b = slot_with(&f, "slot-b", &[("h.md", b"short lived\n".as_slice())]);
+    let receipt = f
+        .store
+        .export_outputs(
+            &manual("export-b1", coord(), 30),
+            &id("b"),
+            export_request(&slot_b, "lane-w2", 100),
+        )
+        .unwrap();
+    assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
+
+    // Restoring the evidence doesn't revive either old reading into a
+    // licence. The coordinator runs a fresh export, and that receipt,
+    // which read the slot again, is what allows teardown.
+    fs::write(slot.join("evidence.bin"), b"evidence bytes").unwrap();
+    let fresh = f
+        .store
+        .export_outputs(
+            &manual("export:inc-1:3", coord(), 150),
+            &id("a"),
+            export_request(&slot, "lane-w1", 100_000),
+        )
+        .unwrap();
+    assert_eq!(fresh.status, ExportStatus::Exported, "{fresh:?}");
+    assert!(fresh.teardown_allowed);
+    assert_eq!(
+        serde_json::to_value(&fresh).unwrap()["teardown_allowed"],
+        true
+    );
+
+    // A reading takes no clock, so the expired-but-unpruned handoff
+    // still counts as held until a prune proves it gone. Its frame
+    // dates are there for a caller to see the closed window, and the
+    // teardown key isn't.
+    let reading = f.store.export_status(&op("export-b1")).unwrap();
+    assert_eq!(reading.status, ExportStatus::Exported, "{reading:?}");
+    assert_reading_allows_no_teardown(&reading);
+    assert_eq!(reading.recorded_at, Some(at(30)));
+    assert_eq!(reading.expires_at, Some(at(100)));
+    assert_eq!(reading.exported.len(), 1);
+    assert!(reading.remaining.is_empty());
+    let listing = f.store.export_operations(&id("b"), None).unwrap();
+    assert_eq!(listing.operations.len(), 1);
+    assert_reading_allows_no_teardown(&listing.operations[0]);
+    assert_eq!(listing.operations[0].expires_at, Some(at(100)));
 }

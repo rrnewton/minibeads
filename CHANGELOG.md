@@ -6,6 +6,8 @@ issue tracker; the binary is named `mb`.
 
 ## [Unreleased]
 
+## [0.33.0] - 2026-12-29
+
 ### Added
 
 - **Exported outputs: `mb assignment export`, `export-status`,
@@ -36,20 +38,35 @@ issue tracker; the binary is named `mb`.
   in journal order and from one locked snapshot, so reconciliation doesn't
   probe ids forward and report a floor; a listing that ran exits 0 whatever
   the attempts did, and an assignment the store doesn't hold is an error
-  rather than an empty list. An export id covers one attempt, unlike the
-  rest of the store, because the slot and its destinations can change between
-  calls: a reused id refuses as `export-operation-spent`, and the next
-  attempt takes a fresh one and re-reads everything. Bytes already held
+  rather than an empty list. Those readings carry no `teardown_allowed`
+  and authorize no teardown, in JSON or in text: each one says what the
+  channel holds for its own attempt, with the time its frame was recorded
+  and the expiry it asked for, so attempts can disagree once a lane runs
+  on, expired bytes nobody has pruned still read as held, and the latest
+  attempt doesn't automatically govern. An export id covers one attempt,
+  unlike the rest of the store, because the slot and its destinations can
+  change between calls: a reused id refuses as
+  `export-operation-spent`, and the next attempt takes a fresh one and
+  re-reads everything. Bytes already held
   under an earlier expiry refuse as `output-expiry-shorter-than-requested`
   rather than answering exported under a window nobody granted. A required
   rescue is present as a v2 or v3 git bundle the reaper made and verified,
-  charged to salvage quota — anything else is `rescue-bundle-malformed` —
-  or proven empty by a record that names a remote branch, zero unpushed
-  refs and stash entries, and a clean tree inside that attempt's deadline.
-  Only exported allows teardown to delete a slot, and no teardown calls
-  this yet.
+  charged to salvage quota, with a file that isn't one refused as
+  `rescue-bundle-malformed`, or it's proven empty by a record that names a
+  remote branch, zero unpushed refs and stash entries, and a clean tree
+  inside that attempt's deadline. The proof fills an absence only, so
+  anything uncollectable standing where the bundle was declared — a
+  malformed file, a symlink, a directory, a bundle nobody can read —
+  blocks it and refuses the export whole under its own name. Only a fresh
+  export receipt authorizes teardown, and only exported allows it to
+  delete a slot; a coordinator that wants to delete one runs a fresh
+  export rather than reading an old attempt. No teardown calls this yet.
   An older `mb` reads the new event kinds as unreadable and fences mutations
   on that store.
+
+### Fixed
+
+- A closed pipe ends the stream quietly and the command finishes, instead of panicking. Doctor's outbox count, conflicts' holder and `--claim-generation` say what they mean.
 
 ## [0.32.0] - 2026-12-24
 

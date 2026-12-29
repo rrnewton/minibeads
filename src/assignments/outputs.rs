@@ -21,7 +21,10 @@
 //!
 //! The receipt is the hook contract a teardown or remote adapter reads:
 //! exported, refused, or partial, with `teardown_allowed` true only for the
-//! first. This slice deletes no slot and integrates with no teardown. A
+//! first. Only a fresh receipt carries that field at all, because only that
+//! call read the slot as it stands; a later reading says what the channel
+//! holds for one attempt, and it authorizes nothing. This slice deletes no
+//! slot and integrates with no teardown. A
 //! partial export records the items that read back and names the rest,
 //! and there the operation ends: an export id covers one attempt only,
 //! because a slot, its destinations, and a lane that a refusal kept
@@ -38,7 +41,11 @@
 //! platform reports a reservation gone.
 //! [`AssignmentStore::export_operations`] lists every operation framed
 //! for an assignment with that same reading each, so a coordinator
-//! doesn't have to guess ids forward and report a floor. The hook's
+//! doesn't have to guess ids forward and report a floor. Those readings
+//! can disagree, expired bytes nobody pruned still read as held, and
+//! the latest attempt doesn't govern on its own, so a coordinator that
+//! wants to delete a slot runs a fresh export and reads its receipt.
+//! The hook's
 //! deadline belongs to one attempt too, so it rides in that attempt's
 //! request and receipt and nowhere in the journal.
 
@@ -813,9 +820,11 @@ pub struct OutputRefusal {
 }
 
 /// The hook's answer, in three shapes and no prose to interpret. Only
-/// `exported` allows teardown to delete the slot. Refused and partial
-/// keep the slot, because deleting half a harvest is how evidence
-/// disappears.
+/// `exported` allows teardown to delete the slot, and this fresh
+/// receipt is the only answer that says so, because the call that made
+/// it is the only one that read the slot as it stands. Refused and
+/// partial keep the slot, because deleting half a harvest is how
+/// evidence disappears.
 #[derive(Clone, Debug, Serialize)]
 pub struct ExportReceipt {
     pub assignment_id: AssignmentId,
@@ -861,6 +870,22 @@ pub struct ExportReceipt {
 /// same reason: a reading isn't an attempt, the operation doesn't carry
 /// one, and reporting the first attempt's would hand a coordinator a
 /// timeline that's already over.
+///
+/// There's no `teardown_allowed` here either, and that's the point of
+/// the type rather than an omission in it. Only a fresh export receipt
+/// authorizes teardown, because only that call read the slot as it
+/// stands. A reading says what the channel holds for that attempt and
+/// nothing about the slot that exists now: a lane a refusal kept alive
+/// can rewrite its handoff and delete its evidence while the earlier
+/// attempt's objects still hash correctly, so attempts can disagree,
+/// and expired bytes nobody has pruned yet still read as held until a
+/// prune proves them gone, since a reading takes no clock. The latest
+/// attempt doesn't govern on its own either, because nothing here can
+/// say whether the slot changed again after it. A coordinator that
+/// wants to delete a slot therefore runs a fresh export under a fresh
+/// operation and reads that receipt. Reporting `false` instead would
+/// lie the other way, since a fully held attempt would look like one
+/// whose bytes never landed.
 #[derive(Clone, Debug, Serialize)]
 pub struct ExportStatusReport {
     pub operation_id: OpId,
@@ -869,7 +894,20 @@ pub struct ExportStatusReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignment_id: Option<AssignmentId>,
     pub status: ExportStatus,
-    pub teardown_allowed: bool,
+    /// When the channel framed this attempt, as the frame recorded it.
+    /// Absent where no frame stands, which covers an operation the
+    /// channel never saw and objects landed before it framed anything,
+    /// since inventing a time would be worse than saying there isn't
+    /// one. It's the attempt's time rather than the reading's: this
+    /// door reads no clock of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_at: Option<Timestamp>,
+    /// When this attempt asked to keep its bytes until, from the same
+    /// frame, and absent with it. Expired bytes nobody has pruned still
+    /// count as held here, so this date is how a caller can see that
+    /// the window it asked for has already closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
     pub exported: Vec<ExportedOutput>,
     pub remaining: Vec<OutputRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -902,6 +940,14 @@ pub struct ExportStatusReport {
 /// that exists and framed nothing is an empty list. An assignment
 /// that doesn't exist is an error, since an empty list would let a
 /// mistyped id read as a clean reconciliation.
+///
+/// Nothing in the list authorizes teardown, including the last entry.
+/// Each reading says what the channel holds for its own attempt, so an
+/// exported attempt can stand beside a later partial one once the lane
+/// runs on, and expired bytes nobody has pruned still read as held.
+/// The list doesn't pick a winner between them, because which reading
+/// governs a deletion isn't a question a journal can answer; a fresh
+/// export, which reads the slot as it stands, is what answers it.
 #[derive(Clone, Debug, Serialize)]
 pub struct ExportOperationsReport {
     pub assignment_id: AssignmentId,
@@ -1445,6 +1491,33 @@ struct Prepared {
     destination: OutputDestination,
 }
 
+/// One declared output the collector couldn't turn into bytes, carrying
+/// the one fact a clean rescue proof turns on.
+///
+/// The refusal's name is what a caller matches on, and this type is
+/// what the door itself decides on, so nobody has to keep a list of
+/// spellings in step with the collector. Whoever adds a new way to fail
+/// has to say here whether nothing stood at the path, and only
+/// `Missing` says that. A symlink, a directory, a bundle nobody can
+/// read, a path that escapes the slot or can't even be looked at, and a
+/// declaration refused before the slot was read are all `Blocking`,
+/// because none of them is the absence a proof claims.
+enum Uncollected {
+    Missing(OutputRefusal),
+    Blocking(OutputRefusal),
+}
+
+impl Uncollected {
+    fn blocking(output: &DeclaredOutput, name: &str, detail: String) -> Self {
+        Self::Blocking(refusal(output, name, detail))
+    }
+    fn refusal(self) -> OutputRefusal {
+        match self {
+            Self::Missing(problem) | Self::Blocking(problem) => problem,
+        }
+    }
+}
+
 fn refusal(output: &DeclaredOutput, name: &str, detail: String) -> OutputRefusal {
     OutputRefusal {
         output_id: Some(output.output_id.clone()),
@@ -1462,12 +1535,12 @@ fn prepare(
     slot: &Path,
     declared: &DeclaredOutput,
     config: &OutputsConfig,
-) -> std::result::Result<Prepared, OutputRefusal> {
+) -> std::result::Result<Prepared, Uncollected> {
     if declared.kind == OutputKind::SmallText {
         // Dispatch refuses this kind now, and a journal written before
         // the decision gets the same answer at the door rather than a
         // quiet copy into the tree.
-        return Err(refusal(
+        return Err(Uncollected::blocking(
             declared,
             "small-text-belongs-in-ai-docs",
             format!(
@@ -1477,18 +1550,34 @@ fn prepare(
         ));
     }
     let candidate = slot.join(&declared.path);
-    let meta = fs::symlink_metadata(&candidate).map_err(|_| {
-        refusal(
-            declared,
-            "output-missing",
-            format!(
-                "{} doesn't exist under the slot root, so {} can't export it; the slot stays until the lane produces it or a coordinator settles the declaration",
-                declared.path, declared.output_id
-            ),
-        )
-    })?;
+    // Only a plain not-found is an absence. Any other metadata error
+    // means the channel couldn't look, and calling that missing would
+    // hand a clean proof exactly the rescue it mustn't settle.
+    let meta = match fs::symlink_metadata(&candidate) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Uncollected::Missing(refusal(
+                declared,
+                "output-missing",
+                format!(
+                    "{} doesn't exist under the slot root, so {} can't export it; the slot stays until the lane produces it or a coordinator settles the declaration",
+                    declared.path, declared.output_id
+                ),
+            )))
+        }
+        Err(error) => {
+            return Err(Uncollected::blocking(
+                declared,
+                "output-unreadable",
+                format!(
+                    "{} couldn't be looked at ({error}), so the channel can't say whether anything stands there; the slot stays until the reaper can read it",
+                    declared.path
+                ),
+            ))
+        }
+    };
     if meta.file_type().is_symlink() {
-        return Err(refusal(
+        return Err(Uncollected::blocking(
             declared,
             "output-symlink",
             format!(
@@ -1498,7 +1587,7 @@ fn prepare(
         ));
     }
     if !meta.is_file() {
-        return Err(refusal(
+        return Err(Uncollected::blocking(
             declared,
             "output-not-a-file",
             format!(
@@ -1508,14 +1597,14 @@ fn prepare(
         ));
     }
     let canonical = candidate.canonicalize().map_err(|error| {
-        refusal(
+        Uncollected::blocking(
             declared,
             "output-unreadable",
             format!("{} couldn't be resolved ({error})", declared.path),
         )
     })?;
     if !canonical.starts_with(slot) {
-        return Err(refusal(
+        return Err(Uncollected::blocking(
             declared,
             "output-escapes-slot",
             format!(
@@ -1525,7 +1614,7 @@ fn prepare(
         ));
     }
     if declared.kind.is_text() && meta.len() > config.small_text_max_bytes {
-        return Err(refusal(
+        return Err(Uncollected::blocking(
             declared,
             "output-too-large",
             format!(
@@ -1538,14 +1627,14 @@ fn prepare(
         ));
     }
     let bytes = fs::read(&canonical).map_err(|error| {
-        refusal(
+        Uncollected::blocking(
             declared,
             "output-unreadable",
             format!("{} couldn't be read ({error})", declared.path),
         )
     })?;
     if declared.kind.is_text() && bytes.len() as u64 > config.small_text_max_bytes {
-        return Err(refusal(
+        return Err(Uncollected::blocking(
             declared,
             "output-too-large",
             format!(
@@ -1555,7 +1644,7 @@ fn prepare(
         ));
     }
     if declared.kind.is_text() && std::str::from_utf8(&bytes).is_err() {
-        return Err(refusal(
+        return Err(Uncollected::blocking(
             declared,
             "output-not-text",
             format!(
@@ -1573,7 +1662,7 @@ fn prepare(
         && !bytes.starts_with(b"# v2 git bundle\n")
         && !bytes.starts_with(b"# v3 git bundle\n")
     {
-        return Err(refusal(
+        return Err(Uncollected::blocking(
             declared,
             "rescue-bundle-malformed",
             format!(
@@ -1721,9 +1810,12 @@ impl AssignmentStore {
     /// is the case [`AssignmentStore::export_status`] reconciles. A
     /// required rescue is present as the bundle the reaper made and
     /// verified, or proven empty by its record of a clean lane inside
-    /// this attempt's deadline; neither one refuses the export whole as
-    /// `rescue-missing`, and a file that isn't a bundle refuses as
-    /// `rescue-bundle-malformed`.
+    /// this attempt's deadline. The proof fills an absence and nothing
+    /// else, so anything standing where the bundle was declared — a
+    /// malformed file, a symlink, a directory, a bundle nobody can
+    /// read — blocks it and refuses the export whole under its own
+    /// name, while a bundle that's simply not there and not proven
+    /// empty is `rescue-missing`.
     ///
     /// The store lock covers the copies, because a quota judged outside it
     /// couldn't race another export any less than a claim could. A real
@@ -2034,6 +2126,27 @@ impl AssignmentStore {
         let mut pending: Vec<DeclaredOutput> = view.facts.outputs.clone();
         let slot = match request.slot_root.canonicalize() {
             Ok(slot) => slot,
+            // A root the channel can't even look at isn't a root that
+            // isn't there, and only the second may leave its rescue to
+            // a clean proof. Permissions on a parent directory are the
+            // plain way to get here, with a bundle standing inside.
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                let refused: Vec<OutputRefusal> = pending
+                    .iter()
+                    .map(|declared| {
+                        refusal(
+                            declared,
+                            "slot-root-unreadable",
+                            format!(
+                                "the slot root {} couldn't be looked at on this live call ({error}), so {} can't be collected from it and nobody can say what stands inside; the slot stays until the reaper can read it",
+                                request.slot_root.display(),
+                                declared.output_id
+                            ),
+                        )
+                    })
+                    .collect();
+                return Ok(receipt(exported, refused, empty_rescue));
+            }
             Err(_) => {
                 // The proof still settles the rescue, because the
                 // reaper captured it after quiesce and a clean lane has
@@ -2090,10 +2203,17 @@ impl AssignmentStore {
         let mut prepared = Vec::new();
         let mut refused: Vec<OutputRefusal> = Vec::new();
         let mut deduped: Vec<(DeclaredOutput, ExportedOutput)> = Vec::new();
-        let mut rescue_problems: Vec<OutputRefusal> = Vec::new();
+        let mut rescue_problems: Vec<Uncollected> = Vec::new();
+        // Whether the collector turned any declared bundle into bytes,
+        // whatever happens to it below. A bundle deduplicated, one
+        // waiting to land, and one refused because its record expires
+        // too soon are all standing in the slot, and only the first two
+        // appear in a list the rescue decision could count.
+        let mut bundle_collected = false;
         for declared in &pending {
             match prepare(id, &slot, declared, &config) {
                 Ok(item) => {
+                    bundle_collected |= item.declared.kind == OutputKind::RescueBundle;
                     // The same bytes already exported for this assignment
                     // under another operation are already true while the
                     // destination still produces their hash and the record
@@ -2149,7 +2269,7 @@ impl AssignmentStore {
                 {
                     rescue_problems.push(problem);
                 }
-                Err(problem) => refused.push(problem),
+                Err(problem) => refused.push(problem.refusal()),
             }
         }
         for (declared, output) in deduped {
@@ -2176,20 +2296,18 @@ impl AssignmentStore {
         }
         if !rescue_problems.is_empty() {
             // Present or proven empty. A bundle that arrived wins over
-            // the record, and so does a file that claims to be one and
-            // isn't, because a malformed bundle beside a clean proof is
-            // two readings that contradict each other rather than an
-            // absence the proof can fill. The proof only settles a lane
-            // with no bundle standing anywhere.
-            let bundle_standing = rescue_problems
-                .iter()
-                .any(|problem| problem.name == "rescue-bundle-malformed")
-                || exported
+            // the record, and so does anything else standing where one
+            // was declared, because a malformed file, a symlink, a
+            // directory, or a bundle nobody can read beside a clean
+            // proof is two readings that contradict each other rather
+            // than an absence the proof can fill. The collector says
+            // which of its problems is a plain absence, so this doesn't
+            // depend on a refusal's spelling. The proof only settles a
+            // lane with no bundle standing anywhere.
+            let bundle_standing = bundle_collected
+                || rescue_problems
                     .iter()
-                    .any(|output| output.kind == OutputKind::RescueBundle)
-                || prepared
-                    .iter()
-                    .any(|item| item.declared.kind == OutputKind::RescueBundle);
+                    .any(|problem| matches!(problem, Uncollected::Blocking(_)));
             match candidate.take() {
                 Some(proof) if !bundle_standing => {
                     empty_rescue =
@@ -2206,29 +2324,27 @@ impl AssignmentStore {
                             ),
                         )
                     }));
-                    refused.extend(rescue_problems.into_iter().map(|problem| {
-                        // Malformed keeps its own name: the reaper has a
-                        // file to remake, and calling that missing would
-                        // send it looking for a bundle that's standing
-                        // right there.
-                        if problem.name == "rescue-bundle-malformed" {
-                            OutputRefusal {
-                                detail: format!(
-                                    "{}, so this export is refused whole rather than landing evidence over work nobody rescued",
-                                    problem.detail
-                                ),
-                                ..problem
-                            }
-                        } else {
-                            OutputRefusal {
-                                name: "rescue-missing".into(),
-                                detail: format!(
-                                    "the required rescue is neither a collectable bundle nor proven empty ({}: {}){proof_note}, so this export is refused whole rather than landing evidence over work nobody rescued",
-                                    problem.name, problem.detail
-                                ),
-                                ..problem
-                            }
-                        }
+                    refused.extend(rescue_problems.into_iter().map(|problem| match problem {
+                        // Anything standing keeps its own name: the
+                        // reaper has a file to remake, a link to replace,
+                        // or permissions to fix, and calling any of that
+                        // missing would send it looking for a bundle
+                        // that's standing right there.
+                        Uncollected::Blocking(problem) => OutputRefusal {
+                            detail: format!(
+                                "{}, so this export is refused whole rather than landing evidence over work nobody rescued",
+                                problem.detail
+                            ),
+                            ..problem
+                        },
+                        Uncollected::Missing(problem) => OutputRefusal {
+                            name: "rescue-missing".into(),
+                            detail: format!(
+                                "the required rescue is neither a collectable bundle nor proven empty ({}: {}){proof_note}, so this export is refused whole rather than landing evidence over work nobody rescued",
+                                problem.name, problem.detail
+                            ),
+                            ..problem
+                        },
                     }));
                     return Ok(receipt(exported, refused, empty_rescue));
                 }
@@ -2468,7 +2584,10 @@ impl AssignmentStore {
     /// reads as refused with nothing held, since a call that vanished
     /// before it arrived is exactly one of the cases this answers for.
     /// Recording the result belongs to the caller: this door's store
-    /// isn't the coordinator's row.
+    /// isn't the coordinator's row. The reading authorizes no teardown
+    /// whatever it says, since it can't see the slot or the clock; a
+    /// coordinator that wants to delete a slot runs a fresh export and
+    /// reads that receipt.
     pub fn export_status(&self, operation_id: &OpId) -> Result<ExportStatusReport> {
         self.export_status_with(operation_id, None)
     }
@@ -2480,7 +2599,7 @@ impl AssignmentStore {
     ) -> Result<ExportStatusReport> {
         let _lock = self.lock()?;
         let loaded = self.load()?;
-        // A reading a coordinator may delete on can't come from a
+        // A reading a coordinator reconciles from can't come from a
         // journal this mb couldn't read whole, since the unreadable file
         // could be the frame, an object, or the proof itself.
         Self::expect_readable_journal(&loaded)?;
@@ -2517,7 +2636,9 @@ impl AssignmentStore {
     /// everything. So does an assignment this store doesn't hold: the
     /// empty list belongs to work that exists and framed nothing.
     /// Recording the result belongs to the caller, as it does for one
-    /// reading.
+    /// reading. Attempts in the list can disagree and the latest
+    /// doesn't govern on its own, so no entry here authorizes teardown;
+    /// a fresh export receipt is the only thing that does.
     pub fn export_operations(
         &self,
         id: &AssignmentId,
@@ -2587,6 +2708,8 @@ impl AssignmentStore {
     ) -> Result<ExportStatusReport> {
         let cold_storage = cold_storage_note(config, cold.manifold.is_some());
         let report = |assignment_id: Option<AssignmentId>,
+                      recorded_at: Option<Timestamp>,
+                      expires_at: Option<Timestamp>,
                       exported: Vec<ExportedOutput>,
                       remaining: Vec<OutputRefusal>,
                       empty_rescue: Option<EmptyRescue>| {
@@ -2594,8 +2717,9 @@ impl AssignmentStore {
             ExportStatusReport {
                 operation_id: operation_id.clone(),
                 assignment_id,
-                teardown_allowed: status == ExportStatus::Exported,
                 status,
+                recorded_at,
+                expires_at,
                 exported,
                 remaining,
                 empty_rescue,
@@ -2619,11 +2743,12 @@ impl AssignmentStore {
                 }
             }
         }
-        let (view, rescue, empty_rescue, requested_expiry) = match framed {
+        let (view, rescue, empty_rescue, recorded_at, requested_expiry) = match framed {
             Some((view, recorded)) => (
                 view,
                 recorded.operation.rescue,
                 recorded.empty_rescue,
+                Some(recorded.recorded_at),
                 Some(recorded.operation.expires_at),
             ),
             None => {
@@ -2633,6 +2758,8 @@ impl AssignmentStore {
                 // operation that never arrived here.
                 let Some((assignment_id, _)) = landed.first() else {
                     return Ok(report(
+                        None,
+                        None,
                         None,
                         Vec::new(),
                         vec![OutputRefusal {
@@ -2658,6 +2785,7 @@ impl AssignmentStore {
                     RescueRequirement::NotRequired,
                     None,
                     None,
+                    None,
                 )
             }
         };
@@ -2669,7 +2797,7 @@ impl AssignmentStore {
                 output_id: None,
                 name: "no-declared-outputs".into(),
                 detail: format!(
-                    "{} declared no outputs at dispatch, so this operation held nothing to begin with and teardown doesn't get an exported answer from an empty list",
+                    "{} declared no outputs at dispatch, so this operation held nothing to begin with and an empty list doesn't read as exported",
                     view.assignment_id
                 ),
             });
@@ -2802,6 +2930,8 @@ impl AssignmentStore {
         }
         Ok(report(
             Some(view.assignment_id.clone()),
+            recorded_at,
+            requested_expiry,
             exported,
             remaining,
             empty_rescue,

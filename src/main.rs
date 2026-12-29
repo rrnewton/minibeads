@@ -2007,7 +2007,9 @@ enum AssignmentCommands {
     /// and salvage quotas are judged
     /// before a byte moves, expired bytes included, and the answer is
     /// exported, refused, or partial: only exported allows teardown to
-    /// delete the slot, and this verb deletes no slot itself. There's no
+    /// delete the slot, and this fresh receipt is the only answer that
+    /// carries teardown_allowed, because only this call read the slot
+    /// as it stands. This verb deletes no slot itself. There's no
     /// lost answer, because a call on a vanished node returns nothing;
     /// export-status is what a coordinator asks afterwards. A partial
     /// export records what read back, and there the operation ends: an
@@ -2029,7 +2031,10 @@ enum AssignmentCommands {
         id: assignments::AssignmentId,
         /// The slot to collect declared outputs from (required). A root
         /// that isn't there refuses by name (slot-root-missing) on this
-        /// live call, which says nothing about the node.
+        /// live call, which says nothing about the node. A root the
+        /// channel can't even look at is slot-root-unreadable instead,
+        /// and a clean rescue proof doesn't settle a declared bundle
+        /// nobody could see.
         #[arg(long, required = true)]
         slot_root: PathBuf,
         /// The commit the outputs describe, read after quiesce (required)
@@ -2047,16 +2052,20 @@ enum AssignmentCommands {
         /// extends one.
         #[arg(long, required = true)]
         expires_at: String,
-        /// Refuse the export whole (rescue-missing) unless the rescue is
-        /// present or proven empty. The reaper makes the bundle itself,
+        /// Refuse the export whole unless the rescue is present or
+        /// proven empty. The reaper makes the bundle itself,
         /// after quiesce, with git bundle and git stash create, and runs
         /// git bundle verify before this call; the channel doesn't run
         /// git, so it refuses any file without a v2 or v3 bundle header
         /// as rescue-bundle-malformed, reads the rest back by hash, and
         /// charges it to the salvage quota. Truncation after a valid
         /// header is what the verify is for. A clean lane has no bundle,
-        /// so it sends --empty-rescue-json instead. Teardown and remote
-        /// adapters always pass this.
+        /// so it sends --empty-rescue-json instead, and that proof fills
+        /// an absence only: anything standing where the bundle was
+        /// declared, a symlink, a directory, or a bundle nobody can read
+        /// included, blocks it and refuses under its own name, while a
+        /// bundle that simply isn't there is rescue-missing. Teardown
+        /// and remote adapters always pass this.
         #[arg(long)]
         rescue_required: bool,
         /// The proof that a required rescue had nothing to carry, as
@@ -2066,8 +2075,9 @@ enum AssignmentCommands {
         /// status has to be clean with zero unpushed refs and stash
         /// entries, and the attempt has to carry --t0 and its budgets,
         /// with the export inside that deadline. A bundle that actually
-        /// arrives wins over the record, and a malformed one refuses
-        /// beside it.
+        /// arrives wins over the record, and anything uncollectable
+        /// standing in its place refuses beside it under its own name,
+        /// because a proof can't settle a bundle that's there.
         #[arg(long)]
         empty_rescue_json: Option<String>,
         /// When teardown started, as RFC 3339. With its two budgets it
@@ -2091,12 +2101,26 @@ enum AssignmentCommands {
     /// returned, and records the reading as the reconciliation. An
     /// object counts as held only while the journal still carries it and
     /// its destination still produces the same hash, and an operation
-    /// the channel never saw reads as refused with nothing held. Refused
-    /// and partial exit 3 with the reading still printed. A coordinator
-    /// that doesn't already know every id asks export-operations instead,
-    /// since probing this verb forward can only give a floor. This verb
+    /// the channel never saw reads as refused with nothing held. A
+    /// framed attempt also reports when the channel recorded it and when
+    /// it asked to keep its bytes until, both from its frame, since the
+    /// reading itself takes no clock. Refused and partial exit 3 with
+    /// the reading still printed; that exit reports what's held, not
+    /// permission to delete anything. A coordinator that doesn't
+    /// already know every id asks export-operations instead, since
+    /// probing this verb forward can only give a floor. This verb
     /// records nothing itself, since the coordinator's row isn't this
     /// store's to write.
+    ///
+    /// The reading carries no teardown_allowed and authorizes no
+    /// teardown, whatever it holds. Only a fresh export receipt does
+    /// that, because only that call read the slot as it stands. A
+    /// reading says what the channel holds for that attempt, attempts
+    /// can disagree once a lane runs on, expired bytes nobody has
+    /// pruned still read as held until a prune proves them gone, and
+    /// the latest attempt doesn't automatically govern. A coordinator
+    /// that wants to delete a slot therefore runs a fresh export under
+    /// a fresh operation and reads that receipt.
     ///
     /// Example: mb assignment export-status --op export-1
     ExportStatus {
@@ -2122,6 +2146,17 @@ enum AssignmentCommands {
     /// listing that ran exits 0 whatever the attempts did, since an old
     /// refusal shouldn't make every later query fail; read each entry's
     /// status instead. Nothing is recorded here.
+    ///
+    /// No entry carries teardown_allowed, and the list authorizes no
+    /// teardown. Only a fresh export receipt does that, because only
+    /// that call read the slot as it stands. Each reading says what the
+    /// channel holds for that attempt, with the time its frame was
+    /// recorded and the expiry it asked for, so attempts can disagree
+    /// once a lane runs on, expired bytes nobody has pruned still read
+    /// as held until a prune proves them gone, and the latest attempt
+    /// doesn't automatically govern. A coordinator that wants to delete
+    /// a slot therefore runs a fresh export under a fresh operation and
+    /// reads that receipt rather than picking a winner here.
     ///
     /// Example: mb assignment export-operations fix-parser --op-prefix export:inc-1:
     ExportOperations {
@@ -2796,6 +2831,21 @@ fn print_export_objects(
     }
     for problem in problems {
         println!("  {word} {}: {}", problem.name, problem.detail);
+    }
+}
+
+/// What a reading isn't, said wherever a person reads one. The
+/// status alone looks like a receipt's, and that's exactly the
+/// confusion that made a stale exported attempt read as permission to
+/// delete the slot that replaced it.
+const EXPORT_READING_NOTE: &str = "a reading says what the channel holds for that attempt and doesn't authorize teardown; only a fresh export receipt does, because only that call read the slot as it stands";
+
+/// The attempt's own dates, where a frame stands. The reading takes no
+/// clock, so these are the only times it can honestly print, and
+/// they're how a person sees that held bytes have already expired.
+fn print_export_frame(reading: &assignments::ExportStatusReport) {
+    if let (Some(recorded_at), Some(expires_at)) = (reading.recorded_at, reading.expires_at) {
+        println!("  framed {recorded_at}, bytes asked for until {expires_at}");
     }
 }
 
@@ -3824,24 +3874,22 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                 print_assignment_json(&reading)?;
             } else {
                 println!(
-                    "{}: {} (teardown {})",
+                    "{}: {}",
                     reading
                         .assignment_id
                         .as_ref()
                         .map(|id| id.to_string())
                         .unwrap_or_else(|| format!("export {}", reading.operation_id)),
-                    reading.status.as_str(),
-                    match reading.status {
-                        ExportStatus::Exported => "allowed",
-                        _ => "not allowed; the channel doesn't hold all of it",
-                    }
+                    reading.status.as_str()
                 );
+                print_export_frame(&reading);
                 print_export_objects(
                     &reading.exported,
                     &reading.remaining,
                     "remaining",
                     reading.empty_rescue.as_ref(),
                 );
+                println!("  {EXPORT_READING_NOTE}");
                 println!("  {}", reading.cold_storage);
             }
             if reading.status == ExportStatus::Exported {
@@ -3867,15 +3915,8 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                     }
                 }
                 for reading in &report.operations {
-                    println!(
-                        "{}: {} (teardown {})",
-                        reading.operation_id,
-                        reading.status.as_str(),
-                        match reading.status {
-                            ExportStatus::Exported => "allowed",
-                            _ => "not allowed; the channel doesn't hold all of it",
-                        }
-                    );
+                    println!("{}: {}", reading.operation_id, reading.status.as_str());
+                    print_export_frame(reading);
                     print_export_objects(
                         &reading.exported,
                         &reading.remaining,
@@ -3883,9 +3924,11 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                         reading.empty_rescue.as_ref(),
                     );
                 }
-                // Once, rather than under every entry the way the JSON
-                // carries it: it's one sentence about this store.
+                // Once, rather than under every entry: one sentence is
+                // about this store, and the other is about the whole
+                // list, attempts that disagree included.
                 if let Some(first) = report.operations.first() {
+                    println!("  {EXPORT_READING_NOTE}");
                     println!("  {}", first.cold_storage);
                 }
                 Ok(())
