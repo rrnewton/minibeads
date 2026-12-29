@@ -2092,7 +2092,9 @@ enum AssignmentCommands {
     /// object counts as held only while the journal still carries it and
     /// its destination still produces the same hash, and an operation
     /// the channel never saw reads as refused with nothing held. Refused
-    /// and partial exit 3 with the reading still printed. This verb
+    /// and partial exit 3 with the reading still printed. A coordinator
+    /// that doesn't already know every id asks export-operations instead,
+    /// since probing this verb forward can only give a floor. This verb
     /// records nothing itself, since the coordinator's row isn't this
     /// store's to write.
     ///
@@ -2102,6 +2104,35 @@ enum AssignmentCommands {
         /// one attempt carried, whether or not that call ever returned.
         #[arg(long, required = true)]
         op: String,
+    },
+    /// List every export operation the channel framed for one assignment,
+    /// each with its status reading.
+    ///
+    /// This is the exact set from one locked journal snapshot, in journal
+    /// order, so a coordinator doesn't probe operation ids forward and
+    /// stop after a few empty ones. Refused and partial attempts stand
+    /// here beside exported ones, because their frames landed before any
+    /// byte did. A spent id appears once, with what its one attempt holds,
+    /// since reusing it framed nothing new; a call that never arrived
+    /// isn't invented. Each entry has exactly the shape export-status
+    /// prints for that operation, destinations re-read now included, so
+    /// there's no follow-up call per operation. An assignment that framed
+    /// nothing lists empty, while one this store doesn't hold is an error,
+    /// because a mistyped id shouldn't read as a clean reconciliation. A
+    /// listing that ran exits 0 whatever the attempts did, since an old
+    /// refusal shouldn't make every later query fail; read each entry's
+    /// status instead. Nothing is recorded here.
+    ///
+    /// Example: mb assignment export-operations fix-parser --op-prefix export:inc-1:
+    ExportOperations {
+        id: assignments::AssignmentId,
+        /// Keep only operation ids that start with this text, literally.
+        /// Ids are opaque here, so include the separator: for ids spelled
+        /// export:<incarnation>:<n>, the prefix export:<incarnation>: names
+        /// that incarnation alone, where the same text without its last
+        /// colon would also match a longer incarnation starting with it.
+        #[arg(long)]
+        op_prefix: Option<String>,
     },
     /// Point this assignment at an exported item it read, for example a
     /// review citing evidence. The item's expiry waits while this record
@@ -2264,6 +2295,8 @@ impl AssignmentCommands {
             | Self::Ready
             | Self::RecyclePlan { .. }
             | Self::Prune { .. }
+            | Self::ExportStatus { .. }
+            | Self::ExportOperations { .. }
             | Self::Counters { .. }
             | Self::Doctor { .. }
             | Self::Conflicts { .. } => true,
@@ -3816,6 +3849,50 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
             } else {
                 std::process::exit(3)
             }
+        }
+        AssignmentCommands::ExportOperations { id, op_prefix } => {
+            let report = store.export_operations(&id, op_prefix.as_deref())?;
+            if json {
+                print_assignment_json(&report)
+            } else {
+                if report.operations.is_empty() {
+                    match &report.op_prefix {
+                        Some(prefix) => println!(
+                            "{}: no framed export operations under prefix {prefix}.",
+                            report.assignment_id
+                        ),
+                        None => {
+                            println!("{}: no framed export operations.", report.assignment_id)
+                        }
+                    }
+                }
+                for reading in &report.operations {
+                    println!(
+                        "{}: {} (teardown {})",
+                        reading.operation_id,
+                        reading.status.as_str(),
+                        match reading.status {
+                            ExportStatus::Exported => "allowed",
+                            _ => "not allowed; the channel doesn't hold all of it",
+                        }
+                    );
+                    print_export_objects(
+                        &reading.exported,
+                        &reading.remaining,
+                        "remaining",
+                        reading.empty_rescue.as_ref(),
+                    );
+                }
+                // Once, rather than under every entry the way the JSON
+                // carries it: it's one sentence about this store.
+                if let Some(first) = report.operations.first() {
+                    println!("  {}", first.cold_storage);
+                }
+                Ok(())
+            }
+            // No exit 3 here. One reading's status is the answer a
+            // script branches on, while a listing that ran succeeded
+            // whatever an old attempt did, and its entries say the rest.
         }
         AssignmentCommands::CiteOutput {
             id,

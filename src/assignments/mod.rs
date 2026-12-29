@@ -48,11 +48,11 @@ pub use observations::{
     ReadyToClaimCounter, ReadyWorkSample, ThresholdReport, ThresholdStatus,
 };
 pub use outputs::{
-    DeclaredOutput, EmptyRescue, ExportDeadline, ExportOperation, ExportReceipt, ExportRequest,
-    ExportStatus, ExportStatusReport, ExportedOutput, KeptOutput, ManifoldConfig, OutputCitation,
-    OutputDestination, OutputKind, OutputLaneBoundRaise, OutputPruneReport, OutputRefusal,
-    OutputsConfig, PrunedOutput, RecordedExportOperation, RecordedOutput, RescueRequirement,
-    DEFAULT_SMALL_TEXT_MAX_BYTES,
+    DeclaredOutput, EmptyRescue, ExportDeadline, ExportOperation, ExportOperationsReport,
+    ExportReceipt, ExportRequest, ExportStatus, ExportStatusReport, ExportedOutput, KeptOutput,
+    ManifoldConfig, OutputCitation, OutputDestination, OutputKind, OutputLaneBoundRaise,
+    OutputPruneReport, OutputRefusal, OutputsConfig, PrunedOutput, RecordedExportOperation,
+    RecordedOutput, RescueRequirement, DEFAULT_SMALL_TEXT_MAX_BYTES,
 };
 pub use redact::{RedactReport, RedactedEvent, RedactionChange};
 pub use store::{

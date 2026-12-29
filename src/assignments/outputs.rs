@@ -35,9 +35,12 @@
 //! before it collects a byte, and [`AssignmentStore::export_status`]
 //! answers later with what it actually holds under that operation, all of
 //! it, some, or nothing, which is what a coordinator records once the
-//! platform reports a reservation gone. The hook's deadline belongs to
-//! one attempt too, so it rides in that attempt's request and receipt
-//! and nowhere in the journal.
+//! platform reports a reservation gone.
+//! [`AssignmentStore::export_operations`] lists every operation framed
+//! for an assignment with that same reading each, so a coordinator
+//! doesn't have to guess ids forward and report a floor. The hook's
+//! deadline belongs to one attempt too, so it rides in that attempt's
+//! request and receipt and nowhere in the journal.
 
 use super::store::{absolute_path, fp, resolved_path, Authority};
 use super::*;
@@ -874,6 +877,46 @@ pub struct ExportStatusReport {
     /// The same plain sentence the receipt carries, so a reconciliation
     /// reading can't sound more uploaded than the export was.
     pub cold_storage: String,
+}
+
+/// Every export operation the channel framed for one assignment, each
+/// with the reading [`AssignmentStore::export_status`] would give it.
+///
+/// The list is the exact framed set from one locked journal snapshot,
+/// in the journal order the fold keeps them. It isn't sorted by
+/// operation id or by a clock, since neither one settles what happened
+/// first here, and it doesn't stop at a gap in whatever numbering the
+/// caller chose for its ids. A coordinator that probed ids forward
+/// could only ever report a floor; this report is what lets it stop
+/// probing.
+///
+/// Framed is the honest boundary. An attempt that refused or landed
+/// half of itself stands here, because the channel frames an operation
+/// before it collects a byte, while a call that never arrived, or one
+/// this door refused before the frame, left nothing to list. Reusing
+/// a spent id adds no frame either, so that operation appears once,
+/// with what its one attempt actually holds rather than with the spent
+/// refusal a later call heard. Landed objects from before the channel
+/// framed operations aren't invented into frames here; a status
+/// reading of a known id can still answer for those. An assignment
+/// that exists and framed nothing is an empty list. An assignment
+/// that doesn't exist is an error, since an empty list would let a
+/// mistyped id read as a clean reconciliation.
+#[derive(Clone, Debug, Serialize)]
+pub struct ExportOperationsReport {
+    pub assignment_id: AssignmentId,
+    /// The literal operation-id prefix the caller filtered on, when
+    /// it named one. Operation ids are opaque to this layer, so the
+    /// separator belongs in the prefix: `export:<incarnation>:` names
+    /// one incarnation, where the same text without its last colon
+    /// would also match a longer incarnation that starts with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_prefix: Option<String>,
+    /// One status reading per framed operation, in journal order.
+    /// Each entry has exactly the shape a single-operation reading
+    /// has, destinations re-read now included, so a caller doesn't
+    /// need a second parser or a follow-up call per operation.
+    pub operations: Vec<ExportStatusReport>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2443,7 +2486,106 @@ impl AssignmentStore {
         Self::expect_readable_journal(&loaded)?;
         let config = self.outputs_config(&loaded)?;
         let cold = ColdAccess::new(self, &config, cold);
-        let cold_storage = cold_storage_note(&config, cold.manifold.is_some());
+        let framed = loaded.folded.assignments.values().find_map(|view| {
+            view.export_operations
+                .iter()
+                .find(|recorded| recorded.operation.operation_id == *operation_id)
+                .map(|recorded| (view.clone(), recorded.clone()))
+        });
+        self.export_reading(&loaded, &config, &cold, operation_id, framed)
+    }
+
+    /// Every export operation this channel framed for one assignment,
+    /// in journal order, each with its status reading.
+    ///
+    /// This is the exact answer a coordinator reconciles from, instead
+    /// of probing operation ids forward and stopping after some number
+    /// of empty ones, which can only ever give a floor. One locked
+    /// journal snapshot serves the whole list, and each destination
+    /// reads back the way a single-operation reading reads it, so the
+    /// entries can't disagree with [`Self::export_status`] or with each
+    /// other about what the journal held. Refused and partial attempts
+    /// stand here beside exported ones, because their frames landed
+    /// before any byte did; a spent id appears once, since reusing it
+    /// framed nothing new.
+    ///
+    /// `op_prefix` keeps only the operation ids that start with it,
+    /// literally. Ids are opaque here, so a caller that names them
+    /// `export:<incarnation>:<n>` includes the last separator in the
+    /// prefix, and a longer incarnation that starts with the same text
+    /// stays out. An empty prefix refuses rather than quietly meaning
+    /// everything. So does an assignment this store doesn't hold: the
+    /// empty list belongs to work that exists and framed nothing.
+    /// Recording the result belongs to the caller, as it does for one
+    /// reading.
+    pub fn export_operations(
+        &self,
+        id: &AssignmentId,
+        op_prefix: Option<&str>,
+    ) -> Result<ExportOperationsReport> {
+        self.export_operations_with(id, op_prefix, None)
+    }
+
+    pub(crate) fn export_operations_with(
+        &self,
+        id: &AssignmentId,
+        op_prefix: Option<&str>,
+        cold: Option<InjectedCold<'_>>,
+    ) -> Result<ExportOperationsReport> {
+        if let Some(prefix) = op_prefix {
+            if prefix.is_empty() || prefix.len() > 512 || prefix.chars().any(char::is_control) {
+                return Err(invalid(format!(
+                    "invalid operation id prefix {prefix:?}; expected a non-empty start of an operation id without control characters, separator included, for example export:<incarnation>:, because an empty prefix would quietly list every incarnation"
+                )));
+            }
+        }
+        let _lock = self.lock()?;
+        let loaded = self.load()?;
+        // The same fence a single reading takes, for a sharper reason:
+        // an unreadable file could be a frame, and a list that's short
+        // by one operation is the floor this verb exists to replace.
+        Self::expect_readable_journal(&loaded)?;
+        let config = self.outputs_config(&loaded)?;
+        let cold = ColdAccess::new(self, &config, cold);
+        let view = Self::view_of(&loaded, id)?;
+        let mut operations = Vec::new();
+        for recorded in &view.export_operations {
+            if op_prefix
+                .is_some_and(|prefix| !recorded.operation.operation_id.as_str().starts_with(prefix))
+            {
+                continue;
+            }
+            // The frame comes from this assignment's own view rather
+            // than from a search by id, so a listing can't borrow a
+            // request another assignment framed.
+            operations.push(self.export_reading(
+                &loaded,
+                &config,
+                &cold,
+                &recorded.operation.operation_id,
+                Some((view.clone(), recorded.clone())),
+            )?);
+        }
+        Ok(ExportOperationsReport {
+            assignment_id: id.clone(),
+            op_prefix: op_prefix.map(str::to_owned),
+            operations,
+        })
+    }
+
+    /// One operation's reading against a journal snapshot the caller
+    /// already holds under the lock, with its frame when the caller
+    /// found one. A single reading and a whole listing share this, so
+    /// what counts as held can't drift between them.
+    fn export_reading(
+        &self,
+        loaded: &super::store::Loaded,
+        config: &OutputsConfig,
+        cold: &ColdAccess<'_>,
+        operation_id: &OpId,
+        framed: Option<(AssignmentView, RecordedExportOperation)>,
+    ) -> Result<ExportStatusReport> {
+        let cold_storage = cold_storage_note(config, cold.manifold.is_some());
         let report = |assignment_id: Option<AssignmentId>,
                       exported: Vec<ExportedOutput>,
                       remaining: Vec<OutputRefusal>,
@@ -2477,12 +2619,6 @@ impl AssignmentStore {
                 }
             }
         }
-        let framed = loaded.folded.assignments.values().find_map(|view| {
-            view.export_operations
-                .iter()
-                .find(|recorded| recorded.operation.operation_id == *operation_id)
-                .map(|recorded| (view.clone(), recorded.clone()))
-        });
         let (view, rescue, empty_rescue, requested_expiry) = match framed {
             Some((view, recorded)) => (
                 view,
@@ -2518,7 +2654,7 @@ impl AssignmentStore {
                     ));
                 }
                 (
-                    Self::view_of(&loaded, assignment_id)?,
+                    Self::view_of(loaded, assignment_id)?,
                     RescueRequirement::NotRequired,
                     None,
                     None,
@@ -2616,7 +2752,7 @@ impl AssignmentStore {
                         .expect("the guard found it");
                     remaining.push(refusal(declared, &name, detail))
                 }
-                Some(_) => match destination_bytes(&tree, &cold, &output.destination) {
+                Some(_) => match destination_bytes(&tree, cold, &output.destination) {
                     Some(bytes) if sha256_hex(&bytes) == output.sha256 => {
                         exported.push(output.clone())
                     }

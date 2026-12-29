@@ -14439,3 +14439,195 @@ fn exported_a_clean_head_alone_doesnt_prove_the_rescue_empty() {
     assert!(receipt.teardown_allowed);
     assert!(receipt.empty_rescue.is_some());
 }
+
+#[test]
+fn exported_operations_name_every_frame_in_journal_order() {
+    // A coordinator that probed `export:<incarnation>:<n>` forward and
+    // stopped after a few empty ids could only report a floor. The
+    // listing has to cross a wider gap than that, keep the attempts
+    // that didn't export, and give each one the reading a single query
+    // would give it.
+    let f = Fixture::new();
+    configure_outputs(&f, 10_000, 100_000, 10_000);
+    f.dispatch_with("a", |facts| {
+        facts.outputs = vec![
+            declared("handoff", OutputKind::CoordinationText, "h.md"),
+            declared("evidence", OutputKind::LargeEvidence, "e.bin"),
+        ];
+    });
+    let slot = slot_with(&f, "slot-a", &[("h.md", b"handoff\n")]);
+    let attempt = |name: &str, operation: &str, when: i64, slot: &Path| {
+        f.store
+            .export_outputs(
+                &manual(operation, coord(), when),
+                &id(name),
+                export_request(slot, "lane-w1", 100_000),
+            )
+            .unwrap()
+    };
+
+    // Partial first, then the same id again once the evidence exists.
+    // The reuse is spent and collects nothing, so it mustn't add an
+    // entry or settle the entry that's there. The clocks and the ids
+    // both run against the journal on purpose: attempt 10 carries an
+    // earlier clock than attempt 9 and sorts before it as text, and
+    // neither fact gets to reorder the list.
+    let receipt = attempt("a", "export:inc-1:9", 90, &slot);
+    assert_eq!(receipt.status, ExportStatus::Partial, "{receipt:?}");
+    assert_eq!(refusal_names(&receipt), ["output-missing"]);
+    fs::write(slot.join("e.bin"), b"evidence").unwrap();
+    let receipt = attempt("a", "export:inc-1:9", 95, &slot);
+    assert_eq!(receipt.status, ExportStatus::Refused, "{receipt:?}");
+    assert_eq!(refusal_names(&receipt), ["export-operation-spent"]);
+    let receipt = attempt("a", "export:inc-1:10", 30, &slot);
+    assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
+    // Nine ids nobody used sit between this attempt and the last one,
+    // and the slot root wasn't there, so nothing landed under it.
+    let receipt = attempt("a", "export:inc-1:20", 40, &f.work_root().join("slot-gone"));
+    assert_eq!(receipt.status, ExportStatus::Refused, "{receipt:?}");
+    assert!(refusal_names(&receipt)
+        .iter()
+        .all(|name| *name == "slot-root-missing"));
+    // A longer incarnation that starts with the first one's text, and
+    // another assignment using the first incarnation's spelling. The
+    // prefix and the assignment each have to keep one of these out.
+    let receipt = attempt("a", "export:inc-10:1", 50, &slot);
+    assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
+    f.dispatch_with("b", |facts| {
+        facts.outputs = vec![declared("handoff", OutputKind::CoordinationText, "h.md")];
+    });
+    let slot_b = slot_with(&f, "slot-b", &[("h.md", b"other\n")]);
+    attempt("b", "export:inc-1:99", 60, &slot_b);
+    f.dispatch_with("c", |facts| {
+        facts.outputs = vec![declared("handoff", OutputKind::CoordinationText, "h.md")];
+    });
+
+    let report = f.store.export_operations(&id("a"), None).unwrap();
+    assert_eq!(report.assignment_id, id("a"));
+    assert_eq!(report.op_prefix, None);
+    assert_eq!(
+        report
+            .operations
+            .iter()
+            .map(|reading| reading.operation_id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "export:inc-1:9",
+            "export:inc-1:10",
+            "export:inc-1:20",
+            "export:inc-10:1"
+        ],
+        "every frame once, in journal order, gap and spent reuse included"
+    );
+    assert_eq!(
+        report
+            .operations
+            .iter()
+            .map(|reading| reading.status)
+            .collect::<Vec<_>>(),
+        [
+            ExportStatus::Partial,
+            ExportStatus::Exported,
+            ExportStatus::Refused,
+            ExportStatus::Exported
+        ]
+    );
+    // The spent operation reads as what its one attempt holds. The
+    // evidence that later attempts landed doesn't answer for it.
+    let partial = &report.operations[0];
+    assert!(!partial.teardown_allowed);
+    assert_eq!(
+        partial
+            .exported
+            .iter()
+            .map(|output| output.output_id.as_str())
+            .collect::<Vec<_>>(),
+        ["handoff"]
+    );
+    assert_eq!(remaining_names(partial), ["output-not-held"]);
+    assert_eq!(
+        partial.remaining[0]
+            .output_id
+            .as_ref()
+            .map(|id| id.as_str()),
+        Some("evidence")
+    );
+    assert!(report.operations[2].exported.is_empty());
+    assert_eq!(
+        remaining_names(&report.operations[2]),
+        ["output-not-held", "output-not-held"]
+    );
+    // Each entry is the single-operation reading whole, so a caller
+    // needs neither a follow-up call nor a second parser.
+    for reading in &report.operations {
+        assert_eq!(reading.assignment_id, Some(id("a")));
+        assert_eq!(
+            serde_json::to_value(reading).unwrap(),
+            serde_json::to_value(f.store.export_status(&reading.operation_id).unwrap()).unwrap(),
+            "{}",
+            reading.operation_id
+        );
+    }
+
+    // The separator is part of the prefix. `inc-1:` doesn't leak
+    // `inc-10`, and another assignment's `inc-1:99` stays out however
+    // well its spelling matches.
+    let report = f
+        .store
+        .export_operations(&id("a"), Some("export:inc-1:"))
+        .unwrap();
+    assert_eq!(report.op_prefix.as_deref(), Some("export:inc-1:"));
+    assert_eq!(
+        report
+            .operations
+            .iter()
+            .map(|reading| reading.operation_id.as_str())
+            .collect::<Vec<_>>(),
+        ["export:inc-1:9", "export:inc-1:10", "export:inc-1:20"]
+    );
+    let report = f
+        .store
+        .export_operations(&id("a"), Some("export:inc-10:"))
+        .unwrap();
+    assert_eq!(report.operations.len(), 1);
+    assert_eq!(
+        report.operations[0].operation_id.as_str(),
+        "export:inc-10:1"
+    );
+    assert!(f
+        .store
+        .export_operations(&id("a"), Some("export:inc-2:"))
+        .unwrap()
+        .operations
+        .is_empty());
+
+    // Empty belongs to work that exists. An assignment this store
+    // doesn't hold errors instead, with or without a prefix, because
+    // an empty list would let a mistyped id read as reconciled.
+    let report = f.store.export_operations(&id("c"), None).unwrap();
+    assert_eq!(report.assignment_id, id("c"));
+    assert!(report.operations.is_empty());
+    error_named(
+        f.store.export_operations(&id("nope"), None),
+        "no assignment nope in this store",
+    );
+    error_named(
+        f.store
+            .export_operations(&id("nope"), Some("export:inc-1:")),
+        "no assignment nope in this store",
+    );
+    error_named(
+        f.store.export_operations(&id("a"), Some("")),
+        "invalid operation id prefix",
+    );
+
+    // An unreadable frame refuses the whole listing. A list that's
+    // quietly short by one operation is the floor again.
+    edit_event_json(&f, "a", "output-export-started", true, |raw| {
+        raw["event"]["kind"] = serde_json::json!("parked")
+    });
+    error_named(
+        f.store.export_operations(&id("a"), None),
+        "unreadable-event",
+    );
+}

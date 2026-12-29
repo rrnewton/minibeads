@@ -1037,6 +1037,28 @@ grants the expiry that attempt asked for. An operation the channel never saw
 reads as refused with nothing held rather than as an error. Recording the
 result belongs to the coordinator, since its row isn't this store's to write.
 
+A coordinator that doesn't already know every id asks
+`mb assignment export-operations ID [--op-prefix PREFIX]` instead of probing
+`export-status` forward, because probing that stops after a few empty ids can
+only ever report a floor. The listing is the exact set of operations the
+channel framed for that assignment, from one locked journal snapshot and in
+journal order rather than in id or clock order, and each entry is that
+operation's status reading whole. Refused and partial attempts stand there
+beside exported ones. A spent id appears once, with what its one attempt
+holds, since reusing it framed nothing new; a call that never arrived isn't
+invented, and landed objects from before the channel framed operations
+aren't turned into frames either, although a status reading of a known id
+can still answer for them. The prefix matches literally, so ids spelled
+`export:<incarnation>:<n>` take `export:<incarnation>:` with its last
+separator, and a longer incarnation starting with the same text stays out.
+Work that exists and framed nothing lists empty, while an assignment the
+store doesn't hold is an error, and an unreadable journal refuses the whole
+listing rather than shortening it. A listing that ran exits 0 whatever the
+attempts did, since an old refusal shouldn't make every later query fail;
+`export-status` keeps exiting 3 for one partial or refused operation, where
+the status is the answer. Both readings run under `--readonly`, and neither
+records anything.
+
 With `--rescue-required`, which teardown always passes, the rescue has to be
 present or proven empty. The reaper makes a present bundle on its own side,
 after quiesce, with `git bundle` and `git stash create`, and it runs
@@ -1099,8 +1121,9 @@ the journal, although it does repeat every fact the record itself carries, so a
 proof written before the unpushed-ref and stash counts existed settles nothing
 now. Truncation after a valid bundle header stays the reaper's `git bundle
 verify` to catch. Files are read into memory whole, a status reading
-re-reads what it calls held the same way, and the store lock covers the
-copies, which the real Manifold client should replace with a reservation
+re-reads what it calls held the same way and a listing does that once per
+operation under one lock, and the store lock covers the copies,
+which the real Manifold client should replace with a reservation
 phase when somebody lands it with its credentials. Until then a configured
 bucket can't export, verify, or prune a cold object at all, and it says so.
 The local cold root won't overwrite a corrupt object, so a read-back keeps

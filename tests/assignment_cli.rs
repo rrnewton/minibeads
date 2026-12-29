@@ -2964,3 +2964,244 @@ fn export_and_export_status_run_through_the_real_binary() {
     assert_eq!(missing.status.code(), Some(3), "{}", text(&missing));
     assert!(!text(&missing).contains("deadline"), "{}", text(&missing));
 }
+
+#[test]
+fn export_operations_list_every_frame_through_the_real_binary() {
+    // The shape a reconciling coordinator parses: one JSON report whose
+    // entries are export-status readings whole, an exit 0 even when an
+    // old attempt only landed half of itself, and an error rather than
+    // an empty list for work this store doesn't hold. No library test
+    // can see any of those three.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    run(dir, None, &["init", "--prefix", "human"]);
+    let outputs = dir.join("ignored/experiments/outputs");
+    let cold = dir.join("ignored/experiments/outputs-cold");
+    run(
+        dir,
+        None,
+        &[
+            "assignment",
+            "init",
+            "--partition",
+            "p1",
+            "--coordinator-lane",
+            "reg/coord",
+            "--outputs-root",
+            outputs.to_str().unwrap(),
+            "--cold-root",
+            cold.to_str().unwrap(),
+            "--outputs-lane-quota-bytes",
+            "10000",
+            "--outputs-aggregate-quota-bytes",
+            "100000",
+            "--outputs-salvage-quota-bytes",
+            "10000",
+            "--at",
+            "2026-01-01T00:00:00Z",
+        ],
+    );
+    run(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "create",
+            "a1",
+            "--op",
+            "c1",
+            "--at",
+            "2026-01-01T00:00:10Z",
+            "--output",
+            "handoff=coordination-text:handoff.md",
+            "--output",
+            "evidence=large-evidence:evidence.bin",
+        ],
+    );
+    run(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "create",
+            "a2",
+            "--op",
+            "c2",
+            "--at",
+            "2026-01-01T00:00:11Z",
+            "--output",
+            "handoff=coordination-text:handoff.md",
+        ],
+    );
+    let slot = dir.join("slot");
+    std::fs::create_dir_all(&slot).unwrap();
+    std::fs::write(slot.join("handoff.md"), "the handoff\n").unwrap();
+    let export = |op: &str, at: &str| {
+        mb(
+            dir,
+            Some("coord"),
+            &[
+                "assignment",
+                "export",
+                "a1",
+                "--op",
+                op,
+                "--at",
+                at,
+                "--slot-root",
+                slot.to_str().unwrap(),
+                "--commit",
+                "abc123",
+                "--owner-record",
+                "lane-w1",
+                "--expires-at",
+                "2026-02-01T00:00:00Z",
+            ],
+        )
+    };
+    // Partial, then spent on reuse, then a fresh attempt far enough
+    // ahead in the numbering that probing would have given up first,
+    // and a longer incarnation that starts with the same text.
+    let partial = export("export:inc-1:9", "2026-01-01T00:01:00Z");
+    assert_eq!(partial.status.code(), Some(3), "{}", text(&partial));
+    std::fs::write(slot.join("evidence.bin"), b"evidence bytes").unwrap();
+    let spent = export("export:inc-1:9", "2026-01-01T00:01:10Z");
+    assert_eq!(spent.status.code(), Some(3), "{}", text(&spent));
+    assert!(
+        text(&spent).contains("export-operation-spent"),
+        "{}",
+        text(&spent)
+    );
+    assert!(export("export:inc-1:20", "2026-01-01T00:01:20Z")
+        .status
+        .success());
+    assert!(export("export:inc-10:1", "2026-01-01T00:01:30Z")
+        .status
+        .success());
+
+    let listing = mb(
+        dir,
+        None,
+        &[
+            "--readonly",
+            "--json",
+            "assignment",
+            "export-operations",
+            "a1",
+        ],
+    );
+    assert!(
+        listing.status.success(),
+        "a listing that ran succeeds whatever an old attempt did: {}",
+        text(&listing)
+    );
+    let report = json(&listing);
+    assert_eq!(report["assignment_id"], "a1");
+    assert!(report.get("op_prefix").is_none(), "{report}");
+    let operations = report["operations"].as_array().unwrap();
+    assert_eq!(
+        operations
+            .iter()
+            .map(|reading| reading["operation_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["export:inc-1:9", "export:inc-1:20", "export:inc-10:1"],
+        "the spent reuse adds no entry and the gap hides nothing"
+    );
+    assert_eq!(
+        operations
+            .iter()
+            .map(|reading| reading["status"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["partial", "exported", "exported"]
+    );
+    assert_eq!(operations[0]["teardown_allowed"], false);
+    assert_eq!(operations[0]["remaining"][0]["name"], "output-not-held");
+    assert_eq!(operations[0]["remaining"][0]["output_id"], "evidence");
+    // The entry is the single reading whole, as the same JSON.
+    // That verb still exits 3 for a partial, because there the status
+    // is the answer, and both readings run under --readonly.
+    let single = mb(
+        dir,
+        None,
+        &[
+            "--readonly",
+            "--json",
+            "assignment",
+            "export-status",
+            "--op",
+            "export:inc-1:9",
+        ],
+    );
+    assert_eq!(single.status.code(), Some(3), "{}", text(&single));
+    assert_eq!(operations[0], json(&single));
+
+    // The separator belongs in the prefix, so inc-1 doesn't leak inc-10.
+    let report = json(&mb(
+        dir,
+        None,
+        &[
+            "--json",
+            "assignment",
+            "export-operations",
+            "a1",
+            "--op-prefix",
+            "export:inc-1:",
+        ],
+    ));
+    assert_eq!(report["op_prefix"], "export:inc-1:");
+    assert_eq!(
+        report["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|reading| reading["operation_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["export:inc-1:9", "export:inc-1:20"]
+    );
+    let human = run(
+        dir,
+        None,
+        &[
+            "assignment",
+            "export-operations",
+            "a1",
+            "--op-prefix",
+            "export:inc-1:",
+        ],
+    );
+    assert!(human.contains("export:inc-1:9: partial"), "{human}");
+    assert!(human.contains("export:inc-1:20: exported"), "{human}");
+    assert!(human.contains("remaining output-not-held"), "{human}");
+    assert!(!human.contains("inc-10"), "{human}");
+    assert!(human.contains("stay local only"), "{human}");
+
+    // Work that exists and framed nothing lists empty. Work this store
+    // doesn't hold errors, so a mistyped id can't read as reconciled.
+    let report = json(&mb(
+        dir,
+        None,
+        &["--json", "assignment", "export-operations", "a2"],
+    ));
+    assert_eq!(report["assignment_id"], "a2");
+    assert_eq!(report["operations"], serde_json::json!([]));
+    let human = run(dir, None, &["assignment", "export-operations", "a2"]);
+    assert!(
+        human.contains("a2: no framed export operations."),
+        "{human}"
+    );
+    let unknown = mb(dir, None, &["assignment", "export-operations", "nope"]);
+    assert_eq!(unknown.status.code(), Some(1), "{}", text(&unknown));
+    assert!(
+        text(&unknown).contains("no assignment nope in this store"),
+        "{}",
+        text(&unknown)
+    );
+
+    let help = help_text(dir, &["export-operations"]);
+    assert!(
+        help.contains("exact set from one locked journal snapshot"),
+        "{help}"
+    );
+    assert!(help.contains("exits 0 whatever the attempts did"), "{help}");
+    assert!(help.contains("include the separator"), "{help}");
+}

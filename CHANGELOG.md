@@ -9,7 +9,8 @@ issue tracker; the binary is named `mb`.
 ### Added
 
 - **Exported outputs: `mb assignment export`, `export-status`,
-  `cite-output`, `prune-outputs`, and `raise-outputs-lane-bound`.** A
+  `export-operations`, `cite-output`, `prune-outputs`, and
+  `raise-outputs-lane-bound`.** A
   dispatch declares its outputs by name, kind, and slot-relative path, and
   the export door collects only those. Coordination text goes to the project
   harness's output tree in a subdirectory of `ignored/experiments/`, under a
@@ -30,8 +31,13 @@ issue tracker; the binary is named `mb`.
   no lost answer, since a call on a vanished node returns nothing:
   `export-status --op OP` says what the channel holds afterwards, all of it,
   some, or nothing, which is what a coordinator records once a reservation
-  is reported gone. An export id covers one attempt, unlike the rest of
-  the store, because the slot and its destinations can change between
+  is reported gone. `export-operations ID [--op-prefix PREFIX]` lists every
+  operation the channel framed for an assignment with that same reading each,
+  in journal order and from one locked snapshot, so reconciliation doesn't
+  probe ids forward and report a floor; a listing that ran exits 0 whatever
+  the attempts did, and an assignment the store doesn't hold is an error
+  rather than an empty list. An export id covers one attempt, unlike the
+  rest of the store, because the slot and its destinations can change between
   calls: a reused id refuses as `export-operation-spent`, and the next
   attempt takes a fresh one and re-reads everything. Bytes already held
   under an earlier expiry refuse as `output-expiry-shorter-than-requested`
