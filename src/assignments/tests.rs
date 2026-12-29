@@ -13163,3 +13163,49 @@ fn exported_door_needs_a_configured_store_and_honest_declarations() {
         "plain relative path",
     );
 }
+
+#[test]
+fn exported_a_deadline_an_old_frame_kept_doesnt_make_it_another_request() {
+    // The fold compares a second frame of one operation through
+    // same_request, and a frame written before the deadline left the
+    // operation still carries that attempt's timeline in extra.
+    let frame = ExportOperation {
+        operation_id: op("export-a"),
+        commit: CommitRef::parse("abc123").unwrap(),
+        owner: OwnerRecordRef::parse("lane-w1").unwrap(),
+        expires_at: at(100_000),
+        rescue: RescueRequirement::Required,
+        extra: Default::default(),
+    };
+    let mut old = frame.clone();
+    old.extra.insert(
+        "deadline".into(),
+        serde_json::json!({"t0": at(1_000), "quiesce_seconds": 300,
+                           "export_seconds": 1_200}),
+    );
+    let mut later = old.clone();
+    later.extra.insert(
+        "deadline".into(),
+        serde_json::json!({"t0": at(10_000), "quiesce_seconds": 300,
+                           "export_seconds": 1_200}),
+    );
+    assert_ne!(old, frame, "the deadlines really do differ");
+    assert!(old.same_request(&frame));
+    assert!(frame.same_request(&old));
+    assert!(old.same_request(&later));
+    // Everything else still tells two requests apart, an unknown field
+    // included, because this binary can't say what a newer one meant.
+    let mut other = frame.clone();
+    other.commit = CommitRef::parse("def456").unwrap();
+    assert!(!old.same_request(&other));
+    let mut unknown = old.clone();
+    unknown
+        .extra
+        .insert("future_hint".into(), serde_json::json!({"n": 1}));
+    assert!(!unknown.same_request(&old));
+    let mut changed = unknown.clone();
+    changed
+        .extra
+        .insert("future_hint".into(), serde_json::json!({"n": 2}));
+    assert!(!unknown.same_request(&changed));
+}

@@ -2647,13 +2647,14 @@ fn print_assignment(view: &assignments::AssignmentView, json: bool) -> Result<()
 /// The objects and names under a receipt or a status reading, which a
 /// person reads the same way in both. Only the word for what's missing
 /// differs, since an attempt refused it and a later reading finds it
-/// remaining.
+/// remaining. The deadline isn't here, because it belongs to one
+/// attempt: the export verb prints its own under the receipt, and a
+/// status reading, which isn't an attempt, has none to print.
 fn print_export_objects(
     exported: &[assignments::ExportedOutput],
     problems: &[assignments::OutputRefusal],
     word: &str,
     empty_rescue: Option<&assignments::EmptyRescue>,
-    deadline: Option<assignments::Timestamp>,
 ) {
     for output in exported {
         println!(
@@ -2678,9 +2679,6 @@ fn print_export_objects(
     }
     for problem in problems {
         println!("  {word} {}: {}", problem.name, problem.detail);
-    }
-    if let Some(deadline) = deadline {
-        println!("  deadline {deadline}");
     }
 }
 
@@ -3666,8 +3664,10 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                     &receipt.refused,
                     "refused",
                     receipt.empty_rescue.as_ref(),
-                    receipt.deadline,
                 );
+                if let Some(deadline) = receipt.deadline {
+                    println!("  deadline {deadline}");
+                }
                 println!("  {}", receipt.undeclared);
             }
             if receipt.status == ExportStatus::Exported {
@@ -3699,7 +3699,6 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                     &reading.remaining,
                     "remaining",
                     reading.empty_rescue.as_ref(),
-                    reading.deadline,
                 );
             }
             if reading.status == ExportStatus::Exported {

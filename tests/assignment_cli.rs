@@ -2611,3 +2611,127 @@ fn conflicts_name_the_holder_and_the_caller_apart() {
     let help = help_text(dir, &["conflicts"]);
     assert!(help.contains("`attempted_by`, never the holder"), "{help}");
 }
+
+#[test]
+fn export_and_export_status_run_through_the_real_binary() {
+    // The deadline belongs to the attempt that carried it. The receipt
+    // prints it, and the later status reading must not, since handing a
+    // coordinator a timeline that's already over is what removing the
+    // field was for. No library test can see either printing.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    run(dir, None, &["init", "--prefix", "human"]);
+    let outputs = dir.join("outputs");
+    let cold = dir.join("cold");
+    run(
+        dir,
+        None,
+        &[
+            "assignment",
+            "init",
+            "--partition",
+            "p1",
+            "--coordinator-lane",
+            "reg/coord",
+            "--outputs-root",
+            outputs.to_str().unwrap(),
+            "--cold-root",
+            cold.to_str().unwrap(),
+            "--outputs-lane-quota-bytes",
+            "10000",
+            "--outputs-aggregate-quota-bytes",
+            "100000",
+            "--outputs-salvage-quota-bytes",
+            "10000",
+            "--at",
+            "2026-01-01T00:00:00Z",
+        ],
+    );
+    run(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "create",
+            "a1",
+            "--op",
+            "c1",
+            "--at",
+            "2026-01-01T00:00:10Z",
+            "--output",
+            "handoff=coordination-text:handoff.md",
+            "--output",
+            "evidence=large-evidence:evidence.bin",
+        ],
+    );
+    let slot = dir.join("slot");
+    std::fs::create_dir_all(&slot).unwrap();
+    std::fs::write(slot.join("handoff.md"), "the handoff\n").unwrap();
+    std::fs::write(slot.join("evidence.bin"), b"evidence bytes").unwrap();
+    std::fs::write(slot.join("undeclared.txt"), "never declared").unwrap();
+    let receipt = run(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "export",
+            "a1",
+            "--op",
+            "export-1",
+            "--at",
+            "2026-01-01T00:01:00Z",
+            "--slot-root",
+            slot.to_str().unwrap(),
+            "--commit",
+            "abc123",
+            "--owner-record",
+            "lane-w1",
+            "--expires-at",
+            "2026-02-01T00:00:00Z",
+            "--t0",
+            "2026-01-01T00:00:00Z",
+            "--quiesce-seconds",
+            "300",
+            "--export-seconds",
+            "1200",
+        ],
+    );
+    assert!(
+        receipt.contains("a1: exported (teardown allowed)"),
+        "{receipt}"
+    );
+    assert!(receipt.contains("exported handoff"), "{receipt}");
+    assert!(receipt.contains("exported evidence"), "{receipt}");
+    assert!(
+        receipt.contains("deadline 2026-01-01T00:25:00"),
+        "the attempt's own deadline: {receipt}"
+    );
+
+    std::fs::remove_dir_all(&slot).unwrap();
+    let reading = run(
+        dir,
+        None,
+        &["assignment", "export-status", "--op", "export-1"],
+    );
+    assert!(
+        reading.contains("a1: exported (teardown allowed)"),
+        "{reading}"
+    );
+    assert!(reading.contains("exported handoff"), "{reading}");
+    assert!(
+        !reading.contains("deadline"),
+        "a reading isn't an attempt: {reading}"
+    );
+    let reading = json(&mb(
+        dir,
+        None,
+        &["--json", "assignment", "export-status", "--op", "export-1"],
+    ));
+    assert_eq!(reading["status"], "exported");
+    assert_eq!(reading["teardown_allowed"], true);
+    assert!(reading.get("deadline").is_none(), "{reading}");
+    // An operation the channel never saw still answers, and exits 3.
+    let missing = mb(dir, None, &["assignment", "export-status", "--op", "never"]);
+    assert_eq!(missing.status.code(), Some(3), "{}", text(&missing));
+    assert!(!text(&missing).contains("deadline"), "{}", text(&missing));
+}

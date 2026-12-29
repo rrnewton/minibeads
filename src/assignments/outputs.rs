@@ -1838,11 +1838,7 @@ impl AssignmentStore {
                 .map(|recorded| (view.clone(), recorded.clone()))
         });
         let (view, rescue, empty_rescue) = match framed {
-            Some((view, recorded)) => (
-                view,
-                recorded.operation.rescue,
-                recorded.empty_rescue,
-            ),
+            Some((view, recorded)) => (view, recorded.operation.rescue, recorded.empty_rescue),
             None => {
                 // An export from before the channel framed operations
                 // still has its landed objects, and the declarations say

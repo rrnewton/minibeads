@@ -2376,8 +2376,10 @@ fn apply_growing_record(
                 // Two machines framing one operation the same way is
                 // already true. Two different requests under one id
                 // aren't, and keeping the first is what stops the second
-                // from redefining what a status reading measures.
-                Some(recorded) if recorded.operation == **operation => true,
+                // from redefining what a status reading measures. A
+                // deadline an old frame still carries isn't part of the
+                // request, so it can't be the difference either.
+                Some(recorded) if recorded.operation.same_request(operation) => true,
                 Some(_) => {
                     conflicts.push(
                         Conflict::new("output-export-operation-mismatch", ConflictCategory::Duplicate, format!("{} already framed export {} with a different request, so the fold keeps the first frame rather than letting a merge redefine the operation", view.assignment_id, operation.operation_id))
@@ -2417,11 +2419,7 @@ fn apply_growing_record(
             // would have called missing.
             if recorded.operation.rescue != RescueRequirement::Required
                 || empty_rescue
-                    .problem(
-                        &recorded.operation.commit,
-                        None,
-                        event.recorded_at,
-                    )
+                    .problem(&recorded.operation.commit, None, event.recorded_at)
                     .is_some()
             {
                 conflicts.push(
