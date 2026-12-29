@@ -266,7 +266,7 @@ macro_rules! string_id {
 string_id!(AssignmentId, "assignment id", validate_portable,
     "Stable identity of one operational dispatch. It never changes, and reopening starts a new epoch over the same id.");
 string_id!(OpId, "operation id", validate_opaque,
-    "Caller-chosen identity of one mutating operation. A retry reuses it; a different payload under it is a spent-op conflict.");
+    "Caller-chosen identity of one mutating operation. A retry reuses it and a different payload under it is a spent-op conflict, with one exception: an export id covers a single attempt, because the filesystem can change between calls, so the next export attempt takes a fresh id.");
 string_id!(EventId, "event id", validate_portable,
     "Identity of one admitted event, derived from the operation id alone so a retry is the same event.");
 string_id!(
@@ -2143,10 +2143,10 @@ pub enum EventKind {
         extra: Map<String, Value>,
     },
     /// The reaper's proof that a required rescue had nothing to carry:
-    /// HEAD, its upstream comparison, and a clean porcelain status
-    /// captured after quiesce. It rides separately from the frame
-    /// because a retry may supply a proof the first attempt lacked,
-    /// while the operation it belongs to stays the same.
+    /// HEAD, its remote-branch comparison, a clean porcelain status
+    /// captured after quiesce, and zero unpushed refs and stash entries.
+    /// It belongs to the one attempt that carried it, and that attempt's
+    /// status reading is the only later answer it can settle.
     OutputExportRescueProvenEmpty {
         operation_id: OpId,
         empty_rescue: Box<EmptyRescue>,
@@ -2159,10 +2159,10 @@ pub enum EventKind {
     /// an export would count no quota, honor no citation, and recycle a
     /// slot over bytes it couldn't see, so it meets an unreadable kind
     /// and fences mutations by name instead. One event per output is
-    /// what lets a partial export stand as history while a retry under
-    /// the same operation attempts only what's missing; `operation_id`
-    /// is that top-level operation, and the event's own operation
-    /// derives from it and the output.
+    /// what lets a partial export stand as history, and a fresh attempt
+    /// deduplicates an object only after its destination reads the hash
+    /// back; `operation_id` is that top-level operation, and the event's
+    /// own operation derives from it and the output.
     OutputExported {
         output: Box<ExportedOutput>,
         operation_id: OpId,

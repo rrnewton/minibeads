@@ -12053,10 +12053,15 @@ fn export_request(slot: &Path, owner: &str, expires: i64) -> ExportRequest {
     }
 }
 
+/// What the reaper's verified bundle starts with. The channel judges the
+/// header and the read-back hash, since it doesn't run git.
+const BUNDLE: &[u8] = b"# v3 git bundle\nunpushed and uncommitted";
+
 /// The reaper's reading of a clean lane: HEAD is the export's commit,
-/// nothing stands ahead of the upstream, and the porcelain status came
-/// back clean after the quiesce. Being behind is ordinary, since the
-/// upstream may have moved while the lane sat frozen.
+/// nothing stands ahead of the remote branch, the porcelain status came
+/// back clean after the quiesce, and no other ref or stash entry carries
+/// work. Being behind is ordinary, since the upstream may have moved
+/// while the lane sat frozen.
 fn proven_empty() -> EmptyRescue {
     EmptyRescue {
         head: CommitRef::parse("abc123").unwrap(),
@@ -12064,6 +12069,8 @@ fn proven_empty() -> EmptyRescue {
         ahead: 0,
         behind: 2,
         porcelain_status: String::new(),
+        unpushed_refs: Some(0),
+        stash_entries: Some(0),
         quiesced_at: at(25),
         captured_at: at(28),
         extra: Default::default(),
@@ -12136,7 +12143,7 @@ fn exported_text_evidence_handoff_and_rescue_read_back_after_the_slot_dies() {
             ("handoff.md", b"the handoff\n"),
             ("notes.txt", b"small text\n"),
             ("evidence.bin", b"\x00\x01large evidence bytes"),
-            ("rescue.bundle", b"unpushed and uncommitted"),
+            ("rescue.bundle", BUNDLE),
             // Undeclared. It stays behind however important it looks.
             ("secret.txt", b"never declared"),
         ],
@@ -12186,17 +12193,16 @@ fn exported_text_evidence_handoff_and_rescue_read_back_after_the_slot_dies() {
         cold_bytes(&cold, by_name("evidence")),
         b"\x00\x01large evidence bytes"
     );
-    assert_eq!(
-        cold_bytes(&cold, by_name("rescue")),
-        b"unpushed and uncommitted"
-    );
+    assert_eq!(cold_bytes(&cold, by_name("rescue")), BUNDLE);
     assert_eq!(by_name("handoff").sha256, sha256_hex(b"the handoff\n"));
     // Nothing undeclared travelled.
     for bytes in snapshot(&tree).values().chain(snapshot(&cold).values()) {
         assert_ne!(bytes, b"never declared");
     }
-    // A retry under the same operation answers from the journal, with
-    // the slot already gone, and lands nothing twice.
+    // The operation covered that one attempt, so its id won't answer
+    // again from the journal with the slot gone. The status reading is
+    // where the attempt's objects get read back, and it still holds all
+    // four of them.
     let retry = f
         .store
         .export_outputs(
@@ -12205,10 +12211,14 @@ fn exported_text_evidence_handoff_and_rescue_read_back_after_the_slot_dies() {
             request.clone(),
         )
         .unwrap();
-    assert_eq!(retry.status, ExportStatus::Exported);
-    assert_eq!(retry.exported.len(), 4);
+    assert_eq!(retry.status, ExportStatus::Refused, "{retry:?}");
+    assert_eq!(refusal_names(&retry), ["export-operation-spent"]);
+    let reading = f.store.export_status(&op("export-a")).unwrap();
+    assert_eq!(reading.status, ExportStatus::Exported, "{reading:?}");
+    assert_eq!(reading.exported.len(), 4);
     assert_eq!(f.store.show(&id("a")).unwrap().exported_outputs.len(), 4);
-    // A different payload under the incarnation's operation refuses.
+    // A different payload under a spent operation refuses as the rest of
+    // the store spells it.
     request.commit = CommitRef::parse("def456").unwrap();
     error_named(
         f.store
@@ -12368,12 +12378,13 @@ fn exported_half_upload_prunes_nothing_and_the_retry_finishes_it() {
         prune.pruned.is_empty() && prune.kept.is_empty(),
         "{prune:?}"
     );
-    // The retry reuses the incarnation's operation. The handoff comes
-    // from the journal and only the evidence travels again.
+    // The next attempt takes a fresh operation. It re-reads the handoff
+    // at its destination and deduplicates it, so only the evidence
+    // travels again and nothing lands twice.
     let retry = f
         .store
         .export_with(
-            &manual("export-a", coord(), 50),
+            &manual("export-a2", coord(), 50),
             &id("a"),
             export_request(&slot, "lane-w1", 100_000),
             Some(InjectedCold::Local(&fake)),
@@ -12453,7 +12464,8 @@ fn exported_expiry_waits_while_a_live_record_cites_the_item() {
         ["outputs-lane-quota"],
         "{refused:?}"
     );
-    // The review ends, so the expiry fires and the same export fits.
+    // The review ends, so the expiry fires and the export fits under a
+    // fresh operation.
     f.store
         .abandon(&f.m(coord(), 220), &id("review"), "the review settled")
         .unwrap();
@@ -12466,7 +12478,7 @@ fn exported_expiry_waits_while_a_live_record_cites_the_item() {
     let retry = f
         .store
         .export_outputs(
-            &manual("export-b", coord(), 310),
+            &manual("export-b2", coord(), 310),
             &id("b"),
             export_request(&slot_b, "lane-w1", 100_000),
         )
@@ -12574,7 +12586,8 @@ fn exported_rescue_is_required_separately_bounded_and_a_gone_slot_refuses_by_nam
         "slot-c",
         &[
             ("e.bin", b"1234567890"),
-            ("rescue.bundle", b"12345678901234567890"),
+            // Twenty bytes, header included.
+            ("rescue.bundle", b"# v3 git bundle\n1234"),
         ],
     );
     let mut request = export_request(&slot, "lane-w1", 100_000);
@@ -12678,10 +12691,8 @@ fn exported_clean_lane_proves_its_rescue_empty_instead_of_bundling_nothing() {
     assert_eq!(view.export_operations.len(), 1);
     assert_eq!(view.export_operations[0].empty_rescue, Some(proven_empty()));
 
-    // The slot dies, and the channel still holds all of it. A retry that
-    // recaptures the clean lane at a later time gets the proof the
-    // channel accepted, since a new capture time shouldn't spend the
-    // incarnation's operation.
+    // The slot dies, and the channel still holds all of it, proof
+    // included. That proof answers for this operation's reading alone.
     fs::remove_dir_all(&slot).unwrap();
     let reading = f
         .store
@@ -12692,14 +12703,26 @@ fn exported_clean_lane_proves_its_rescue_empty_instead_of_bundling_nothing() {
     assert_eq!(reading.exported.len(), 2);
     assert_eq!(reading.empty_rescue, Some(proven_empty()));
     // A reading isn't an attempt, so it carries no deadline at all.
-    request.empty_rescue = Some(EmptyRescue {
-        captured_at: at(35),
+    // A later attempt is a new reading of the lane under a fresh
+    // operation, with its own timeline and a proof captured inside it;
+    // the first proof couldn't settle it, however clean the lane still
+    // is. The bytes deduplicate after the destination reads them back.
+    let slot = slot_with(
+        &f,
+        "slot-a",
+        &[
+            ("handoff.md", b"the handoff\n"),
+            ("evidence.bin", b"\x00\x01evidence"),
+        ],
+    );
+    let fresh_proof = EmptyRescue {
+        quiesced_at: at(10_025),
+        captured_at: at(10_028),
         behind: 3,
         ..proven_empty()
-    });
-    // The retry arrives under its own later deadline. The operation
-    // doesn't carry the first attempt's, so a vanished node's timeline
-    // can't refuse the attempt that replaces it.
+    };
+    request.slot_root = slot;
+    request.empty_rescue = Some(fresh_proof.clone());
     request.deadline = Some(ExportDeadline {
         t0: at(10_000),
         quiesce_seconds: 300,
@@ -12708,15 +12731,16 @@ fn exported_clean_lane_proves_its_rescue_empty_instead_of_bundling_nothing() {
     let retry = f
         .store
         .export_with(
-            &manual("export-a", coord(), 40),
+            &manual("export-a2", coord(), 10_040),
             &id("a"),
             request,
             Some(InjectedCold::Local(&fake)),
         )
         .unwrap();
     assert_eq!(retry.status, ExportStatus::Exported, "{retry:?}");
-    assert_eq!(retry.empty_rescue, Some(proven_empty()));
+    assert_eq!(retry.empty_rescue, Some(fresh_proof));
     assert_eq!(retry.deadline, Some(at(11_500)));
+    assert_eq!(f.store.show(&id("a")).unwrap().exported_outputs.len(), 2);
 
     // A lane that declared only its rescue still gets an exported
     // answer from the proof, and so does one that declared no bundle
@@ -12733,6 +12757,7 @@ fn exported_clean_lane_proves_its_rescue_empty_instead_of_bundling_nothing() {
     let mut request = export_request(&slot_b, "lane-w1", 100_000);
     request.rescue = RescueRequirement::Required;
     request.empty_rescue = Some(proven_empty());
+    request.deadline = Some(teardown_deadline());
     let receipt = f
         .store
         .export_with(
@@ -12753,6 +12778,7 @@ fn exported_clean_lane_proves_its_rescue_empty_instead_of_bundling_nothing() {
     let mut request = export_request(&slot_c, "lane-w1", 100_000);
     request.rescue = RescueRequirement::Required;
     request.empty_rescue = Some(proven_empty());
+    request.deadline = Some(teardown_deadline());
     let receipt = f
         .store
         .export_with(
@@ -12817,6 +12843,7 @@ fn exported_a_record_that_doesnt_prove_the_lane_clean_leaves_the_rescue_missing(
         let mut request = export_request(&slot, "lane-w1", 100_000);
         request.rescue = RescueRequirement::Required;
         request.empty_rescue = Some(proof);
+        request.deadline = Some(teardown_deadline());
         let receipt = f
             .store
             .export_with(
@@ -12845,16 +12872,17 @@ fn exported_a_record_that_doesnt_prove_the_lane_clean_leaves_the_rescue_missing(
     assert!(snapshot(&tree).is_empty());
     assert!(snapshot(&cold).is_empty());
 
-    // The frame doesn't freeze the rescue, so the reaper's next fire can
-    // supply the proof its first attempt lacked under the same operation.
+    // The reaper's next fire supplies the proof its first attempt lacked,
+    // under a fresh operation, because the refused one is spent.
     let slot = f.work_root().join("slot-0");
     let mut request = export_request(&slot, "lane-w1", 100_000);
     request.rescue = RescueRequirement::Required;
     request.empty_rescue = Some(proven_empty());
+    request.deadline = Some(teardown_deadline());
     let receipt = f
         .store
         .export_with(
-            &manual("export-0", coord(), 40),
+            &manual("export-0b", coord(), 40),
             &id("lane-0"),
             request,
             Some(InjectedCold::Local(&fake)),
@@ -12864,8 +12892,9 @@ fn exported_a_record_that_doesnt_prove_the_lane_clean_leaves_the_rescue_missing(
     assert_eq!(receipt.empty_rescue, Some(proven_empty()));
 
     // A bundle that actually arrives wins over the record. The reaper
-    // made these bytes with git bundle and git stash create; the channel
-    // only accepts them, reads them back by hash, and charges salvage.
+    // made these bytes with git bundle and git stash create and verified
+    // them; the channel judges the header, reads them back by hash, and
+    // charges salvage.
     f.dispatch_with("dirty", |facts| {
         facts.outputs = vec![
             declared("handoff", OutputKind::CoordinationText, "h.md"),
@@ -12875,14 +12904,12 @@ fn exported_a_record_that_doesnt_prove_the_lane_clean_leaves_the_rescue_missing(
     let slot = slot_with(
         &f,
         "slot-dirty",
-        &[
-            ("h.md", b"hi\n"),
-            ("rescue.bundle", b"unpushed and uncommitted"),
-        ],
+        &[("h.md", b"hi\n"), ("rescue.bundle", BUNDLE)],
     );
     let mut request = export_request(&slot, "lane-w1", 100_000);
     request.rescue = RescueRequirement::Required;
     request.empty_rescue = Some(proven_empty());
+    request.deadline = Some(teardown_deadline());
     let receipt = f
         .store
         .export_with(
@@ -12895,14 +12922,11 @@ fn exported_a_record_that_doesnt_prove_the_lane_clean_leaves_the_rescue_missing(
     assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
     assert!(receipt.empty_rescue.is_none());
     assert_eq!(receipt.exported.len(), 2);
-    assert_eq!(
-        cold_bytes(&cold, &receipt.exported[1]),
-        b"unpushed and uncommitted"
-    );
+    assert_eq!(cold_bytes(&cold, &receipt.exported[1]), BUNDLE);
 
     // The proof alone is some of the export rather than none of it, so a
-    // handoff an evidence bound refuses leaves a partial reading that
-    // won't send the reaper back for a bundle nobody can make.
+    // handoff an evidence bound refuses leaves a partial reading for
+    // that operation. The next attempt still reads the lane again.
     let f = Fixture::new();
     let (_tree, cold) = configure_outputs(&f, 2, 100_000, 10_000);
     let fake = HalfUploadCold {
@@ -12919,6 +12943,7 @@ fn exported_a_record_that_doesnt_prove_the_lane_clean_leaves_the_rescue_missing(
     let mut request = export_request(&slot, "lane-w1", 100_000);
     request.rescue = RescueRequirement::Required;
     request.empty_rescue = Some(proven_empty());
+    request.deadline = Some(teardown_deadline());
     let receipt = f
         .store
         .export_with(
@@ -12976,7 +13001,7 @@ fn exported_status_says_all_some_or_nothing_after_the_call_never_returns() {
         &[
             ("h.md", b"handoff\n"),
             ("e.bin", b"0123456789abcdef"),
-            ("rescue.bundle", b"unpushed and uncommitted"),
+            ("rescue.bundle", BUNDLE),
         ],
     );
     let mut request = export_request(&slot, "lane-w1", 100_000);
@@ -13028,7 +13053,7 @@ fn exported_status_says_all_some_or_nothing_after_the_call_never_returns() {
     let slot = slot_with(
         &f,
         "slot-b",
-        &[("h.md", b"done\n"), ("rescue.bundle", b"the bundle")],
+        &[("h.md", b"done\n"), ("rescue.bundle", BUNDLE)],
     );
     let mut request = export_request(&slot, "lane-w2", 100_000);
     request.rescue = RescueRequirement::Required;
@@ -13519,7 +13544,7 @@ fn exported_a_configured_bucket_without_a_client_refuses_by_name() {
         &[
             ("h.md", b"the handoff\n"),
             ("e.bin", b"evidence bytes"),
-            ("r.bundle", b"unpushed work"),
+            ("r.bundle", BUNDLE),
         ],
     );
     let mut request = export_request(&slot, "lane-w1", 100_000);
@@ -13762,9 +13787,9 @@ fn exported_only_a_coordinator_raises_a_lane_bound_and_history_keeps_it() {
         "outputs-lane-bound-not-a-raise",
     );
 
-    // The refused export now lands under its own operation, and the
+    // The refused export now lands under a fresh operation, and the
     // bound follows the owner to another assignment.
-    let receipt = export("export-a", "a", &slot_a, 40);
+    let receipt = export("export-a2", "a", &slot_a, 40);
     assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
     let slot_b = dispatch("b", b"12345678");
     let receipt = export("export-b", "b", &slot_b, 41);
@@ -13813,4 +13838,604 @@ fn exported_only_a_coordinator_raises_a_lane_bound_and_history_keeps_it() {
         "{:?}",
         conflict_names(&f)
     );
+}
+
+/// The teardown timeline the clean-lane fixtures sit inside: teardown
+/// started at 0, the lane quiesced at 25 and the reaper captured its
+/// proof at 28, and the export window closes at 1,500.
+fn teardown_deadline() -> ExportDeadline {
+    ExportDeadline {
+        t0: at(0),
+        quiesce_seconds: 300,
+        export_seconds: 1_200,
+    }
+}
+
+#[test]
+fn exported_a_spent_operation_doesnt_answer_for_destinations_that_vanished() {
+    // The cold review's P1. The same-operation retry used to push each
+    // journaled item straight into the receipt after checking only that
+    // the fold still carried it, so it printed exported over zero bytes
+    // while a status reading of the same operation said refused.
+    let f = Fixture::new();
+    let (tree, cold) = configure_outputs(&f, 10_000, 100_000, 10_000);
+    f.dispatch_with("a", |facts| {
+        facts.outputs = vec![
+            declared("handoff", OutputKind::CoordinationText, "handoff.md"),
+            declared("evidence", OutputKind::LargeEvidence, "evidence.bin"),
+        ];
+    });
+    let slot = slot_with(
+        &f,
+        "slot-a",
+        &[
+            ("handoff.md", b"the handoff\n"),
+            ("evidence.bin", b"evidence bytes"),
+        ],
+    );
+    let receipt = f
+        .store
+        .export_outputs(
+            &manual("export-1", coord(), 30),
+            &id("a"),
+            export_request(&slot, "lane-w1", 100_000),
+        )
+        .unwrap();
+    assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
+
+    // Both destinations vanish without a prune recording either one.
+    fs::remove_dir_all(&tree).unwrap();
+    fs::remove_dir_all(&cold).unwrap();
+    let reading = f.store.export_status(&op("export-1")).unwrap();
+    assert_eq!(reading.status, ExportStatus::Refused, "{reading:?}");
+    assert!(!reading.teardown_allowed);
+    assert_eq!(
+        remaining_names(&reading),
+        ["output-not-held", "output-not-held"]
+    );
+
+    // The operation is spent, so its id can't answer again from the
+    // journal. The receipt and the status reading have to tell one story.
+    let retry = f
+        .store
+        .export_outputs(
+            &manual("export-1", coord(), 40),
+            &id("a"),
+            export_request(&slot, "lane-w1", 100_000),
+        )
+        .unwrap();
+    assert_eq!(retry.status, ExportStatus::Refused, "{retry:?}");
+    assert!(!retry.teardown_allowed);
+    assert!(retry.exported.is_empty());
+    assert_eq!(refusal_names(&retry), ["export-operation-spent"]);
+    assert!(
+        retry.refused[0].detail.contains("fresh operation"),
+        "{}",
+        retry.refused[0].detail
+    );
+
+    // A fresh attempt re-reads each destination, finds nothing there,
+    // and lands the slot's bytes again before it says exported.
+    let fresh = f
+        .store
+        .export_outputs(
+            &manual("export-2", coord(), 50),
+            &id("a"),
+            export_request(&slot, "lane-w1", 100_000),
+        )
+        .unwrap();
+    assert_eq!(fresh.status, ExportStatus::Exported, "{fresh:?}");
+    assert_eq!(tree_bytes(&tree, &fresh.exported[0]), b"the handoff\n");
+    assert_eq!(cold_bytes(&cold, &fresh.exported[1]), b"evidence bytes");
+    assert_eq!(f.store.show(&id("a")).unwrap().exported_outputs.len(), 2);
+
+    // Destinations and slot both gone is a refusal on the live call,
+    // never an exported answer borrowed from an earlier operation.
+    fs::remove_dir_all(&tree).unwrap();
+    fs::remove_dir_all(&cold).unwrap();
+    fs::remove_dir_all(&slot).unwrap();
+    let gone = f
+        .store
+        .export_outputs(
+            &manual("export-3", coord(), 60),
+            &id("a"),
+            export_request(&slot, "lane-w1", 100_000),
+        )
+        .unwrap();
+    assert_eq!(gone.status, ExportStatus::Refused, "{gone:?}");
+    assert!(!gone.teardown_allowed);
+    assert!(gone.exported.is_empty());
+}
+
+#[test]
+fn exported_work_a_lane_does_after_a_partial_isnt_settled_by_the_old_proof() {
+    // The cold review's P2. A partial refusal is exactly the answer that
+    // keeps the slot until the lane produces what's missing, so the lane
+    // runs on. The retry used to skip a declared bundle without looking
+    // whenever a proof stood, and it never even judged the retry's own
+    // proof, which let new unpushed work die behind an exported answer.
+    let f = Fixture::new();
+    let (_tree, cold) = configure_outputs(&f, 10_000, 100_000, 10_000);
+    let clean_attempt = |name: &str, operation: &str| {
+        f.dispatch_with(name, |facts| {
+            facts.outputs = vec![
+                declared("handoff", OutputKind::CoordinationText, "handoff.md"),
+                declared("rescue", OutputKind::RescueBundle, "rescue.bundle"),
+            ];
+        });
+        let slot = f.work_root().join(format!("slot-{name}"));
+        fs::create_dir_all(&slot).unwrap();
+        let mut request = export_request(&slot, "lane-w1", 100_000);
+        request.rescue = RescueRequirement::Required;
+        request.empty_rescue = Some(proven_empty());
+        request.deadline = Some(teardown_deadline());
+        let receipt = f
+            .store
+            .export_outputs(&manual(operation, coord(), 30), &id(name), request)
+            .unwrap();
+        assert_eq!(receipt.status, ExportStatus::Partial, "{receipt:?}");
+        assert_eq!(refusal_names(&receipt), ["output-missing"]);
+        assert_eq!(receipt.empty_rescue, Some(proven_empty()));
+        slot
+    };
+
+    // The lane writes its handoff and produces a bundle of new work.
+    let slot = clean_attempt("a", "export-a1");
+    fs::write(slot.join("handoff.md"), b"handoff v2\n").unwrap();
+    fs::write(
+        slot.join("rescue.bundle"),
+        b"# v3 git bundle\nnew unpushed work",
+    )
+    .unwrap();
+    let mut request = export_request(&slot, "lane-w1", 100_000);
+    request.rescue = RescueRequirement::Required;
+    let retry = f
+        .store
+        .export_outputs(&manual("export-a1", coord(), 40), &id("a"), request.clone())
+        .unwrap();
+    assert_eq!(retry.status, ExportStatus::Refused, "{retry:?}");
+    assert!(!retry.teardown_allowed);
+    assert_eq!(refusal_names(&retry), ["export-operation-spent"]);
+    // The fresh attempt carries no proof over, so it collects the bundle
+    // that's actually standing in the slot.
+    let fresh = f
+        .store
+        .export_outputs(&manual("export-a2", coord(), 50), &id("a"), request)
+        .unwrap();
+    assert_eq!(fresh.status, ExportStatus::Exported, "{fresh:?}");
+    assert!(fresh.empty_rescue.is_none());
+    assert_eq!(fresh.exported.len(), 2);
+    assert_eq!(
+        cold_bytes(&cold, &fresh.exported[1]),
+        b"# v3 git bundle\nnew unpushed work"
+    );
+
+    // Same start, and this time the reaper's new proof is dirty. Neither
+    // the spent operation nor a fresh one may settle the rescue on the
+    // clean reading from before the lane ran on.
+    let slot = clean_attempt("b", "export-b1");
+    fs::write(slot.join("handoff.md"), b"handoff v2\n").unwrap();
+    let mut request = export_request(&slot, "lane-w1", 100_000);
+    request.rescue = RescueRequirement::Required;
+    request.empty_rescue = Some(EmptyRescue {
+        porcelain_status: " M src/lib.rs\n".into(),
+        ..proven_empty()
+    });
+    request.deadline = Some(teardown_deadline());
+    let retry = f
+        .store
+        .export_outputs(&manual("export-b1", coord(), 40), &id("b"), request.clone())
+        .unwrap();
+    assert_eq!(retry.status, ExportStatus::Refused, "{retry:?}");
+    assert_eq!(refusal_names(&retry), ["export-operation-spent"]);
+    let fresh = f
+        .store
+        .export_outputs(&manual("export-b2", coord(), 50), &id("b"), request)
+        .unwrap();
+    assert_eq!(fresh.status, ExportStatus::Refused, "{fresh:?}");
+    assert!(!fresh.teardown_allowed);
+    assert!(fresh.empty_rescue.is_none());
+    assert!(
+        refusal_names(&fresh)
+            .iter()
+            .all(|name| *name == "rescue-missing"),
+        "{fresh:?}"
+    );
+}
+
+#[test]
+fn exported_a_rewritten_handoff_lands_as_what_the_slot_holds_now() {
+    // The cold review's P2b. Journaled items came back as they were
+    // first exported and the source wasn't re-read, so a handoff the
+    // lane rewrote after a partial attempt died with the slot while the
+    // receipt reported the old text as exported.
+    let f = Fixture::new();
+    let (tree, _cold) = configure_outputs(&f, 10_000, 100_000, 10_000);
+    f.dispatch_with("a", |facts| {
+        facts.outputs = vec![
+            declared("handoff", OutputKind::CoordinationText, "handoff.md"),
+            declared("evidence", OutputKind::LargeEvidence, "evidence.bin"),
+        ];
+    });
+    let slot = slot_with(&f, "slot-a", &[("handoff.md", b"handoff v1\n")]);
+    let receipt = f
+        .store
+        .export_outputs(
+            &manual("export-1", coord(), 30),
+            &id("a"),
+            export_request(&slot, "lane-w1", 100_000),
+        )
+        .unwrap();
+    assert_eq!(receipt.status, ExportStatus::Partial, "{receipt:?}");
+    assert_eq!(tree_bytes(&tree, &receipt.exported[0]), b"handoff v1\n");
+
+    fs::write(slot.join("handoff.md"), b"handoff v2\n").unwrap();
+    fs::write(slot.join("evidence.bin"), b"evidence bytes").unwrap();
+    let retry = f
+        .store
+        .export_outputs(
+            &manual("export-1", coord(), 40),
+            &id("a"),
+            export_request(&slot, "lane-w1", 100_000),
+        )
+        .unwrap();
+    assert_eq!(retry.status, ExportStatus::Refused, "{retry:?}");
+    assert_eq!(refusal_names(&retry), ["export-operation-spent"]);
+    // The fresh attempt reads the source again, so the rewritten
+    // handoff lands under its new hash beside the version a review may
+    // still cite rather than over it.
+    let fresh = f
+        .store
+        .export_outputs(
+            &manual("export-2", coord(), 50),
+            &id("a"),
+            export_request(&slot, "lane-w1", 100_000),
+        )
+        .unwrap();
+    assert_eq!(fresh.status, ExportStatus::Exported, "{fresh:?}");
+    assert_eq!(fresh.exported[0].sha256, sha256_hex(b"handoff v2\n"));
+    assert_eq!(tree_bytes(&tree, &fresh.exported[0]), b"handoff v2\n");
+    let reading = f.store.export_status(&op("export-2")).unwrap();
+    assert_eq!(reading.status, ExportStatus::Exported, "{reading:?}");
+    assert_eq!(reading.exported[0].sha256, sha256_hex(b"handoff v2\n"));
+}
+
+#[test]
+fn exported_the_same_bytes_dont_answer_under_an_expiry_nobody_granted() {
+    // The cold review's P3. Re-exporting the same bytes under a new
+    // operation returned the first export's record with its expiry, so
+    // a request at 150 that asked to keep the bytes until 100,000
+    // answered exported with both objects already expired at 100.
+    let f = Fixture::new();
+    let (tree, cold) = configure_outputs(&f, 10_000, 100_000, 10_000);
+    f.dispatch_with("a", |facts| {
+        facts.outputs = vec![
+            declared("handoff", OutputKind::CoordinationText, "handoff.md"),
+            declared("evidence", OutputKind::LargeEvidence, "evidence.bin"),
+        ];
+    });
+    let slot = slot_with(
+        &f,
+        "slot-a",
+        &[
+            ("handoff.md", b"the handoff\n"),
+            ("evidence.bin", b"evidence bytes"),
+        ],
+    );
+    let receipt = f
+        .store
+        .export_outputs(
+            &manual("export-1", coord(), 30),
+            &id("a"),
+            export_request(&slot, "lane-w1", 100),
+        )
+        .unwrap();
+    assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
+
+    let again = f
+        .store
+        .export_outputs(
+            &manual("export-2", coord(), 150),
+            &id("a"),
+            export_request(&slot, "lane-w1", 100_000),
+        )
+        .unwrap();
+    assert_eq!(again.status, ExportStatus::Refused, "{again:?}");
+    assert!(!again.teardown_allowed);
+    assert!(
+        again.exported.is_empty(),
+        "nothing expired counts: {again:?}"
+    );
+    assert_eq!(
+        refusal_names(&again),
+        [
+            "output-expiry-shorter-than-requested",
+            "output-expiry-shorter-than-requested"
+        ]
+    );
+    // The refused operation doesn't borrow the objects for its status
+    // reading either.
+    let reading = f.store.export_status(&op("export-2")).unwrap();
+    assert_eq!(reading.status, ExportStatus::Refused, "{reading:?}");
+    assert!(!reading.teardown_allowed);
+
+    // Shorter than asked is the refusal, not merely already expired: a
+    // record that runs to 1,000 can't answer a request for 2,000.
+    f.dispatch_with("b", |facts| {
+        facts.outputs = vec![declared("handoff", OutputKind::CoordinationText, "h.md")];
+    });
+    let slot_b = slot_with(&f, "slot-b", &[("h.md", b"hi\n")]);
+    f.store
+        .export_outputs(
+            &manual("export-b1", coord(), 30),
+            &id("b"),
+            export_request(&slot_b, "lane-w2", 1_000),
+        )
+        .unwrap();
+    let again = f
+        .store
+        .export_outputs(
+            &manual("export-b2", coord(), 40),
+            &id("b"),
+            export_request(&slot_b, "lane-w2", 2_000),
+        )
+        .unwrap();
+    assert_eq!(again.status, ExportStatus::Refused, "{again:?}");
+    assert_eq!(
+        refusal_names(&again),
+        ["output-expiry-shorter-than-requested"]
+    );
+    // Asking for what the record already grants still deduplicates.
+    let same = f
+        .store
+        .export_outputs(
+            &manual("export-b3", coord(), 50),
+            &id("b"),
+            export_request(&slot_b, "lane-w2", 1_000),
+        )
+        .unwrap();
+    assert_eq!(same.status, ExportStatus::Exported, "{same:?}");
+    assert_eq!(same.exported[0].expires_at, at(1_000));
+
+    // The slot stayed, which is what makes a longer window reachable at
+    // all: a prune proves the expired bytes gone, and a fresh attempt
+    // lands the slot's copy under the expiry it asks for.
+    let prune = f
+        .store
+        .prune_outputs(&manual("prune-1", coord(), 151))
+        .unwrap();
+    assert_eq!(prune.pruned.len(), 2, "{prune:?}");
+    let fresh = f
+        .store
+        .export_outputs(
+            &manual("export-3", coord(), 160),
+            &id("a"),
+            export_request(&slot, "lane-w1", 100_000),
+        )
+        .unwrap();
+    assert_eq!(fresh.status, ExportStatus::Exported, "{fresh:?}");
+    assert!(
+        fresh
+            .exported
+            .iter()
+            .all(|output| output.expires_at == at(100_000)),
+        "{fresh:?}"
+    );
+    assert_eq!(tree_bytes(&tree, &fresh.exported[0]), b"the handoff\n");
+    assert_eq!(cold_bytes(&cold, &fresh.exported[1]), b"evidence bytes");
+    // Both records stand in the fold now, and the pruned one doesn't
+    // answer for the attempt that landed the bytes again.
+    let reading = f.store.export_status(&op("export-3")).unwrap();
+    assert_eq!(reading.status, ExportStatus::Exported, "{reading:?}");
+    assert!(reading.teardown_allowed);
+}
+
+#[test]
+fn exported_an_empty_or_garbage_file_isnt_a_present_rescue() {
+    // The cold review's P4. Nothing checked a rescue bundle on its
+    // face, so a zero-byte file left by a `git bundle create` nobody
+    // checked, and a file of plain words, both answered exported with
+    // teardown allowed.
+    let f = Fixture::new();
+    let (_tree, cold) = configure_outputs(&f, 10_000, 100_000, 10_000);
+    let attempt = |name: &str, bundle: &[u8], proof: bool| {
+        f.dispatch_with(name, |facts| {
+            facts.outputs = vec![
+                declared("handoff", OutputKind::CoordinationText, "handoff.md"),
+                declared("rescue", OutputKind::RescueBundle, "rescue.bundle"),
+            ];
+        });
+        let slot = slot_with(
+            &f,
+            &format!("slot-{name}"),
+            &[("handoff.md", b"hi\n"), ("rescue.bundle", bundle)],
+        );
+        let mut request = export_request(&slot, "lane-w1", 100_000);
+        request.rescue = RescueRequirement::Required;
+        if proof {
+            request.empty_rescue = Some(proven_empty());
+            request.deadline = Some(teardown_deadline());
+        }
+        f.store
+            .export_outputs(
+                &manual(&format!("export-{name}"), coord(), 30),
+                &id(name),
+                request,
+            )
+            .unwrap()
+    };
+    for (name, bundle, proof) in [
+        ("empty", b"".as_slice(), false),
+        ("garbage", b"not a git bundle at all".as_slice(), false),
+        // A file claiming to carry the work doesn't get waved through by
+        // a clean proof beside it. The two readings contradict each
+        // other, and the channel can't pick the convenient one.
+        ("garbage-proof", b"not a git bundle at all".as_slice(), true),
+        ("v4", b"# v4 git bundle\nwork".as_slice(), false),
+        ("headless", b"# v3 git bundle work".as_slice(), false),
+    ] {
+        let receipt = attempt(name, bundle, proof);
+        assert_eq!(receipt.status, ExportStatus::Refused, "{name}: {receipt:?}");
+        assert!(!receipt.teardown_allowed, "{name}");
+        assert!(receipt.exported.is_empty(), "{name}: {receipt:?}");
+        assert!(
+            refusal_names(&receipt).contains(&"rescue-bundle-malformed"),
+            "{name}: {receipt:?}"
+        );
+        assert!(receipt.empty_rescue.is_none(), "{name}");
+    }
+    assert!(snapshot(&cold).is_empty(), "no malformed bytes travelled");
+
+    // Both spellings git writes stand, and the bytes read back whole.
+    // What the header can't say is whether the rest is truncated, which
+    // is why the hook has the reaper run `git bundle verify` first.
+    for (name, bundle) in [
+        ("v2", b"# v2 git bundle\nunpushed work".as_slice()),
+        ("v3", b"# v3 git bundle\nunpushed work".as_slice()),
+    ] {
+        let receipt = attempt(name, bundle, false);
+        assert_eq!(
+            receipt.status,
+            ExportStatus::Exported,
+            "{name}: {receipt:?}"
+        );
+        assert_eq!(cold_bytes(&cold, &receipt.exported[1]), bundle);
+    }
+}
+
+#[test]
+fn exported_a_clean_head_alone_doesnt_prove_the_rescue_empty() {
+    // The cold review's P6 and P7. Without a deadline there was no
+    // freshness bound at all, `HEAD` settled the rescue by comparing the
+    // branch with itself, and the record said nothing about another
+    // branch's unpushed commits or a stash.
+    let f = Fixture::new();
+    configure_outputs(&f, 10_000, 100_000, 10_000);
+    // Proofs ride as JSON here the way the reaper sends them, so a
+    // missing typed field is a case this test can actually spell.
+    let proof = |change: &dyn Fn(&mut serde_json::Value)| -> EmptyRescue {
+        let mut value = serde_json::to_value(proven_empty()).unwrap();
+        value["unpushed_refs"] = serde_json::json!(0);
+        value["stash_entries"] = serde_json::json!(0);
+        change(&mut value);
+        serde_json::from_value(value).unwrap()
+    };
+    let attempt = |name: &str, proof: EmptyRescue, deadline: Option<ExportDeadline>, when: i64| {
+        f.dispatch_with(name, |facts| {
+            facts.outputs = vec![
+                declared("handoff", OutputKind::CoordinationText, "handoff.md"),
+                declared("rescue", OutputKind::RescueBundle, "rescue.bundle"),
+            ];
+        });
+        let slot = slot_with(&f, &format!("slot-{name}"), &[("handoff.md", b"hi\n")]);
+        let mut request = export_request(&slot, "lane-w1", 1_000_000);
+        request.rescue = RescueRequirement::Required;
+        request.empty_rescue = Some(proof);
+        request.deadline = deadline;
+        f.store
+            .export_outputs(
+                &manual(&format!("export-{name}"), coord(), when),
+                &id(name),
+                request,
+            )
+            .unwrap()
+    };
+    let some = Some(teardown_deadline());
+    let unproven = [
+        // Captured at 28, exported three days later, no timeline at all.
+        ("no-deadline", proof(&|_| {}), None, 259_228, "deadline"),
+        // A timeline doesn't help once the attempt is past its end,
+        // because the lane the proof read has had days to run on.
+        ("late", proof(&|_| {}), some, 259_228, "deadline"),
+        (
+            "head-upstream",
+            proof(&|v| v["upstream"] = serde_json::json!("HEAD")),
+            some,
+            30,
+            "<remote>/<branch>",
+        ),
+        (
+            "bare-branch",
+            proof(&|v| v["upstream"] = serde_json::json!("main")),
+            some,
+            30,
+            "<remote>/<branch>",
+        ),
+        (
+            "local-remote",
+            proof(&|v| v["upstream"] = serde_json::json!("./main")),
+            some,
+            30,
+            "<remote>/<branch>",
+        ),
+        (
+            "other-branch",
+            proof(&|v| v["unpushed_refs"] = serde_json::json!(1)),
+            some,
+            30,
+            "unpushed",
+        ),
+        (
+            "stash",
+            proof(&|v| v["stash_entries"] = serde_json::json!(2)),
+            some,
+            30,
+            "stash",
+        ),
+        (
+            "no-refs-field",
+            proof(&|v| {
+                v.as_object_mut().unwrap().remove("unpushed_refs");
+            }),
+            some,
+            30,
+            "unpushed_refs",
+        ),
+        (
+            "no-stash-field",
+            proof(&|v| {
+                v.as_object_mut().unwrap().remove("stash_entries");
+            }),
+            some,
+            30,
+            "stash_entries",
+        ),
+    ];
+    for (name, proof, deadline, when, why) in unproven {
+        let receipt = attempt(name, proof, deadline, when);
+        assert_eq!(receipt.status, ExportStatus::Refused, "{name}: {receipt:?}");
+        assert!(!receipt.teardown_allowed, "{name}");
+        assert!(receipt.empty_rescue.is_none(), "{name}");
+        assert!(
+            refusal_names(&receipt)
+                .iter()
+                .all(|problem| *problem == "rescue-missing"),
+            "{name}: {receipt:?}"
+        );
+        assert!(
+            receipt
+                .refused
+                .iter()
+                .any(|problem| problem.detail.contains(why)),
+            "{name} should name {why:?}: {receipt:?}"
+        );
+        assert!(
+            f.store.show(&id(name)).unwrap().export_operations[0]
+                .empty_rescue
+                .is_none(),
+            "{name}: the journal settled nothing"
+        );
+    }
+
+    // A remote branch with slashes of its own is still one upstream, and
+    // a complete proof inside its timeline settles the rescue.
+    let receipt = attempt(
+        "clean",
+        proof(&|v| v["upstream"] = serde_json::json!("origin/team/main")),
+        some,
+        30,
+    );
+    assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
+    assert!(receipt.teardown_allowed);
+    assert!(receipt.empty_rescue.is_some());
 }

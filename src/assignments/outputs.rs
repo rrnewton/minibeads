@@ -22,20 +22,22 @@
 //! The receipt is the hook contract a teardown or remote adapter reads:
 //! exported, refused, or partial, with `teardown_allowed` true only for the
 //! first. This slice deletes no slot and integrates with no teardown. A
-//! partial export records the items that read back, names the rest, and a
-//! retry under the same operation id attempts only what's missing, so a
-//! half-upload neither lands twice nor authorizes pruning anything. There's
-//! no lost answer either, because a synchronous call on a vanished node
+//! partial export records the items that read back and names the rest,
+//! and there the operation ends: an export id covers one attempt only,
+//! because a slot, its destinations, and a lane that a refusal kept
+//! alive can all change before the next call, and a retry answered from
+//! the journal would report the old reading as the present one. The next
+//! attempt therefore takes a fresh id, re-reads every source and every
+//! destination it might deduplicate, and sends a fresh bundle or proof;
+//! content addressing is what stops the bytes landing twice. There's no
+//! lost answer either, because a synchronous call on a vanished node
 //! returns nothing at all: the channel records the frame of each operation
 //! before it collects a byte, and [`AssignmentStore::export_status`]
 //! answers later with what it actually holds under that operation, all of
 //! it, some, or nothing, which is what a coordinator records once the
 //! platform reports a reservation gone. The hook's deadline belongs to
-//! one attempt rather than to the operation, so it rides in that
-//! attempt's request and receipt and nowhere in the journal: a retry
-//! after a node vanishes comes back under a fresh timeline, and an
-//! operation that had kept the first attempt's deadline would refuse
-//! it for arriving late to a teardown that's already over.
+//! one attempt too, so it rides in that attempt's request and receipt
+//! and nowhere in the journal.
 
 use super::store::{absolute_path, fp, resolved_path, Authority};
 use super::*;
@@ -76,10 +78,13 @@ pub enum OutputKind {
     /// another scratch and rescue refused for evidence's sake loses work.
     /// The reaper makes it on its side, after quiesce, with `git bundle`
     /// for the commits not on the upstream and a commit object from
-    /// `git stash create` for uncommitted tracked changes. This channel
-    /// doesn't run git: it accepts the bytes that arrive at the declared
-    /// path, verifies them by hash on the read-back, and charges them to
-    /// the salvage quota.
+    /// `git stash create` for uncommitted tracked changes, and it runs
+    /// `git bundle verify` before the export call. This channel doesn't
+    /// run git, so it can't prove the bundle isn't truncated, but it
+    /// refuses on its face any file that isn't a v2 or v3 git bundle,
+    /// since an empty file from a failed create mustn't count as a
+    /// present rescue. The read-back verifies the bytes by hash, and
+    /// the salvage quota charges them.
     RescueBundle,
 }
 
@@ -452,14 +457,15 @@ impl RescueRequirement {
 ///
 /// A clean lane with nothing unpushed has no bundle to make, so required
 /// means present or proven empty, and this small record is the second
-/// half: HEAD, how it compares with the upstream, and the porcelain
-/// status captured after quiesce. The channel doesn't run git, so it
-/// can't remake the comparison; what it verifies is that the record
-/// proves what it claims on its face. HEAD has to be the commit the
-/// export names, it can't be ahead of the upstream, the porcelain status
-/// has to be clean, and the capture can't predate the quiesce. Being
-/// behind is fine, since the upstream may have moved while the lane sat
-/// frozen. The record isn't charged to any quota, because the journal
+/// half: HEAD, how it compares with a named remote branch, the porcelain
+/// status captured after quiesce, and typed counts saying no other local
+/// ref and no stash entry carries work either. The channel doesn't run
+/// git, so it can't remake the comparison; what it verifies is that the
+/// record proves what it claims on its face, inside the one teardown
+/// timeline the attempt carries. A clean HEAD alone was never that proof,
+/// because a second branch or a stash dies with the slot just as quietly.
+/// Being behind is fine, since the upstream may have moved while the lane
+/// sat frozen. The record isn't charged to any quota, because the journal
 /// holds it rather than the cold store.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EmptyRescue {
@@ -472,6 +478,18 @@ pub struct EmptyRescue {
     /// `git status --porcelain` as the reaper read it. Clean is empty,
     /// which is the only spelling the channel accepts as proof.
     pub porcelain_status: String,
+    /// Local refs carrying commits the upstream doesn't have, HEAD's own
+    /// branch included. The reaper has to send it, and only zero settles
+    /// anything; the option exists solely so a proof written before the
+    /// field still reads out of the journal, where the fold then refuses
+    /// to settle a rescue on it rather than guessing the count was zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpushed_refs: Option<u64>,
+    /// Entries in the checkout's stash, under the same rule as
+    /// `unpushed_refs`: the reaper sends the count, and zero is the only
+    /// value that proves there's nothing to bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stash_entries: Option<u64>,
     pub quiesced_at: Timestamp,
     pub captured_at: Timestamp,
     #[serde(flatten)]
@@ -479,17 +497,14 @@ pub struct EmptyRescue {
 }
 
 impl EmptyRescue {
-    /// Why this record doesn't prove the rescue empty, if it doesn't.
+    /// Why this record doesn't prove the rescue empty on its face, if it
+    /// doesn't. The journal can repeat this check when it folds a proof,
+    /// because every fact it judges travels in the record or the frame.
     /// The detail rides inside a `rescue-missing` refusal rather than
     /// standing as a name of its own, because a dirty or stale record
     /// leaves the export exactly where no record at all would: with
     /// neither a bundle nor a proof.
-    pub(crate) fn problem(
-        &self,
-        commit: &CommitRef,
-        deadline: Option<ExportDeadline>,
-        at: Timestamp,
-    ) -> Option<String> {
+    pub(crate) fn problem(&self, commit: &CommitRef, at: Timestamp) -> Option<String> {
         if &self.head != commit {
             return Some(format!(
                 "the empty rescue names HEAD {} and the export names commit {}, so the proof describes another checkout reading than the one being torn down",
@@ -499,6 +514,26 @@ impl EmptyRescue {
         if check_portable_ref("empty rescue upstream", self.upstream.as_str()).is_err() {
             return Some(format!(
                 "the empty rescue names its upstream as {}, which carries a local path another checkout can't read",
+                self.upstream
+            ));
+        }
+        // `<remote>/<branch>`, with a branch free to carry slashes of its
+        // own. `HEAD` and a bare `main` used to settle the rescue with
+        // ahead: 0, which only compares the branch with itself, and `.`
+        // as the remote is the same comparison spelled through git.
+        let parts: Vec<&str> = self.upstream.as_str().split('/').collect();
+        if parts.len() < 2
+            || parts[0] == "HEAD"
+            || parts.iter().any(|part| {
+                part.is_empty()
+                    || matches!(*part, "." | "..")
+                    || part
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+            })
+        {
+            return Some(format!(
+                "the empty rescue names its upstream as {}, and an upstream has to be <remote>/<branch> (for example origin/main), because HEAD or a bare local branch compares the checkout with itself and ahead: 0 then proves nothing",
                 self.upstream
             ));
         }
@@ -513,19 +548,40 @@ impl EmptyRescue {
                 "the empty rescue carries a porcelain status that isn't clean, so uncommitted or untracked work stood in the checkout when the reaper read it".into(),
             );
         }
+        match self.unpushed_refs {
+            Some(0) => {}
+            Some(refs) => {
+                return Some(format!(
+                    "the empty rescue counts {refs} local ref(s) with commits {} doesn't have, and unpushed work on a branch other than HEAD is still work a bundle should have carried",
+                    self.upstream
+                ))
+            }
+            None => {
+                return Some(
+                    "the empty rescue carries no unpushed_refs count, so it says nothing about local branches other than HEAD; the reaper has to send unpushed_refs: 0 before a clean HEAD can prove the checkout empty"
+                        .into(),
+                )
+            }
+        }
+        match self.stash_entries {
+            Some(0) => {}
+            Some(entries) => {
+                return Some(format!(
+                    "the empty rescue counts {entries} stash entr(ies) in the checkout, and a stash dies with the slot unless the bundle carries it"
+                ))
+            }
+            None => {
+                return Some(
+                    "the empty rescue carries no stash_entries count, so a clean tree is all it proves; the reaper has to send stash_entries: 0 beside it"
+                        .into(),
+                )
+            }
+        }
         if self.captured_at < self.quiesced_at {
             return Some(format!(
                 "the empty rescue was captured at {}, before the quiesce it claims at {}, and a reading taken while the lane could still write proves nothing about what it left",
                 self.captured_at, self.quiesced_at
             ));
-        }
-        if let Some(deadline) = deadline {
-            if self.quiesced_at < deadline.t0 {
-                return Some(format!(
-                    "the empty rescue quiesced at {}, before this teardown started at {}, so it belongs to an earlier reading of the lane",
-                    self.quiesced_at, deadline.t0
-                ));
-            }
         }
         if self.captured_at > at {
             return Some(format!(
@@ -534,6 +590,48 @@ impl EmptyRescue {
             ));
         }
         None
+    }
+
+    /// The door's whole judgement: the record's face, plus the teardown
+    /// timeline only this attempt knows. A proof needs that deadline,
+    /// because without one there's no freshness bound at all and a
+    /// reading from three days ago settles today's export. The quiesce
+    /// can't predate teardown, and the attempt itself can't arrive after
+    /// the export window closes, since the lane the proof read has had
+    /// the whole gap to run on. The deadline stays out of the journal, so
+    /// the fold can't repeat this half; it repeats the face check above,
+    /// which is the limit a hand-written proof carries.
+    pub(crate) fn problem_for_attempt(
+        &self,
+        commit: &CommitRef,
+        deadline: Option<ExportDeadline>,
+        at: Timestamp,
+    ) -> Option<String> {
+        if let Some(problem) = self.problem(commit, at) {
+            return Some(problem);
+        }
+        let Some(deadline) = deadline else {
+            return Some(format!(
+                "the empty rescue arrived without this attempt's deadline (--t0 with its quiesce and export budgets), so nothing bounds how old a reading captured at {} may be at an export at {at}",
+                self.captured_at
+            ));
+        };
+        if self.quiesced_at < deadline.t0 {
+            return Some(format!(
+                "the empty rescue quiesced at {}, before this teardown started at {}, so it belongs to an earlier reading of the lane",
+                self.quiesced_at, deadline.t0
+            ));
+        }
+        match deadline.at() {
+            Some(closes) if at > closes => Some(format!(
+                "this export at {at} is past the deadline {closes} its own timeline names, so an empty rescue captured at {} inside that teardown can't prove what the lane holds now; quiesce it again and send a fresh proof under a fresh operation",
+                self.captured_at
+            )),
+            Some(_) => None,
+            None => Some(
+                "the empty rescue's deadline falls outside the calendar this mb can record, so the proof has no timeline anyone can judge it inside".into(),
+            ),
+        }
     }
 }
 
@@ -544,13 +642,13 @@ impl EmptyRescue {
 /// owns the timer, and this type is what keeps both sides computing one
 /// instant.
 ///
-/// It isn't part of the operation. The operation id is stable per
-/// incarnation, while every attempt gets its own timeline, so the
-/// deadline rides in the request and the receipt for the attempt that
-/// carried it and stays out of the stored frame, the fingerprints that
-/// spend the id, and a later status reading, which isn't an attempt at
-/// all. A retry after a vanished node therefore can't inherit a dead
-/// deadline, and a later one doesn't read as a different request.
+/// It isn't stored with the operation. Every attempt gets its own id and
+/// its own timeline, so the deadline rides in the request and the receipt
+/// for the attempt that carried it and stays out of the stored frame, the
+/// fingerprints that spend the id, and a later status reading, which isn't
+/// an attempt at all. An empty rescue is the one place the door needs it:
+/// a proof without a timeline has no freshness bound, so the reaper
+/// always sends the deadline beside one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportDeadline {
     pub t0: Timestamp,
@@ -590,13 +688,14 @@ pub struct ExportRequest {
 ///
 /// The slot root isn't here. It's a path on one machine, and assignment
 /// records travel between checkouts, so it rides only in the operation's
-/// fingerprint, where it keeps a retry honest without being stored. The
-/// declared outputs aren't copied either, although the fingerprint
-/// carries them too: a status reading judges the operation against the
-/// assignment's own declarations, so a hand-written frame can't shrink
-/// the list it's measured against. The deadline isn't here in either
-/// place, because it belongs to an attempt and the operation outlives
-/// every attempt of it. Neither is a destination, which the store's
+/// fingerprint, where it tells a reused id apart from a different request
+/// without being stored. The declared outputs aren't copied either,
+/// although the fingerprint carries them too: a status reading judges
+/// the operation against the assignment's own declarations, so a
+/// hand-written frame can't shrink the list it's measured against. The
+/// deadline isn't here in either place, because the reading that comes
+/// later isn't an attempt and shouldn't inherit one's timeline. Neither
+/// is a destination, which the store's
 /// configuration decides when an object lands rather than the request
 /// naming one.
 ///
@@ -607,8 +706,8 @@ pub struct ExportRequest {
 /// re-serialized event, unknown fields and all. Nothing acts on it
 /// again: [`ExportOperation::same_request`] doesn't let it tell two
 /// frames of one operation apart, a status reading doesn't report it,
-/// and a retry recognizes the old fingerprint spelling that bound it
-/// without having to arrive under it.
+/// and a reused id still recognizes the old fingerprint spelling that
+/// bound it, so it refuses as spent rather than as a new request.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExportOperation {
     pub operation_id: OpId,
@@ -641,9 +740,8 @@ impl ExportOperation {
     }
 
     /// The deadline an old frame stored, as the JSON its fingerprints
-    /// bound, or null where there wasn't one. A retry reads it only to
-    /// recognize those fingerprints; the attempt's own deadline never
-    /// has to match it.
+    /// bound, or null where there wasn't one. A reused id reads it only
+    /// to recognize those fingerprints; nothing has to arrive under it.
     fn legacy_deadline(&self) -> Value {
         self.extra.get("deadline").cloned().unwrap_or(Value::Null)
     }
@@ -1216,9 +1314,9 @@ impl AssignmentStore {
 }
 
 /// The operation one output of a larger operation admits under. It derives
-/// from the caller's operation and the output's identity alone, so a retry
-/// of a partial export finds the items that already landed and attempts
-/// only the rest.
+/// from the caller's operation and the output's identity alone, so one
+/// attempt can't admit an output twice and a prune's retry answers for
+/// the whole prune.
 fn derived_mutation(m: &Mutation, what: &str, parts: &[&str]) -> Mutation {
     let mut seed = format!("mb-assignment-{what}/1\0{}", m.op_id.as_str());
     for part in parts {
@@ -1423,6 +1521,25 @@ fn prepare(
             ),
         ));
     }
+    // Any bytes used to count as a present rescue, so the empty file a
+    // failed `git bundle create` leaves behind answered exported. The
+    // header is as much as this channel can judge without running git:
+    // truncation after a valid one stays unprovable here, which is why
+    // the hook has the reaper run `git bundle verify` before the call.
+    if declared.kind == OutputKind::RescueBundle
+        && !bytes.starts_with(b"# v2 git bundle\n")
+        && !bytes.starts_with(b"# v3 git bundle\n")
+    {
+        return Err(refusal(
+            declared,
+            "rescue-bundle-malformed",
+            format!(
+                "{} is {} bytes and doesn't start with a v2 or v3 git bundle header, so it isn't a rescue however it got there; the slot stays until the reaper remakes the bundle, checks it with `git bundle verify`, and exports under a fresh operation",
+                declared.path,
+                bytes.len()
+            ),
+        ));
+    }
     let sha256 = sha256_hex(&bytes);
     let destination = match declared.kind {
         OutputKind::LargeEvidence | OutputKind::RescueBundle => match &config.manifold {
@@ -1535,24 +1652,35 @@ impl AssignmentStore {
     /// finish has no holder left. Quotas are judged over the whole export
     /// before a byte moves, so an over-quota export refuses by name and
     /// keeps the slot rather than landing half of itself and then
-    /// noticing. Upload failures are the partial case instead. Each item
-    /// that reads back is recorded before the next one starts, and a retry
-    /// under the same operation id returns those from the journal and
-    /// attempts only what's missing.
+    /// noticing. Upload failures are the partial case instead, and each
+    /// item that reads back is recorded before the next one starts.
     ///
-    /// The operation id is stable per incarnation and nothing more: a
-    /// teardown happens once per incarnation, so it needs no lease
-    /// revision, and a later incarnation exports under its own. The
-    /// channel frames the operation in the journal before it collects a
-    /// byte, refused attempts included, so one id always means one
-    /// request and a later status reading can name what an attempt that
-    /// never returned left behind. The answer is exported, refused, or
-    /// partial. A slot root that isn't there refuses by name on this
-    /// live call, and a vanished node simply never answers, which is
-    /// the case [`AssignmentStore::export_status`] reconciles. A
-    /// required rescue is present as the bundle the reaper made, or
-    /// proven empty by its record of a clean lane; neither one refuses
-    /// the export whole as `rescue-missing`.
+    /// The operation id covers one attempt and then it's spent. That
+    /// isn't the retry rule the rest of this store follows, and the
+    /// difference is the filesystem: a refusal keeps the slot so the
+    /// lane can run on, a destination can vanish or expire, and a proof
+    /// ages, so answering a second call from the first call's journal
+    /// reports the old reading as the present one. A reused id therefore
+    /// refuses as `export-operation-spent` without exporting anything,
+    /// whatever the first attempt answered and even if it never returned,
+    /// because the channel can't tell a crash from a partial it didn't
+    /// journal an outcome for. The next attempt takes a fresh id and
+    /// re-reads every source, every destination it might deduplicate,
+    /// and its own bundle or proof; content addressing stops a double
+    /// landing, and bytes already held under an expiry shorter than the
+    /// request refuse as `output-expiry-shorter-than-requested` rather
+    /// than answering under a window nobody granted. The channel frames
+    /// each operation in the journal before it collects a byte, refused
+    /// attempts included, so a later status reading can name what an
+    /// attempt that never returned left behind. The answer is exported,
+    /// refused, or partial. A slot root that isn't there refuses by name
+    /// on this live call, and a vanished node simply never answers, which
+    /// is the case [`AssignmentStore::export_status`] reconciles. A
+    /// required rescue is present as the bundle the reaper made and
+    /// verified, or proven empty by its record of a clean lane inside
+    /// this attempt's deadline; neither one refuses the export whole as
+    /// `rescue-missing`, and a file that isn't a bundle refuses as
+    /// `rescue-bundle-malformed`.
     ///
     /// The store lock covers the copies, because a quota judged outside it
     /// couldn't race another export any less than a claim could. A real
@@ -1597,10 +1725,9 @@ impl AssignmentStore {
         Ok(())
     }
 
-    /// Record the empty rescue this operation settled its rescue with.
-    /// A retry that recaptures the proof doesn't come here at all, since
-    /// the recorded proof already stands and a later capture time
-    /// shouldn't spend the incarnation's operation.
+    /// Record the empty rescue this attempt settled its rescue with. The
+    /// proof answers for this operation's status reading and for nothing
+    /// later, because the next attempt has to read the lane again.
     fn accept_empty_rescue(
         &self,
         loaded: &mut super::store::Loaded,
@@ -1693,10 +1820,10 @@ impl AssignmentStore {
         // rescue requirement beside whatever objects actually landed.
         // Its fingerprint carries the slot root and the declarations
         // without storing either, which keeps one operation id meaning
-        // one request even when the first attempt landed nothing. The
-        // empty rescue stays out of it on purpose: a retry may supply a
-        // proof the first attempt lacked, the way it may find a bundle
-        // the reaper has since made.
+        // one request even when the attempt landed nothing. The empty
+        // rescue stays out of it, because a later reading takes the proof
+        // from its own event and the proof isn't part of what the id was
+        // spent on.
         let operation = ExportOperation {
             operation_id: m.op_id.clone(),
             commit: request.commit.clone(),
@@ -1716,8 +1843,8 @@ impl AssignmentStore {
         let frame_fingerprint = fp("export-outputs", m, id, frame_fields.clone());
         // A frame written before the deadline left bound it, at whatever
         // value that attempt carried. Recognize that spelling from the
-        // stored frame so its operation stays spent against other requests,
-        // without making this attempt arrive under a dead deadline.
+        // stored frame so an old id reads as spent on this request rather
+        // than as some other request entirely.
         let mut frame_spellings = vec![frame_fingerprint.clone()];
         if let Some(recorded) = view
             .export_operations
@@ -1737,6 +1864,27 @@ impl AssignmentStore {
                         op_id: m.op_id.clone(),
                     });
                 }
+                // The id covered one attempt, and that attempt is over
+                // however it ended. Carrying on from its journal is how
+                // this door used to print exported over destinations
+                // that had vanished, over a bundle a lane produced after
+                // its proof was accepted, and over a handoff it had
+                // since rewritten, because none of those readings got
+                // taken again. Refusing the id is simpler than teaching
+                // a resume to distrust everything it resumed from, and a
+                // fresh attempt already re-reads it all by construction.
+                return Ok(receipt(
+                    Vec::new(),
+                    vec![OutputRefusal {
+                        output_id: None,
+                        name: "export-operation-spent".into(),
+                        detail: format!(
+                            "export {} already framed an attempt for {id}, and an export id covers one attempt only, since the slot, its destinations, and a lane a refusal kept alive can all change between calls; nothing was collected here, so ask export-status what that attempt holds, or export under a fresh operation, which re-reads every source and destination and needs its own bundle or proof",
+                            m.op_id
+                        ),
+                    }],
+                    None,
+                ));
             }
             None => self.admit_export(
                 &mut loaded,
@@ -1750,25 +1898,19 @@ impl AssignmentStore {
                 },
             )?,
         }
-        // The rescue the channel already settled, if it settled one.
-        // A fresh record only becomes the candidate when nothing stands,
-        // because a retry that recaptures a clean lane at a later time
-        // shouldn't argue with the proof the channel accepted.
-        let mut empty_rescue = view
-            .export_operations
-            .iter()
-            .find(|recorded| recorded.operation.operation_id == m.op_id)
-            .and_then(|recorded| recorded.empty_rescue.clone());
-        let (mut candidate, proof_problem) = if empty_rescue.is_some() {
-            (None, None)
-        } else {
-            match request.empty_rescue.clone() {
-                Some(proof) => match proof.problem(&request.commit, request.deadline, m.at) {
+        // Nothing stands for this attempt yet, so the proof it carried is
+        // the only one that can settle its rescue, judged inside its own
+        // deadline. An earlier attempt's proof answers for that
+        // operation's status reading alone.
+        let mut empty_rescue: Option<EmptyRescue> = None;
+        let (mut candidate, proof_problem) = match request.empty_rescue.clone() {
+            Some(proof) => {
+                match proof.problem_for_attempt(&request.commit, request.deadline, m.at) {
                     None => (Some(proof), None),
                     Some(problem) => (None, Some(problem)),
-                },
-                None => (None, None),
+                }
             }
+            None => (None, None),
         };
         let proof_note = proof_problem
             .as_ref()
@@ -1823,9 +1965,8 @@ impl AssignmentStore {
                 }
             }
         }
-        // What this operation already landed, from the journal rather
-        // than from the slot, so a retry works even after the source
-        // moved and a different payload under the operation refuses.
+        // Each output's event binds the whole request, the slot root
+        // included, so a derived id can't stand for another attempt.
         let fingerprint_of = |declared: &DeclaredOutput, derived: &Mutation| {
             fp(
                 "export-output",
@@ -1843,57 +1984,11 @@ impl AssignmentStore {
             )
         };
         let mut exported: Vec<ExportedOutput> = Vec::new();
-        let mut pending: Vec<DeclaredOutput> = Vec::new();
-        let mut already_pruned: Vec<OutputRefusal> = Vec::new();
-        let mut rescue_pruned = false;
-        for declared in &view.facts.outputs {
-            // A rescue the channel already proved empty stays settled.
-            // Looking for its bundle again would only find the file a
-            // clean lane never had, or a stale one nobody should trust
-            // over the proof.
-            if empty_rescue.is_some() && declared.kind == OutputKind::RescueBundle {
-                continue;
-            }
-            let derived = derived_mutation(
-                m,
-                "export-output",
-                &[id.as_str(), declared.output_id.as_str()],
-            );
-            match Self::prior(&loaded, &derived, &fingerprint_of(declared, &derived))? {
-                Some(event) => match &event.event {
-                    EventKind::OutputExported { output, .. } => {
-                        // A retry after a prune can't call gone bytes
-                        // exported, however honestly they landed once.
-                        if view.exported_outputs.iter().any(|recorded| {
-                            recorded.is_present()
-                                && recorded.output.output_id == output.output_id
-                                && recorded.output.destination == output.destination
-                        }) {
-                            exported.push((**output).clone())
-                        } else {
-                            rescue_pruned |= declared.kind == OutputKind::RescueBundle;
-                            already_pruned.push(refusal(
-                                declared,
-                                "output-pruned",
-                                format!(
-                                    "{} exported under this operation and a prune has since proved it gone, so teardown doesn't get an exported answer from it",
-                                    declared.output_id
-                                ),
-                            ))
-                        }
-                    }
-                    _ => {
-                        return Err(AssignmentError::SpentOp {
-                            op_id: derived.op_id,
-                        })
-                    }
-                },
-                None => pending.push(declared.clone()),
-            }
-        }
-        if pending.is_empty() {
-            return Ok(receipt(exported, already_pruned, empty_rescue));
-        }
+        // Every declaration, read from the slot below. Bytes an earlier
+        // attempt landed only count once their destination produces the
+        // hash the source has now, and a bundle standing in the slot is
+        // always looked at, whatever an earlier proof said.
+        let mut pending: Vec<DeclaredOutput> = view.facts.outputs.clone();
         let slot = match request.slot_root.canonicalize() {
             Ok(slot) => slot,
             Err(_) => {
@@ -1904,13 +1999,9 @@ impl AssignmentStore {
                 // door can honestly say: it can't tell a wrong path from
                 // a slot somebody already deleted, and a vanished node
                 // wouldn't have returned this answer at all.
-                if !rescue_pruned
-                    && !exported
-                        .iter()
-                        .any(|output| output.kind == OutputKind::RescueBundle)
-                    && pending
-                        .iter()
-                        .any(|declared| declared.kind == OutputKind::RescueBundle)
+                if pending
+                    .iter()
+                    .any(|declared| declared.kind == OutputKind::RescueBundle)
                 {
                     if let Some(proof) = candidate.take() {
                         empty_rescue =
@@ -1918,7 +2009,7 @@ impl AssignmentStore {
                         pending.retain(|declared| declared.kind != OutputKind::RescueBundle);
                     }
                 }
-                let mut refused: Vec<OutputRefusal> = pending
+                let refused: Vec<OutputRefusal> = pending
                     .iter()
                     .map(|declared| {
                         // A required rescue with no bundle to collect and
@@ -1949,13 +2040,12 @@ impl AssignmentStore {
                         }
                     })
                     .collect();
-                refused.extend(already_pruned);
                 return Ok(receipt(exported, refused, empty_rescue));
             }
         };
         let tree = self.resolve_root(&config.root);
         let mut prepared = Vec::new();
-        let mut refused = already_pruned;
+        let mut refused: Vec<OutputRefusal> = Vec::new();
         let mut deduped: Vec<(DeclaredOutput, ExportedOutput)> = Vec::new();
         let mut rescue_problems: Vec<OutputRefusal> = Vec::new();
         for declared in &pending {
@@ -1963,8 +2053,8 @@ impl AssignmentStore {
                 Ok(item) => {
                     // The same bytes already exported for this assignment
                     // under another operation are already true while the
-                    // destination still produces their hash, and
-                    // extending an expiry isn't a verb this slice has.
+                    // destination still produces their hash and the record
+                    // grants at least the expiry this request asks for.
                     // The operation still gets its own event below, since
                     // a status reading has to know this operation holds
                     // the object rather than an earlier version of it;
@@ -1975,6 +2065,25 @@ impl AssignmentStore {
                             && recorded.output.output_id == item.declared.output_id
                             && recorded.output.destination == item.destination
                     }) {
+                        // Extending an expiry isn't a verb this slice has,
+                        // and quietly answering under the old one is how
+                        // exported came to mean already expired. This
+                        // comes before the read-back, because a missing
+                        // destination would otherwise land again and the
+                        // receipt would name the new expiry while the fold
+                        // kept the first record and its date.
+                        Some(recorded) if recorded.output.expires_at < request.expires_at => {
+                            refused.push(refusal(
+                                &item.declared,
+                                "output-expiry-shorter-than-requested",
+                                format!(
+                                    "these exact bytes of {} are already exported until {} and this request asks to keep them until {}, and the channel doesn't extend an expiry; the slot stays, so ask for a window the record already grants, or keep the slot until a prune proves the expired bytes gone and then export under a fresh operation",
+                                    item.declared.output_id,
+                                    recorded.output.expires_at,
+                                    request.expires_at
+                                ),
+                            ));
+                        }
                         // A journal record whose destination doesn't
                         // read back, a bucket this mb has no client for
                         // included, goes through landing again instead
@@ -2023,11 +2132,15 @@ impl AssignmentStore {
             }
         }
         if !rescue_problems.is_empty() {
-            // Present or proven empty. A bundle that arrived, or one this
-            // operation already holds, wins over the record: the proof
-            // only settles a lane with no bundle standing anywhere, and
-            // it can't resurrect one a prune proved gone.
-            let bundle_standing = rescue_pruned
+            // Present or proven empty. A bundle that arrived wins over
+            // the record, and so does a file that claims to be one and
+            // isn't, because a malformed bundle beside a clean proof is
+            // two readings that contradict each other rather than an
+            // absence the proof can fill. The proof only settles a lane
+            // with no bundle standing anywhere.
+            let bundle_standing = rescue_problems
+                .iter()
+                .any(|problem| problem.name == "rescue-bundle-malformed")
                 || exported
                     .iter()
                     .any(|output| output.kind == OutputKind::RescueBundle)
@@ -2050,13 +2163,29 @@ impl AssignmentStore {
                             ),
                         )
                     }));
-                    refused.extend(rescue_problems.into_iter().map(|problem| OutputRefusal {
-                        name: "rescue-missing".into(),
-                        detail: format!(
-                            "the required rescue is neither a collectable bundle nor proven empty ({}: {}){proof_note}, so this export is refused whole rather than landing evidence over work nobody rescued",
-                            problem.name, problem.detail
-                        ),
-                        ..problem
+                    refused.extend(rescue_problems.into_iter().map(|problem| {
+                        // Malformed keeps its own name: the reaper has a
+                        // file to remake, and calling that missing would
+                        // send it looking for a bundle that's standing
+                        // right there.
+                        if problem.name == "rescue-bundle-malformed" {
+                            OutputRefusal {
+                                detail: format!(
+                                    "{}, so this export is refused whole rather than landing evidence over work nobody rescued",
+                                    problem.detail
+                                ),
+                                ..problem
+                            }
+                        } else {
+                            OutputRefusal {
+                                name: "rescue-missing".into(),
+                                detail: format!(
+                                    "the required rescue is neither a collectable bundle nor proven empty ({}: {}){proof_note}, so this export is refused whole rather than landing evidence over work nobody rescued",
+                                    problem.name, problem.detail
+                                ),
+                                ..problem
+                            }
+                        }
                     }));
                     return Ok(receipt(exported, refused, empty_rescue));
                 }
@@ -2231,7 +2360,7 @@ impl AssignmentStore {
                             &item.declared,
                             "cold-store-refused",
                             format!(
-                                "the local cold root didn't take {} ({error}), so the slot keeps its copy and a retry under the same operation attempts it again",
+                                "the local cold root didn't take {} ({error}), so the slot keeps its copy and a fresh operation can attempt it again",
                                 item.declared.path
                             ),
                         )
@@ -2249,7 +2378,7 @@ impl AssignmentStore {
                             &item.declared,
                             "cold-store-refused",
                             format!(
-                                "Manifold bucket {bucket} didn't take {} under {key} ({error}), so the slot keeps its copy and a retry under the same operation attempts it again",
+                                "Manifold bucket {bucket} didn't take {} under {key} ({error}), so the slot keeps its copy and a fresh operation can attempt it again",
                                 item.declared.path
                             ),
                         )
@@ -2354,8 +2483,13 @@ impl AssignmentStore {
                 .find(|recorded| recorded.operation.operation_id == *operation_id)
                 .map(|recorded| (view.clone(), recorded.clone()))
         });
-        let (view, rescue, empty_rescue) = match framed {
-            Some((view, recorded)) => (view, recorded.operation.rescue, recorded.empty_rescue),
+        let (view, rescue, empty_rescue, requested_expiry) = match framed {
+            Some((view, recorded)) => (
+                view,
+                recorded.operation.rescue,
+                recorded.empty_rescue,
+                Some(recorded.operation.expires_at),
+            ),
             None => {
                 // An export from before the channel framed operations
                 // still has its landed objects, and the declarations say
@@ -2386,6 +2520,7 @@ impl AssignmentStore {
                 (
                     Self::view_of(&loaded, assignment_id)?,
                     RescueRequirement::NotRequired,
+                    None,
                     None,
                 )
             }
@@ -2430,11 +2565,19 @@ impl AssignmentStore {
                 });
                 continue;
             };
-            let recorded = view.exported_outputs.iter().find(|recorded| {
+            // The present record when there is one: bytes a prune proved
+            // gone and a fresh attempt landed again carry both records,
+            // and the old one shouldn't answer for the new attempt.
+            let same = |recorded: &&RecordedOutput| {
                 recorded.output.output_id == output.output_id
                     && recorded.output.destination == output.destination
                     && recorded.output.sha256 == output.sha256
-            });
+            };
+            let recorded = view
+                .exported_outputs
+                .iter()
+                .find(|recorded| recorded.is_present() && same(recorded))
+                .or_else(|| view.exported_outputs.iter().find(same));
             match recorded {
                 Some(recorded) if !recorded.is_present() => remaining.push(refusal(
                     declared,
@@ -2444,6 +2587,25 @@ impl AssignmentStore {
                         declared.output_id
                     ),
                 )),
+                // A frame says how long its attempt asked to keep the
+                // bytes. An event a binary from before the door checked
+                // this linked to an older, shorter record doesn't count
+                // as held for the window nobody granted.
+                Some(recorded)
+                    if requested_expiry
+                        .is_some_and(|asked| recorded.output.expires_at < asked) =>
+                {
+                    remaining.push(refusal(
+                        declared,
+                        "output-expiry-shorter-than-requested",
+                        format!(
+                            "{} is exported until {} and this operation asked to keep it until {}, so the channel doesn't hold it for the window that attempt needed",
+                            declared.output_id,
+                            recorded.output.expires_at,
+                            requested_expiry.expect("the guard found it")
+                        ),
+                    ))
+                }
                 // Unreachable isn't absent. A bucket this mb has no
                 // client for can't produce the hash, and calling that
                 // not-held would send a coordinator looking for bytes

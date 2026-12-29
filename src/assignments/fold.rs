@@ -2423,10 +2423,14 @@ fn apply_growing_record(
             };
             // The same face check the door ran, because a sealed
             // hand-written proof shouldn't settle a rescue the door
-            // would have called missing.
+            // would have called missing, and one written before the
+            // unpushed-ref and stash counts existed proves a clean HEAD
+            // rather than an empty checkout. The attempt's deadline
+            // isn't in the journal, so the freshness half is the door's
+            // alone.
             if recorded.operation.rescue != RescueRequirement::Required
                 || empty_rescue
-                    .problem(&recorded.operation.commit, None, event.recorded_at)
+                    .problem(&recorded.operation.commit, event.recorded_at)
                     .is_some()
             {
                 conflicts.push(

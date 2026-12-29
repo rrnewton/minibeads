@@ -1300,6 +1300,15 @@ fn generation_help_outbox(arg: clap::Arg) -> clap::Arg {
     )
 }
 
+/// `export`: the one verb whose operation id doesn't retry, because the
+/// filesystem can change under it. The shared field's text promises the
+/// original result, which is exactly the false answer this door refuses.
+fn op_help_export(arg: clap::Arg) -> clap::Arg {
+    arg.help(
+        "Operation id for this attempt only. A reused id refuses as export-operation-spent and collects nothing, however the first attempt ended; ask export-status what that attempt holds, and give the next attempt a fresh id so it re-reads the slot and the destinations",
+    )
+}
+
 /// The identity an observation carries. It holds no claim, so there's no
 /// generation to fence; the actor and the source are the provenance.
 #[derive(clap::Args)]
@@ -2001,15 +2010,21 @@ enum AssignmentCommands {
     /// delete the slot, and this verb deletes no slot itself. There's no
     /// lost answer, because a call on a vanished node returns nothing;
     /// export-status is what a coordinator asks afterwards. A partial
-    /// export records what read back, and a retry under the same --op
-    /// attempts only what's missing. The operation id is stable per
-    /// incarnation, since a teardown happens once per incarnation, and
-    /// the channel frames it before it collects a byte, so one id always
-    /// means one request. Refused and partial exit 3 with the receipt
-    /// still printed.
+    /// export records what read back, and there the operation ends: an
+    /// export id covers one attempt, because the slot, its destinations,
+    /// and a lane a refusal kept alive can all change before the next
+    /// call, so a reused --op refuses as export-operation-spent and the
+    /// next attempt takes a fresh one, re-reading every source and
+    /// destination. Bytes already held under an expiry shorter than
+    /// --expires-at refuse as output-expiry-shorter-than-requested
+    /// rather than answering under a window nobody granted. Refused and
+    /// partial exit 3 with the receipt still printed.
     ///
     /// Example: mb assignment export fix-parser --op export-1 --slot-root ../slots/fix --commit abc123 --owner-record lane-w1 --expires-at 2027-01-28T00:00:00Z --rescue-required
-    #[command(mut_arg("claim_generation", generation_help_holder_or_coordinator))]
+    #[command(
+        mut_arg("claim_generation", generation_help_holder_or_coordinator),
+        mut_arg("op", op_help_export)
+    )]
     Export {
         id: assignments::AssignmentId,
         /// The slot to collect declared outputs from (required). A root
@@ -2026,24 +2041,33 @@ enum AssignmentCommands {
         #[arg(long, required = true)]
         owner_record: String,
         /// When these outputs expire, as RFC 3339 (required). Expiry
-        /// alone frees nothing; prune-outputs proves bytes gone.
+        /// alone frees nothing; prune-outputs proves bytes gone. The
+        /// same bytes already held under an earlier expiry refuse as
+        /// output-expiry-shorter-than-requested, since nothing here
+        /// extends one.
         #[arg(long, required = true)]
         expires_at: String,
         /// Refuse the export whole (rescue-missing) unless the rescue is
         /// present or proven empty. The reaper makes the bundle itself,
-        /// after quiesce, with git bundle and git stash create; this
-        /// channel accepts the bytes at the declared path, verifies them
-        /// by hash, and charges them to the salvage quota. A clean lane
-        /// has no bundle, so it sends --empty-rescue-json instead.
-        /// Teardown and remote adapters always pass this.
+        /// after quiesce, with git bundle and git stash create, and runs
+        /// git bundle verify before this call; the channel doesn't run
+        /// git, so it refuses any file without a v2 or v3 bundle header
+        /// as rescue-bundle-malformed, reads the rest back by hash, and
+        /// charges it to the salvage quota. Truncation after a valid
+        /// header is what the verify is for. A clean lane has no bundle,
+        /// so it sends --empty-rescue-json instead. Teardown and remote
+        /// adapters always pass this.
         #[arg(long)]
         rescue_required: bool,
         /// The proof that a required rescue had nothing to carry, as
-        /// JSON, for example '{"head":"abc123","upstream":"origin/main","ahead":0,"behind":2,"porcelain_status":"","quiesced_at":"2026-12-28T17:00:00Z","captured_at":"2026-12-28T17:01:00Z"}'.
-        /// HEAD has to be --commit, it can't be ahead of the upstream,
-        /// the porcelain status has to be clean, and the capture can't
-        /// predate the quiesce. A bundle that actually arrives wins over
-        /// the record.
+        /// JSON, for example '{"head":"abc123","upstream":"origin/main","ahead":0,"behind":2,"porcelain_status":"","unpushed_refs":0,"stash_entries":0,"quiesced_at":"2026-12-28T17:00:00Z","captured_at":"2026-12-28T17:01:00Z"}'.
+        /// HEAD has to be --commit, the upstream has to be a
+        /// <remote>/<branch> the lane isn't ahead of, the porcelain
+        /// status has to be clean with zero unpushed refs and stash
+        /// entries, and the attempt has to carry --t0 and its budgets,
+        /// with the export inside that deadline. A bundle that actually
+        /// arrives wins over the record, and a malformed one refuses
+        /// beside it.
         #[arg(long)]
         empty_rescue_json: Option<String>,
         /// When teardown started, as RFC 3339. With its two budgets it
@@ -2075,8 +2099,7 @@ enum AssignmentCommands {
     /// Example: mb assignment export-status --op export-1
     ExportStatus {
         /// The export operation to reconcile (required). It's the --op
-        /// the incarnation's export carried, whether or not that call
-        /// ever returned.
+        /// one attempt carried, whether or not that call ever returned.
         #[arg(long, required = true)]
         op: String,
     },
@@ -2727,11 +2750,13 @@ fn print_export_objects(
     }
     if let Some(proof) = empty_rescue {
         println!(
-            "  rescue proven empty: HEAD {} is {} ahead and {} behind {}, clean porcelain status captured {} after quiescing {}",
+            "  rescue proven empty: HEAD {} is {} ahead and {} behind {}, {} unpushed refs and {} stash entries, clean porcelain status captured {} after quiescing {}",
             proof.head,
             proof.ahead,
             proof.behind,
             proof.upstream,
+            proof.unpushed_refs.unwrap_or(0),
+            proof.stash_entries.unwrap_or(0),
             proof.captured_at,
             proof.quiesced_at
         );

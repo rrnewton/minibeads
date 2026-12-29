@@ -1011,43 +1011,72 @@ and partial keep it. Lost isn't a fourth shape, because a synchronous call on
 a vanished node returns nothing at all; a slot root that isn't there refuses
 by name as `slot-root-missing` on the live call, and that refusal says nothing
 about the node. Quotas are judged over the whole export before a byte moves,
-expired bytes included, while upload failures are the partial case: each item
-that reads back is recorded before the next starts, and a retry under the same
-operation id attempts only what's missing. The operation is stable per
-incarnation and nothing more.
+expired bytes included, while upload failures are the partial case, with each
+item that reads back recorded before the next starts.
+
+An export id covers one attempt, and then it's spent. That's a deliberate break
+from the retry rule the rest of the store follows, because the filesystem can
+change under an export in ways a claim can't: a refusal keeps the slot so the
+lane can run on and produce a bundle or rewrite its handoff, a destination can
+vanish, and a proof ages. Answering a second call from the first call's journal
+printed `exported` in exactly those cases. A reused id therefore refuses as
+`export-operation-spent` and collects nothing, whatever the first attempt
+answered and even if it never returned, since no outcome event lets the channel
+tell a crash from a partial. The adapter gives the next attempt a fresh id,
+which re-reads every source and every destination it might deduplicate and
+needs its own bundle or proof. Content addressing keeps that from landing the
+same bytes twice, and it's also what makes the simpler rule cheap.
 
 `mb assignment export-status --op OP` is the reconciliation a coordinator
 asks for once the platform reports a reservation gone. The channel frames
 each operation in the journal before it collects a byte, refused attempts
 included, so the reading can name the assignment beside all of what it holds,
 some of it, or nothing. An object counts as held only while the journal still
-carries it and its destination still produces the recorded hash, and an
-operation the channel never saw reads as refused with nothing held rather than
-as an error. Recording the result belongs to the coordinator, since its row
-isn't this store's to write.
+carries it, its destination still produces the recorded hash, and the record
+grants the expiry that attempt asked for. An operation the channel never saw
+reads as refused with nothing held rather than as an error. Recording the
+result belongs to the coordinator, since its row isn't this store's to write.
 
 With `--rescue-required`, which teardown always passes, the rescue has to be
 present or proven empty. The reaper makes a present bundle on its own side,
-after quiesce, with `git bundle` and `git stash create`; this channel doesn't
-run git, so it accepts the bytes at the declared path, verifies them by hash
-on the read-back, and charges them to the salvage quota rather than the
-evidence bounds. A clean lane has no bundle to make, so the reaper sends an
-empty rescue instead: HEAD, its upstream comparison, and a clean porcelain
-status captured after quiesce, which the receipt and the journal both carry.
-A bundle that actually arrives wins over the record, a record that doesn't
-prove the lane clean settles nothing, and `rescue-missing` means the export
-had neither one. A request may also carry its deadline as T0 plus the quiesce
-and export budgets, so both sides compute one instant, although the adapter
-owns the timer: the door doesn't read a clock during a copy.
+after quiesce, with `git bundle` and `git stash create`, and it runs
+`git bundle verify` before the export call. This channel doesn't run git, so it
+can't prove a bundle isn't truncated after a valid header; what it does judge is
+the header itself, refusing any file that isn't a v2 or v3 git bundle as
+`rescue-bundle-malformed`, because the empty file a failed create leaves behind
+mustn't count as a present rescue. The read-back verifies the bytes by hash,
+and the salvage quota charges them rather than the evidence bounds.
+
+A clean lane has no bundle to make, so the reaper sends an empty rescue instead.
+That record names HEAD, a `<remote>/<branch>` upstream the lane isn't ahead of,
+a clean porcelain status captured after quiesce, and typed `unpushed_refs` and
+`stash_entries` counts, both of which have to be zero. A clean HEAD alone was
+never enough, since `HEAD` as its own upstream compares the branch with itself
+and another branch's commits or a stash die with the slot just as quietly. The
+attempt also has to carry its deadline as T0 plus the quiesce and export
+budgets, with the quiesce inside that teardown and the export itself inside the
+window. Without a timeline there's no freshness bound at all, and the door
+won't let a reading from three days ago settle today's export. The adapter still
+owns the timer during a copy, since the door reads no clock of its own. A bundle
+that actually arrives wins over the record, while a malformed file beside a
+clean proof refuses, because those readings contradict each other.
+`rescue-missing` means the export had neither a bundle nor a proof that proves
+the checkout empty.
 
 Provenance rides in the journal as one `output-exported` event per object,
 naming the assignment, commit, hash, destination, expiry, and the owner
 record the lane's quota rides on, beside an `output-export-started` frame
 per operation and an `output-export-rescue-proven-empty` record when a clean
-lane settles its rescue that way. The same bytes a later incarnation
-re-exports get an event of their own, although the fold keeps one provenance
-record, because a status reading has to know that operation holds the object
-rather than an earlier version of it. That owner stays an opaque name until the
+lane settles its rescue that way. The same bytes a later attempt re-exports get
+an event of their own while they're still present, although the fold keeps one
+provenance record, because a status reading has to know which operation holds
+the object. It won't answer under an expiry nobody granted, though: a record
+that expires before the request asks to keep the bytes refuses as
+`output-expiry-shorter-than-requested` and keeps the slot, even when the
+destination has vanished, since landing the bytes again would leave the receipt
+naming a date the fold never kept. Keeping the slot until a prune proves the
+expired bytes gone is how a longer window becomes reachable, and the fresh
+attempt after it lands the slot's copy under its own date. That owner stays an opaque name until the
 admission ledger agrees its shape, and this code doesn't invent the ledger:
 it counts quotas from the journal and carries the reference. New event kinds
 rather than nested fields are deliberate, for the amendment's reason, since an
@@ -1063,10 +1092,13 @@ names undeclared bytes as staying behind without inventorying them with sizes,
 since walking a slot under the store lock needs the walk budget recycling has.
 Outputs are declared at dispatch only, so evidence nobody foresaw needs a
 redispatch until there's an amendment verb for declarations. One expiry covers
-one export, a re-export of the same bytes doesn't extend it, and a framed
-operation id won't take a different request even when its first attempt
-landed nothing, although a retry may always supply the bundle or the proof
-that attempt lacked. Files are read into memory whole, a status reading
+one export, and there's no verb that extends one in place; the channel refuses
+the shorter record by name instead of pretending otherwise. The fold also can't
+repeat the proof's freshness check, because an attempt's deadline never reaches
+the journal, although it does repeat every fact the record itself carries, so a
+proof written before the unpushed-ref and stash counts existed settles nothing
+now. Truncation after a valid bundle header stays the reaper's `git bundle
+verify` to catch. Files are read into memory whole, a status reading
 re-reads what it calls held the same way, and the store lock covers the
 copies, which the real Manifold client should replace with a reservation
 phase when somebody lands it with its credentials. Until then a configured

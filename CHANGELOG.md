@@ -30,10 +30,18 @@ issue tracker; the binary is named `mb`.
   no lost answer, since a call on a vanished node returns nothing:
   `export-status --op OP` says what the channel holds afterwards, all of it,
   some, or nothing, which is what a coordinator records once a reservation
-  is reported gone. A required rescue is present as the bundle the reaper
-  made, charged to salvage quota, or proven empty by its record of a clean
-  lane after quiesce, and `rescue-missing` means neither one arrived. Only
-  exported allows teardown to delete a slot, and no teardown calls this yet.
+  is reported gone. An export id covers one attempt, unlike the rest of
+  the store, because the slot and its destinations can change between
+  calls: a reused id refuses as `export-operation-spent`, and the next
+  attempt takes a fresh one and re-reads everything. Bytes already held
+  under an earlier expiry refuse as `output-expiry-shorter-than-requested`
+  rather than answering exported under a window nobody granted. A required
+  rescue is present as a v2 or v3 git bundle the reaper made and verified,
+  charged to salvage quota — anything else is `rescue-bundle-malformed` —
+  or proven empty by a record that names a remote branch, zero unpushed
+  refs and stash entries, and a clean tree inside that attempt's deadline.
+  Only exported allows teardown to delete a slot, and no teardown calls
+  this yet.
   An older `mb` reads the new event kinds as unreadable and fences mutations
   on that store.
 

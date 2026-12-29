@@ -2740,6 +2740,117 @@ fn export_and_export_status_run_through_the_real_binary() {
     assert_eq!(reading["status"], "exported");
     assert_eq!(reading["teardown_allowed"], true);
     assert!(reading.get("deadline").is_none(), "{reading}");
+
+    // That id covered one attempt. Reusing it collects nothing and exits
+    // 3 with the refusal printed, rather than answering exported from
+    // the journal over a slot that isn't there any more.
+    let spent = mb(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "export",
+            "a1",
+            "--op",
+            "export-1",
+            "--at",
+            "2026-01-01T00:01:10Z",
+            "--slot-root",
+            slot.to_str().unwrap(),
+            "--commit",
+            "abc123",
+            "--owner-record",
+            "lane-w1",
+            "--expires-at",
+            "2026-02-01T00:00:00Z",
+        ],
+    );
+    assert_eq!(spent.status.code(), Some(3), "{}", text(&spent));
+    assert!(
+        text(&spent).contains("a1: refused")
+            && text(&spent).contains("export-operation-spent")
+            && text(&spent).contains("fresh operation"),
+        "{}",
+        text(&spent)
+    );
+
+    // An empty file isn't a present rescue through the binary either,
+    // and a complete proof inside its deadline settles a clean lane once
+    // the reaper takes that file away.
+    run(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "create",
+            "a2",
+            "--op",
+            "c2",
+            "--at",
+            "2026-01-01T00:01:15Z",
+            "--output",
+            "handoff=coordination-text:handoff.md",
+            "--output",
+            "rescue=rescue-bundle:rescue.bundle",
+        ],
+    );
+    let slot2 = dir.join("slot2");
+    std::fs::create_dir_all(&slot2).unwrap();
+    std::fs::write(slot2.join("handoff.md"), "hi\n").unwrap();
+    std::fs::write(slot2.join("rescue.bundle"), "").unwrap();
+    let export_a2 = |op: &str, at: &str, extra: &[&str]| {
+        let mut args = vec![
+            "assignment",
+            "export",
+            "a2",
+            "--op",
+            op,
+            "--at",
+            at,
+            "--slot-root",
+            slot2.to_str().unwrap(),
+            "--commit",
+            "abc123",
+            "--owner-record",
+            "lane-w2",
+            "--expires-at",
+            "2026-02-01T00:00:00Z",
+            "--rescue-required",
+        ];
+        args.extend_from_slice(extra);
+        mb(dir, Some("coord"), &args)
+    };
+    let malformed = export_a2("export-2", "2026-01-01T00:01:20Z", &[]);
+    assert_eq!(malformed.status.code(), Some(3), "{}", text(&malformed));
+    assert!(
+        text(&malformed).contains("rescue-bundle-malformed")
+            && text(&malformed).contains("git bundle verify"),
+        "{}",
+        text(&malformed)
+    );
+    std::fs::remove_file(slot2.join("rescue.bundle")).unwrap();
+    let proof = r#"{"head":"abc123","upstream":"origin/main","ahead":0,"behind":2,"porcelain_status":"","unpushed_refs":0,"stash_entries":0,"quiesced_at":"2026-01-01T00:00:25Z","captured_at":"2026-01-01T00:00:28Z"}"#;
+    let clean = export_a2(
+        "export-3",
+        "2026-01-01T00:01:30Z",
+        &[
+            "--empty-rescue-json",
+            proof,
+            "--t0",
+            "2026-01-01T00:00:00Z",
+            "--quiesce-seconds",
+            "300",
+            "--export-seconds",
+            "1200",
+        ],
+    );
+    assert!(clean.status.success(), "{}", text(&clean));
+    assert!(
+        text(&clean).contains("a2: exported (teardown allowed)")
+            && text(&clean).contains("0 unpushed refs and 0 stash entries"),
+        "{}",
+        text(&clean)
+    );
     // Only the coordinator raises the lane's bound, and the raise shows
     // in the assignment's history rather than in a config edit.
     let refused = mb(
