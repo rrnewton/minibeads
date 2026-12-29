@@ -8,24 +8,34 @@ issue tracker; the binary is named `mb`.
 
 ### Added
 
-- **Exported outputs, first slice: `mb assignment export`, `export-status`,
-  `cite-output`, and `prune-outputs`.** A dispatch declares its outputs by
-  name, kind, and slot-relative path, and the export door collects only
-  those. It writes coordination and small text to a configured output tree
-  keyed by assignment, sends large evidence and rescue bundles through a
-  cold-store interface with a local directory behind it, reads every object
-  back before calling it exported, and records provenance as typed history.
-  Lane, aggregate, and salvage quotas refuse by name before a byte moves,
-  expired bytes count until a prune proves them gone, and the receipt answers
-  exported, refused, or partial. There's no lost answer, since a call on a
-  vanished node returns nothing: `export-status --op OP` says what the
-  channel holds afterwards, all of it, some, or nothing, which is what a
-  coordinator records once a reservation is reported gone. A required rescue
-  is present as the bundle the reaper made, charged to salvage quota, or
-  proven empty by its record of a clean lane after quiesce, and
-  `rescue-missing` means neither one arrived. Only exported allows teardown
-  to delete a slot, and no teardown calls this yet. An older `mb` reads the
-  new event kinds as unreadable and fences mutations on that store.
+- **Exported outputs: `mb assignment export`, `export-status`,
+  `cite-output`, `prune-outputs`, and `raise-outputs-lane-bound`.** A
+  dispatch declares its outputs by name, kind, and slot-relative path, and
+  the export door collects only those. Coordination text goes to the project
+  harness's output tree in a subdirectory of `ignored/experiments/`, under a
+  subdirectory for its assignment, while small tracked text refuses by name
+  because it belongs in `ai_docs`. Cold storage is Manifold under a project
+  bucket and prefix the store has to name, with no default for either;
+  without a bucket, large evidence and rescue bundles stay local only under
+  quota and the receipt says so. No real Manifold client ships here, so a
+  configured bucket refuses its cold objects as
+  `manifold-client-unavailable` rather than landing them locally, and the
+  client interface carries a fake in tests. Every object that lands reads
+  back before it counts as exported, its receipt carries the assignment,
+  hash, size, destination, and expiry, and provenance rides in typed
+  history. Lane, aggregate, and salvage quotas refuse by name before a byte
+  moves, expired bytes count until a prune proves them gone, and only a
+  declared coordinator raises a lane's bound, in history and without moving
+  the aggregate. The receipt answers exported, refused, or partial. There's
+  no lost answer, since a call on a vanished node returns nothing:
+  `export-status --op OP` says what the channel holds afterwards, all of it,
+  some, or nothing, which is what a coordinator records once a reservation
+  is reported gone. A required rescue is present as the bundle the reaper
+  made, charged to salvage quota, or proven empty by its record of a clean
+  lane after quiesce, and `rescue-missing` means neither one arrived. Only
+  exported allows teardown to delete a slot, and no teardown calls this yet.
+  An older `mb` reads the new event kinds as unreadable and fences mutations
+  on that store.
 
 ## [0.32.0] - 2026-12-24
 

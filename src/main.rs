@@ -1393,8 +1393,10 @@ struct AssignmentDispatchArgs {
     dependencies: Vec<assignments::AssignmentId>,
     /// Declared output as NAME=KIND:PATH (repeatable), for example
     /// handoff=coordination-text:handoff.md. Kinds are coordination-text,
-    /// small-text, large-evidence, and rescue-bundle, and the path is
-    /// relative to the slot root the export door is handed. The export
+    /// large-evidence, and rescue-bundle, and the path is relative to the
+    /// slot root the export door is handed. Small tracked text isn't a
+    /// kind here, since it belongs in ai_docs committed where a reader
+    /// looks for it; declaring small-text refuses by name. The export
     /// door collects only these, so anything else dies with the slot.
     #[arg(long = "output")]
     outputs: Vec<String>,
@@ -1436,16 +1438,30 @@ enum AssignmentCommands {
         /// Standing lane allowed several active assignments, as REGISTRY/LANE
         #[arg(long = "standing-lane")]
         standing_lanes: Vec<String>,
-        /// The tree exported coordination and small text live in, keyed by
-        /// assignment. It needs the other outputs flags with it, because
-        /// there's no default home or quota: both are coordinator
-        /// decisions. A relative path resolves against the beads directory.
+        /// The tree exported coordination text lives in: a subdirectory
+        /// of the project harness's ignored/experiments/, with a
+        /// subdirectory for each assignment beneath it. A tree anywhere
+        /// else refuses by name. It needs the quotas and one cold home
+        /// with it, because there's no default quota. A relative path
+        /// resolves against the beads directory.
         #[arg(long)]
         outputs_root: Option<PathBuf>,
-        /// The local directory standing in for cold storage, where large
-        /// evidence and rescue bundles go under their hash
+        /// The local directory under ignored/experiments/ where large
+        /// evidence and rescue bundles stay, under their hash, when no
+        /// Manifold bucket is configured. The receipt says local only,
+        /// and this flag won't combine with the Manifold pair.
         #[arg(long)]
         cold_root: Option<PathBuf>,
+        /// The project Manifold bucket for cold objects. It needs
+        /// --manifold-prefix, neither has a default, and this mb ships no
+        /// real client yet, so cold objects refuse as
+        /// manifold-client-unavailable rather than landing locally.
+        #[arg(long)]
+        manifold_bucket: Option<String>,
+        /// The prefix inside the Manifold bucket, for example
+        /// agent-utils/outputs. Objects land under their hash beneath it.
+        #[arg(long)]
+        manifold_prefix: Option<String>,
         /// Bytes one lane's owner record may hold, expired included
         #[arg(long)]
         outputs_lane_quota_bytes: Option<u64>,
@@ -1970,10 +1986,16 @@ enum AssignmentCommands {
     },
     /// Export every output the dispatch declared, and nothing else.
     ///
-    /// Coordination text and small text go to the configured output tree
-    /// keyed by assignment, large evidence and rescue bundles go to the
-    /// cold store under their hash, and every object reads back before it
-    /// counts as exported. Lane, aggregate, and salvage quotas are judged
+    /// Coordination text goes to the harness's output tree under its
+    /// assignment, large evidence and rescue bundles go to the configured
+    /// cold home under their hash, and every object that lands reads back
+    /// before it
+    /// counts as exported. Without a Manifold bucket the cold bytes stay
+    /// local only under quota and the receipt says so; with one, this mb
+    /// has no real client and refuses them as
+    /// manifold-client-unavailable. Each exported object carries its
+    /// assignment, hash, size, destination, and expiry. Lane, aggregate,
+    /// and salvage quotas are judged
     /// before a byte moves, expired bytes included, and the answer is
     /// exported, refused, or partial: only exported allows teardown to
     /// delete the slot, and this verb deletes no slot itself. There's no
@@ -2094,6 +2116,35 @@ enum AssignmentCommands {
         at: Option<String>,
         #[command(flatten)]
         actor: AssignmentActorArgs,
+    },
+    /// Raise one lane's output bound, as the coordinator and with a reason.
+    ///
+    /// The holder never takes this door, since a lane that could raise its
+    /// own bound would have none. The raise lands in this assignment's
+    /// history with the owner record, the bound that stood, and the bound
+    /// that stands now, while the bound follows the owner across
+    /// assignments the way its bytes do. It only goes up, and it doesn't
+    /// move the aggregate or salvage quotas, so a lane with more room can
+    /// still meet the harness's own ceiling. Finished work may take one,
+    /// because salvage after a finish is when the room may be needed.
+    ///
+    /// Example: mb assignment raise-outputs-lane-bound fix-parser --op raise-1 --owner-record lane-w1 --bound-bytes 500000000 --reason 'the gate evidence is the deliverable'
+    #[command(mut_arg("claim_generation", generation_help_coordinator))]
+    RaiseOutputsLaneBound {
+        id: assignments::AssignmentId,
+        /// The owner record whose lane bound moves (required), as the
+        /// lane's exports name it
+        #[arg(long, required = true)]
+        owner_record: String,
+        /// The lane's new bound in bytes (required). It has to be above
+        /// the bound in force, configured or raised.
+        #[arg(long, required = true)]
+        bound_bytes: u64,
+        /// Why the lane gets the room (required)
+        #[arg(long, required = true)]
+        reason: String,
+        #[command(flatten)]
+        mutation: AssignmentMutationArgs,
     },
     /// Rewrite absolute local references in named events nobody has
     /// published yet, as the coordinator. Dry run by default.
@@ -2613,6 +2664,12 @@ fn assignment_line(view: &assignments::AssignmentView) -> String {
             .count();
         line.push_str(&format!(" exported-outputs={present}"));
     }
+    if !view.output_lane_bound_raises.is_empty() {
+        line.push_str(&format!(
+            " output-lane-bound-raises={}",
+            view.output_lane_bound_raises.len()
+        ));
+    }
     if !view.dependencies.is_empty() {
         line.push_str(&format!(
             " deps=[{}]",
@@ -2658,10 +2715,12 @@ fn print_export_objects(
 ) {
     for output in exported {
         println!(
-            "  exported {} {} {} bytes at {} until {}",
+            "  exported {} {} {} {} bytes sha256={} at {} until {}",
+            output.assignment_id,
             output.output_id,
             output.kind,
             output.bytes,
+            output.sha256,
             output.destination.label(),
             output.expires_at
         );
@@ -2869,6 +2928,8 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
             standing_lanes,
             outputs_root,
             cold_root,
+            manifold_bucket,
+            manifold_prefix,
             outputs_lane_quota_bytes,
             outputs_aggregate_quota_bytes,
             outputs_salvage_quota_bytes,
@@ -2883,20 +2944,36 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
             for lane in &standing_lanes {
                 exemptions.push(lane_exemption(lane, ExemptionKind::Standing)?);
             }
-            // All of the outputs flags or none of them: a tree without a
-            // quota is scratch with a better name, and a quota without a
-            // tree bounds nothing.
+            // The tree and quotas go together with exactly one cold
+            // home. The store judges the shape again, because a
+            // hand-edited config shouldn't get a weaker reading than
+            // these flags do; what's here is the flag spelling, where
+            // half a Manifold pair has to say which half is missing.
+            let manifold = match (manifold_bucket, manifold_prefix) {
+                (Some(bucket), Some(prefix)) => Some(ManifoldConfig {
+                    bucket,
+                    prefix,
+                    extra: Default::default(),
+                }),
+                (Some(bucket), None) => anyhow::bail!(
+                    "manifold-prefix-required: Manifold bucket {bucket} needs --manifold-prefix, and this code has no default prefix; name one, for example agent-utils/outputs"
+                ),
+                (None, Some(prefix)) => anyhow::bail!(
+                    "manifold-bucket-required: Manifold prefix {prefix} needs --manifold-bucket, and this code has no default bucket; name the bucket the project owns"
+                ),
+                (None, None) => None,
+            };
             let outputs = match (
                 outputs_root,
-                cold_root,
                 outputs_lane_quota_bytes,
                 outputs_aggregate_quota_bytes,
                 outputs_salvage_quota_bytes,
             ) {
-                (Some(root), Some(cold_root), Some(lane), Some(aggregate), Some(salvage)) => {
+                (Some(root), Some(lane), Some(aggregate), Some(salvage)) => {
                     Some(OutputsConfig {
                         root,
                         cold_root,
+                        manifold,
                         lane_quota_bytes: lane,
                         aggregate_quota_bytes: aggregate,
                         salvage_quota_bytes: salvage,
@@ -2905,9 +2982,15 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                         extra: Default::default(),
                     })
                 }
-                (None, None, None, None, None) if small_text_max_bytes.is_none() => None,
+                (None, None, None, None)
+                    if small_text_max_bytes.is_none()
+                        && cold_root.is_none()
+                        && manifold.is_none() =>
+                {
+                    None
+                }
                 _ => anyhow::bail!(
-                    "the outputs flags go together: --outputs-root, --cold-root, --outputs-lane-quota-bytes, --outputs-aggregate-quota-bytes, and --outputs-salvage-quota-bytes, because an output tree without quotas is scratch with a better name"
+                    "the outputs flags go together: --outputs-root under the harness's ignored/experiments/, --outputs-lane-quota-bytes, --outputs-aggregate-quota-bytes, and --outputs-salvage-quota-bytes, plus exactly one cold home, either --cold-root for local-only bytes or --manifold-bucket with --manifold-prefix, because an output tree without quotas is scratch with a better name"
                 ),
             };
             let outcome = store.init(InitRequest {
@@ -3668,6 +3751,7 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                 if let Some(deadline) = receipt.deadline {
                     println!("  deadline {deadline}");
                 }
+                println!("  {}", receipt.cold_storage);
                 println!("  {}", receipt.undeclared);
             }
             if receipt.status == ExportStatus::Exported {
@@ -3700,6 +3784,7 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                     "remaining",
                     reading.empty_rescue.as_ref(),
                 );
+                println!("  {}", reading.cold_storage);
             }
             if reading.status == ExportStatus::Exported {
                 Ok(())
@@ -3753,6 +3838,39 @@ fn run_assignment_command(beads_dir: &Path, command: AssignmentCommands, json: b
                 Ok(())
             } else {
                 std::process::exit(3)
+            }
+        }
+        AssignmentCommands::RaiseOutputsLaneBound {
+            id,
+            owner_record,
+            bound_bytes,
+            reason,
+            mutation,
+        } => {
+            let view = store.raise_outputs_lane_bound(
+                &assignment_mutation(&mutation)?,
+                &id,
+                OwnerRecordRef::parse(&owner_record)?,
+                bound_bytes,
+                &reason,
+            )?;
+            if json {
+                print_assignment_json(&view)
+            } else {
+                // The raise this call recorded, or the one its retry
+                // found already standing.
+                match view.output_lane_bound_raises.last() {
+                    Some(raise) => println!(
+                        "{}: owner {} lane bound {} -> {} bytes ({})",
+                        view.assignment_id,
+                        raise.owner,
+                        raise.previous_bound_bytes,
+                        raise.bound_bytes,
+                        raise.reason
+                    ),
+                    None => println!("{}", assignment_line(&view)),
+                }
+                Ok(())
             }
         }
         AssignmentCommands::Redact {

@@ -65,10 +65,11 @@ pub struct InitRequest {
     pub op_id: Option<OpId>,
     pub scratch_root: Option<PathBuf>,
     pub lane_exemptions: Vec<LaneExemption>,
-    /// The output tree, cold root, and quotas, if this store exports.
+    /// The output tree, cold home, and quotas, if this store exports.
     /// A re-init can add them to a store that lacks them; it can't move
-    /// the roots or change a bound, because who may raise a lane's bound
-    /// is still an open coordinator decision.
+    /// the roots or change a quota, because provenance locators are
+    /// relative to them and a lane's bound moves only as a coordinator's
+    /// recorded raise.
     pub outputs: Option<OutputsConfig>,
 }
 
@@ -518,7 +519,10 @@ impl AssignmentStore {
         if let Some(outputs) = &mut request.outputs {
             outputs.validate()?;
             outputs.root = stored_scratch_root(&outputs.root);
-            outputs.cold_root = stored_scratch_root(&outputs.cold_root);
+            outputs.cold_root = outputs
+                .cold_root
+                .as_ref()
+                .map(|root| stored_scratch_root(root));
             self.expect_outputs_safe(outputs, request.scratch_root.as_deref())?;
         }
         let _lock = Self::busy_aware(Lock::acquire_without_recovery(&self.beads_dir))?;
@@ -621,9 +625,9 @@ impl AssignmentStore {
             match &config.outputs {
                 None => {
                     added.push(format!(
-                        "outputs tree {} with cold root {}, lane quota {} bytes and aggregate {} bytes",
+                        "outputs tree {} with {}, lane quota {} bytes and aggregate {} bytes",
                         outputs.root.display(),
-                        outputs.cold_root.display(),
+                        outputs.cold_label(),
                         outputs.lane_quota_bytes,
                         outputs.aggregate_quota_bytes
                     ));
@@ -634,9 +638,9 @@ impl AssignmentStore {
                     return Err(conflict(
                         "outputs-config-conflict",
                         format!(
-                            "this store already exports to {} (cold {}, lane quota {} bytes, aggregate {} bytes), so a re-init won't move the roots or change a bound; provenance locators are relative to those roots, and who may raise a lane's bound is still an open coordinator decision, so re-run without the outputs flags to keep what's configured",
+                            "this store already exports to {} ({}, lane quota {} bytes, aggregate {} bytes), so a re-init won't move the roots, switch the cold home, or change a quota; provenance locators are relative to what's configured, and a lane's bound moves only through `mb assignment raise-outputs-lane-bound`, so re-run without the outputs flags to keep what's configured",
                             existing.root.display(),
-                            existing.cold_root.display(),
+                            existing.cold_label(),
                             existing.lane_quota_bytes,
                             existing.aggregate_quota_bytes
                         ),

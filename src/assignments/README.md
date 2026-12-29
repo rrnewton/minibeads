@@ -973,15 +973,37 @@ Everything in a slot should die with the slot, except declared outputs that
 leave through this channel first. A dispatch declares them with
 `--output NAME=KIND:PATH`, and `mb assignment export` collects only those
 from the slot root it's handed. Coordination text (handoffs, briefs, packets)
-and small text go to the configured output tree under
-`<assignment>/<output>/<hash>`, so a coordinator finds the current packet by
-asking the record and a newer version doesn't overwrite the one a review
-cited. Large evidence and rescue bundles go to the cold store under their
-hash, which means two lanes exporting the same evidence land one object with
-two provenance records. The store has to have said where its tree and cold
-root are and what its lane, aggregate, and salvage quotas are, because those
-are coordinator decisions rather than defaults, and a re-init can add them to
-a store that lacks them without moving them later.
+goes to the project harness's output tree, which the config has to place in a
+subdirectory of `ignored/experiments/`, under `<assignment>/<output>/<hash>`,
+so a coordinator finds the current packet by asking the record and a newer
+version doesn't overwrite the one a review cited. Small tracked text isn't a
+kind the channel accepts any more: it belongs in `ai_docs` committed where a
+reader looks for it, and both the dispatch and the export door refuse
+`small-text` by name so the tree doesn't quietly become its home.
+
+Cold storage is Manifold, and the store names exactly one home for it. A
+Manifold config needs the project bucket and a prefix under it, with no
+default for either, and objects land under their hash beneath the prefix.
+Without a bucket, large evidence and rescue bundles stay in a configured
+local cold root under `ignored/experiments/`, under the same quotas, and
+every receipt says local only and that nothing was uploaded. This slice ships
+the Manifold client interface and a fake behind it in tests, but no real
+client and no credentials, so a configured bucket refuses its cold objects as
+`manifold-client-unavailable` while coordination still lands. That's better
+than landing bytes locally under a Manifold name, and status and prune use
+the same name when they can't ask the bucket anything. Each exported object
+carries its assignment, hash, size, destination, commit, and expiry in the
+receipt and the journal alike.
+
+The store has to have said what its lane, aggregate, and salvage quotas are,
+because those numbers belong to the coordinators, and a re-init can add the
+config to a store that lacks it without moving anything later. Only a
+declared coordinator raises a lane's bound, with
+`mb assignment raise-outputs-lane-bound` and a reason. The raise lands in an
+assignment's history as `output-lane-bound-raised`, the bound follows the
+owner record across assignments, and it doesn't move the aggregate, so a lane
+with more room can still meet the harness's own ceiling. There's no lowering
+verb: a bound that could shrink under exported bytes needs its own decision.
 
 The receipt is the hook a teardown or remote adapter reads, and it has three
 shapes. Exported is the only one that allows deleting the slot, while refused
@@ -1046,7 +1068,15 @@ operation id won't take a different request even when its first attempt
 landed nothing, although a retry may always supply the bundle or the proof
 that attempt lacked. Files are read into memory whole, a status reading
 re-reads what it calls held the same way, and the store lock covers the
-copies, which a real cold backend should replace with a reservation phase. The local directory standing
-in for cold storage won't overwrite a corrupt object, so a read-back keeps
-failing by name until a person clears it. Doctor and the counters don't read
-exports yet, and nothing here has run against a real slot or a real store.
+copies, which the real Manifold client should replace with a reservation
+phase when somebody lands it with its credentials. Until then a configured
+bucket can't export, verify, or prune a cold object at all, and it says so.
+The local cold root won't overwrite a corrupt object, so a read-back keeps
+failing by name until a person clears it. Minibeads also can't prove the
+harness a coordinator named is this project's, since it doesn't know where a
+harness ends; the config is the coordinators' statement and the check holds
+its shape. The fold can't check a raise's actor against the config either,
+which is the limit amendments already carry, although it does refuse a
+raise that goes backwards or gives no reason. Doctor and the counters don't
+read exports yet, and nothing here has run against a real slot, a real
+store, or a network.

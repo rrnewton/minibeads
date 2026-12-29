@@ -11943,33 +11943,98 @@ fn a_binary_that_cant_read_the_amendment_fences_instead_of_judging_by_the_old_se
     );
 }
 
-// Exported outputs (#3486, first slice). Fixtures use a fake cold store
-// and injected clocks; no live scratch, no network, no wall-clock budget.
+// Exported outputs (#3486). Fixtures use a fake local cold store, a fake
+// Manifold client, and injected clocks; no live scratch, no network, no
+// wall-clock budget.
 
-use super::outputs::{ColdStore, LocalColdStore};
+use super::outputs::{ColdStore, InjectedCold, LocalColdStore, ManifoldClient};
+use std::cell::RefCell;
+
+fn outputs_config(f: &Fixture, lane: u64, aggregate: u64, salvage: u64) -> OutputsConfig {
+    // The tempdir stands in for the project harness, so the tree and
+    // the local cold root sit where the decision puts them.
+    OutputsConfig {
+        root: f.work_root().join("ignored/experiments/outputs"),
+        cold_root: Some(f.work_root().join("ignored/experiments/outputs-cold")),
+        manifold: None,
+        lane_quota_bytes: lane,
+        aggregate_quota_bytes: aggregate,
+        salvage_quota_bytes: salvage,
+        small_text_max_bytes: 1024,
+        extra: Default::default(),
+    }
+}
+
+fn init_outputs(f: &Fixture, outputs: OutputsConfig) -> Result<InitOutcome> {
+    f.store.init(InitRequest {
+        partition: PartitionId::parse("p1").unwrap(),
+        at: at(0),
+        op_id: None,
+        scratch_root: None,
+        lane_exemptions: Vec::new(),
+        outputs: Some(outputs),
+    })
+}
 
 fn configure_outputs(f: &Fixture, lane: u64, aggregate: u64, salvage: u64) -> (PathBuf, PathBuf) {
-    let root = f.work_root().join("outputs");
-    let cold = f.work_root().join("cold");
-    f.store
-        .init(InitRequest {
-            partition: PartitionId::parse("p1").unwrap(),
-            at: at(0),
-            op_id: None,
-            scratch_root: None,
-            lane_exemptions: Vec::new(),
-            outputs: Some(OutputsConfig {
-                root: root.clone(),
-                cold_root: cold.clone(),
-                lane_quota_bytes: lane,
-                aggregate_quota_bytes: aggregate,
-                salvage_quota_bytes: salvage,
-                small_text_max_bytes: 1024,
-                extra: Default::default(),
-            }),
-        })
-        .unwrap();
-    (root, cold)
+    let config = outputs_config(f, lane, aggregate, salvage);
+    let roots = (config.root.clone(), config.cold_root.clone().unwrap());
+    init_outputs(f, config).unwrap();
+    roots
+}
+
+fn manifold(bucket: &str, prefix: &str) -> ManifoldConfig {
+    ManifoldConfig {
+        bucket: bucket.to_owned(),
+        prefix: prefix.to_owned(),
+        extra: Default::default(),
+    }
+}
+
+/// A store whose cold home is Manifold, with the tree it still keeps in
+/// the harness. No client comes with it: that's the production shape.
+fn configure_manifold(f: &Fixture, lane: u64, aggregate: u64, salvage: u64) -> PathBuf {
+    let mut config = outputs_config(f, lane, aggregate, salvage);
+    config.cold_root = None;
+    config.manifold = Some(manifold("project-bucket", "agent-utils/outputs"));
+    let root = config.root.clone();
+    init_outputs(f, config).unwrap();
+    root
+}
+
+/// Manifold without a network: objects by bucket and key, in memory,
+/// never overwriting what's already there.
+#[derive(Default)]
+struct FakeManifold {
+    objects: RefCell<BTreeMap<(String, String), Vec<u8>>>,
+}
+
+impl ManifoldClient for FakeManifold {
+    fn put(&self, bucket: &str, key: &str, bytes: &[u8]) -> Result<()> {
+        self.objects
+            .borrow_mut()
+            .entry((bucket.to_owned(), key.to_owned()))
+            .or_insert_with(|| bytes.to_vec());
+        Ok(())
+    }
+    fn get(&self, bucket: &str, key: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .objects
+            .borrow()
+            .get(&(bucket.to_owned(), key.to_owned()))
+            .cloned())
+    }
+    fn contains(&self, bucket: &str, key: &str) -> bool {
+        self.objects
+            .borrow()
+            .contains_key(&(bucket.to_owned(), key.to_owned()))
+    }
+    fn delete(&self, bucket: &str, key: &str) -> Result<()> {
+        self.objects
+            .borrow_mut()
+            .remove(&(bucket.to_owned(), key.to_owned()));
+        Ok(())
+    }
 }
 
 fn declared(name: &str, kind: OutputKind, path: &str) -> DeclaredOutput {
@@ -12036,7 +12101,9 @@ fn tree_bytes(root: &Path, output: &ExportedOutput) -> Vec<u8> {
 
 fn cold_bytes(cold: &Path, output: &ExportedOutput) -> Vec<u8> {
     match &output.destination {
-        OutputDestination::Cold(locator) => fs::read(cold.join(locator)).unwrap(),
+        OutputDestination::Cold(locator) | OutputDestination::LocalOnly(locator) => {
+            fs::read(cold.join(locator)).unwrap()
+        }
         other => panic!("expected cold storage, got {}", other.label()),
     }
 }
@@ -12056,7 +12123,7 @@ fn exported_text_evidence_handoff_and_rescue_read_back_after_the_slot_dies() {
     f.dispatch_with("a", |facts| {
         facts.outputs = vec![
             declared("handoff", OutputKind::CoordinationText, "handoff.md"),
-            declared("notes", OutputKind::SmallText, "notes.txt"),
+            declared("notes", OutputKind::CoordinationText, "notes.txt"),
             declared("evidence", OutputKind::LargeEvidence, "evidence.bin"),
             declared("rescue", OutputKind::RescueBundle, "rescue.bundle"),
         ];
@@ -12279,7 +12346,7 @@ fn exported_half_upload_prunes_nothing_and_the_retry_finishes_it() {
             &manual("export-a", coord(), 30),
             &id("a"),
             export_request(&slot, "lane-w1", 100_000),
-            Some(&fake),
+            Some(InjectedCold::Local(&fake)),
         )
         .unwrap();
     assert_eq!(receipt.status, ExportStatus::Partial, "{receipt:?}");
@@ -12292,7 +12359,10 @@ fn exported_half_upload_prunes_nothing_and_the_retry_finishes_it() {
     assert!(slot.join("handoff.md").exists());
     let prune = f
         .store
-        .prune_outputs_with(&manual("prune-early", coord(), 40), Some(&fake))
+        .prune_outputs_with(
+            &manual("prune-early", coord(), 40),
+            Some(InjectedCold::Local(&fake)),
+        )
         .unwrap();
     assert!(
         prune.pruned.is_empty() && prune.kept.is_empty(),
@@ -12306,7 +12376,7 @@ fn exported_half_upload_prunes_nothing_and_the_retry_finishes_it() {
             &manual("export-a", coord(), 50),
             &id("a"),
             export_request(&slot, "lane-w1", 100_000),
-            Some(&fake),
+            Some(InjectedCold::Local(&fake)),
         )
         .unwrap();
     assert_eq!(retry.status, ExportStatus::Exported, "{retry:?}");
@@ -12594,7 +12664,7 @@ fn exported_clean_lane_proves_its_rescue_empty_instead_of_bundling_nothing() {
             &manual("export-a", coord(), 30),
             &id("a"),
             request.clone(),
-            Some(&fake),
+            Some(InjectedCold::Local(&fake)),
         )
         .unwrap();
     assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
@@ -12615,7 +12685,7 @@ fn exported_clean_lane_proves_its_rescue_empty_instead_of_bundling_nothing() {
     fs::remove_dir_all(&slot).unwrap();
     let reading = f
         .store
-        .export_status_with(&op("export-a"), Some(&fake))
+        .export_status_with(&op("export-a"), Some(InjectedCold::Local(&fake)))
         .unwrap();
     assert_eq!(reading.status, ExportStatus::Exported, "{reading:?}");
     assert!(reading.teardown_allowed);
@@ -12641,7 +12711,7 @@ fn exported_clean_lane_proves_its_rescue_empty_instead_of_bundling_nothing() {
             &manual("export-a", coord(), 40),
             &id("a"),
             request,
-            Some(&fake),
+            Some(InjectedCold::Local(&fake)),
         )
         .unwrap();
     assert_eq!(retry.status, ExportStatus::Exported, "{retry:?}");
@@ -12669,7 +12739,7 @@ fn exported_clean_lane_proves_its_rescue_empty_instead_of_bundling_nothing() {
             &manual("export-b", coord(), 30),
             &id("b"),
             request,
-            Some(&fake),
+            Some(InjectedCold::Local(&fake)),
         )
         .unwrap();
     assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
@@ -12689,7 +12759,7 @@ fn exported_clean_lane_proves_its_rescue_empty_instead_of_bundling_nothing() {
             &manual("export-c", coord(), 30),
             &id("c"),
             request,
-            Some(&fake),
+            Some(InjectedCold::Local(&fake)),
         )
         .unwrap();
     assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
@@ -12753,7 +12823,7 @@ fn exported_a_record_that_doesnt_prove_the_lane_clean_leaves_the_rescue_missing(
                 &manual(&format!("export-{index}"), coord(), 30),
                 &id(&name),
                 request,
-                Some(&fake),
+                Some(InjectedCold::Local(&fake)),
             )
             .unwrap();
         assert_eq!(receipt.status, ExportStatus::Refused, "{receipt:?}");
@@ -12787,7 +12857,7 @@ fn exported_a_record_that_doesnt_prove_the_lane_clean_leaves_the_rescue_missing(
             &manual("export-0", coord(), 40),
             &id("lane-0"),
             request,
-            Some(&fake),
+            Some(InjectedCold::Local(&fake)),
         )
         .unwrap();
     assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
@@ -12819,7 +12889,7 @@ fn exported_a_record_that_doesnt_prove_the_lane_clean_leaves_the_rescue_missing(
             &manual("export-dirty", coord(), 30),
             &id("dirty"),
             request,
-            Some(&fake),
+            Some(InjectedCold::Local(&fake)),
         )
         .unwrap();
     assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
@@ -12855,14 +12925,14 @@ fn exported_a_record_that_doesnt_prove_the_lane_clean_leaves_the_rescue_missing(
             &manual("export-a", coord(), 30),
             &id("a"),
             request,
-            Some(&fake),
+            Some(InjectedCold::Local(&fake)),
         )
         .unwrap();
     assert_eq!(receipt.status, ExportStatus::Partial, "{receipt:?}");
     assert_eq!(refusal_names(&receipt), ["outputs-lane-quota"]);
     let reading = f
         .store
-        .export_status_with(&op("export-a"), Some(&fake))
+        .export_status_with(&op("export-a"), Some(InjectedCold::Local(&fake)))
         .unwrap();
     assert_eq!(reading.status, ExportStatus::Partial, "{reading:?}");
     assert_eq!(reading.empty_rescue, Some(proven_empty()));
@@ -12881,7 +12951,7 @@ fn exported_status_says_all_some_or_nothing_after_the_call_never_returns() {
     // objects, and nothing held is the reading rather than an error.
     let reading = f
         .store
-        .export_status_with(&op("export-never"), Some(&fake))
+        .export_status_with(&op("export-never"), Some(InjectedCold::Local(&fake)))
         .unwrap();
     assert_eq!(reading.status, ExportStatus::Refused, "{reading:?}");
     assert!(!reading.teardown_allowed);
@@ -12917,14 +12987,14 @@ fn exported_status_says_all_some_or_nothing_after_the_call_never_returns() {
             &manual("export-a", coord(), 30),
             &id("a"),
             request,
-            Some(&fake),
+            Some(InjectedCold::Local(&fake)),
         )
         .unwrap();
     assert_eq!(receipt.status, ExportStatus::Partial, "{receipt:?}");
     fs::remove_dir_all(&slot).unwrap();
     let reading = f
         .store
-        .export_status_with(&op("export-a"), Some(&fake))
+        .export_status_with(&op("export-a"), Some(InjectedCold::Local(&fake)))
         .unwrap();
     assert_eq!(reading.assignment_id, Some(id("a")));
     assert_eq!(reading.status, ExportStatus::Partial, "{reading:?}");
@@ -12967,13 +13037,13 @@ fn exported_status_says_all_some_or_nothing_after_the_call_never_returns() {
             &manual("export-b", coord(), 30),
             &id("b"),
             request,
-            Some(&fake),
+            Some(InjectedCold::Local(&fake)),
         )
         .unwrap();
     fs::remove_dir_all(&slot).unwrap();
     let reading = f
         .store
-        .export_status_with(&op("export-b"), Some(&fake))
+        .export_status_with(&op("export-b"), Some(InjectedCold::Local(&fake)))
         .unwrap();
     assert_eq!(reading.status, ExportStatus::Exported, "{reading:?}");
     assert!(reading.teardown_allowed);
@@ -12992,12 +13062,12 @@ fn exported_status_says_all_some_or_nothing_after_the_call_never_returns() {
             &manual("export-c", coord(), 30),
             &id("c"),
             request,
-            Some(&fake),
+            Some(InjectedCold::Local(&fake)),
         )
         .unwrap();
     let reading = f
         .store
-        .export_status_with(&op("export-c"), Some(&fake))
+        .export_status_with(&op("export-c"), Some(InjectedCold::Local(&fake)))
         .unwrap();
     assert_eq!(reading.status, ExportStatus::Refused, "{reading:?}");
     assert_eq!(
@@ -13022,16 +13092,16 @@ fn exported_status_says_all_some_or_nothing_after_the_call_never_returns() {
             &manual("export-d", coord(), 30),
             &id("d"),
             export_request(&slot, "lane-w4", 100_000),
-            Some(&fake),
+            Some(InjectedCold::Local(&fake)),
         )
         .unwrap();
-    let OutputDestination::Cold(locator) = &receipt.exported[1].destination else {
+    let OutputDestination::LocalOnly(locator) = &receipt.exported[1].destination else {
         panic!("expected cold storage")
     };
     fs::remove_file(cold.join(locator)).unwrap();
     let reading = f
         .store
-        .export_status_with(&op("export-d"), Some(&fake))
+        .export_status_with(&op("export-d"), Some(InjectedCold::Local(&fake)))
         .unwrap();
     assert_eq!(reading.status, ExportStatus::Partial, "{reading:?}");
     assert_eq!(remaining_names(&reading), ["output-not-held"]);
@@ -13041,7 +13111,7 @@ fn exported_status_says_all_some_or_nothing_after_the_call_never_returns() {
     fs::write(tree.join(locator), b"tampered\n").unwrap();
     let reading = f
         .store
-        .export_status_with(&op("export-d"), Some(&fake))
+        .export_status_with(&op("export-d"), Some(InjectedCold::Local(&fake)))
         .unwrap();
     assert_eq!(reading.status, ExportStatus::Refused, "{reading:?}");
     assert_eq!(
@@ -13057,15 +13127,18 @@ fn exported_status_says_all_some_or_nothing_after_the_call_never_returns() {
             &manual("export-e", coord(), 30),
             &id("e"),
             export_request(&slot, "lane-w5", 100),
-            Some(&fake),
+            Some(InjectedCold::Local(&fake)),
         )
         .unwrap();
     f.store
-        .prune_outputs_with(&manual("prune-e", coord(), 200), Some(&fake))
+        .prune_outputs_with(
+            &manual("prune-e", coord(), 200),
+            Some(InjectedCold::Local(&fake)),
+        )
         .unwrap();
     let reading = f
         .store
-        .export_status_with(&op("export-e"), Some(&fake))
+        .export_status_with(&op("export-e"), Some(InjectedCold::Local(&fake)))
         .unwrap();
     assert_eq!(reading.status, ExportStatus::Refused, "{reading:?}");
     assert_eq!(remaining_names(&reading), ["output-pruned"]);
@@ -13085,7 +13158,7 @@ fn exported_status_says_all_some_or_nothing_after_the_call_never_returns() {
                 &manual(operation, coord(), 30),
                 &id("g"),
                 export_request(&slot, "lane-w6", 100_000),
-                Some(&fake),
+                Some(InjectedCold::Local(&fake)),
             )
             .unwrap();
         assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
@@ -13093,7 +13166,7 @@ fn exported_status_says_all_some_or_nothing_after_the_call_never_returns() {
     assert_eq!(f.store.show(&id("g")).unwrap().exported_outputs.len(), 1);
     let reading = f
         .store
-        .export_status_with(&op("export-g2"), Some(&fake))
+        .export_status_with(&op("export-g2"), Some(InjectedCold::Local(&fake)))
         .unwrap();
     assert_eq!(reading.status, ExportStatus::Exported, "{reading:?}");
     let receipt = f
@@ -13102,13 +13175,13 @@ fn exported_status_says_all_some_or_nothing_after_the_call_never_returns() {
             &manual("export-g3", coord(), 30),
             &id("g"),
             export_request(&f.work_root().join("slot-g-gone"), "lane-w6", 100_000),
-            Some(&fake),
+            Some(InjectedCold::Local(&fake)),
         )
         .unwrap();
     assert_eq!(refusal_names(&receipt), ["slot-root-missing"]);
     let reading = f
         .store
-        .export_status_with(&op("export-g3"), Some(&fake))
+        .export_status_with(&op("export-g3"), Some(InjectedCold::Local(&fake)))
         .unwrap();
     assert_eq!(reading.status, ExportStatus::Refused, "{reading:?}");
     assert!(reading.exported.is_empty());
@@ -13122,7 +13195,7 @@ fn exported_status_says_all_some_or_nothing_after_the_call_never_returns() {
             &manual("export-c", coord(), 40),
             &id("c"),
             export_request(&f.work_root().join("elsewhere"), "lane-w3", 100_000),
-            Some(&fake),
+            Some(InjectedCold::Local(&fake)),
         ),
         "spent-op",
     );
@@ -13146,7 +13219,7 @@ fn exported_door_needs_a_configured_store_and_honest_declarations() {
     let mut facts = f.facts();
     facts.outputs = vec![
         declared("handoff", OutputKind::CoordinationText, "h.md"),
-        declared("handoff", OutputKind::SmallText, "other.md"),
+        declared("handoff", OutputKind::CoordinationText, "other.md"),
     ];
     error_named(
         f.store.create(&f.m(coord(), 10), Some(id("dup")), facts),
@@ -13208,4 +13281,536 @@ fn exported_a_deadline_an_old_frame_kept_doesnt_make_it_another_request() {
         .extra
         .insert("future_hint".into(), serde_json::json!({"n": 2}));
     assert!(!unknown.same_request(&changed));
+}
+
+#[test]
+fn exported_the_tree_lives_under_experiments_and_small_text_stays_in_ai_docs() {
+    let f = Fixture::new();
+    // Anywhere else refuses by name, `ignored/experiments` itself and a
+    // local cold root outside it included. None of these stores a
+    // config, so the next spelling gets judged on its own.
+    for (root, cold) in [
+        ("outputs", "ignored/experiments/outputs-cold"),
+        ("ignored/experiments", "ignored/experiments/outputs-cold"),
+        ("ai_docs/outputs", "ignored/experiments/outputs-cold"),
+        ("ignored/experiments/outputs", "cold"),
+        ("ignored/experiments/outputs", "ignored/experiments"),
+    ] {
+        let mut config = outputs_config(&f, 10_000, 100_000, 10_000);
+        config.root = f.work_root().join(root);
+        config.cold_root = Some(f.work_root().join(cold));
+        error_named(init_outputs(&f, config), "outputs-root-outside-experiments");
+    }
+    let (tree, _cold) = configure_outputs(&f, 10_000, 100_000, 10_000);
+
+    // Small tracked text doesn't declare here at all.
+    let mut facts = f.facts();
+    facts.outputs = vec![declared("report", OutputKind::SmallText, "report.md")];
+    let error = error_named(
+        f.store.create(&f.m(coord(), 10), Some(id("report")), facts),
+        "small-text-belongs-in-ai-docs",
+    );
+    assert!(error.contains("ai_docs"), "{error}");
+
+    // A journal written before the decision gets the same answer at the
+    // door rather than a quiet copy into the tree.
+    f.dispatch_with("a", |facts| {
+        facts.outputs = vec![declared("notes", OutputKind::CoordinationText, "notes.md")];
+    });
+    let mut created = f
+        .store
+        .events(None)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.assignment_id == id("a") && matches!(e.event, EventKind::Created { .. }))
+        .unwrap();
+    if let EventKind::Created { facts, .. } = &mut created.event {
+        facts.outputs[0].kind = OutputKind::SmallText;
+    }
+    created.seal().unwrap();
+    f.hand_write(&created);
+    let slot = slot_with(&f, "slot-a", &[("notes.md", b"a report\n")]);
+    let receipt = f
+        .store
+        .export_outputs(
+            &manual("export-a", coord(), 30),
+            &id("a"),
+            export_request(&slot, "lane-w1", 100_000),
+        )
+        .unwrap();
+    assert_eq!(receipt.status, ExportStatus::Refused, "{receipt:?}");
+    assert_eq!(refusal_names(&receipt), ["small-text-belongs-in-ai-docs"]);
+    assert!(snapshot(&tree).is_empty());
+    assert!(slot.join("notes.md").exists());
+
+    // Coordination lands in its assignment's own subdirectory.
+    f.dispatch_with("b", |facts| {
+        facts.outputs = vec![declared("handoff", OutputKind::CoordinationText, "h.md")];
+    });
+    let slot = slot_with(&f, "slot-b", &[("h.md", b"the handoff\n")]);
+    let receipt = f
+        .store
+        .export_outputs(
+            &manual("export-b", coord(), 30),
+            &id("b"),
+            export_request(&slot, "lane-w1", 100_000),
+        )
+        .unwrap();
+    assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
+    let OutputDestination::Tree(locator) = &receipt.exported[0].destination else {
+        panic!(
+            "expected the tree, got {}",
+            receipt.exported[0].destination.label()
+        )
+    };
+    assert!(locator.starts_with("b/handoff/"), "{locator}");
+    assert!(tree.join("b").join("handoff").is_dir());
+    assert_eq!(tree_bytes(&tree, &receipt.exported[0]), b"the handoff\n");
+}
+
+#[test]
+fn exported_without_a_bucket_large_evidence_stays_local_only_under_quota() {
+    let f = Fixture::new();
+    let (_tree, cold) = configure_outputs(&f, 30, 1_000, 1_000);
+    f.dispatch_with("a", |facts| {
+        facts.outputs = vec![
+            declared("handoff", OutputKind::CoordinationText, "h.md"),
+            declared("evidence", OutputKind::LargeEvidence, "e.bin"),
+        ];
+    });
+    let slot = slot_with(
+        &f,
+        "slot-a",
+        &[("h.md", b"1234567890"), ("e.bin", b"12345678901234567890")],
+    );
+    let receipt = f
+        .store
+        .export_outputs(
+            &manual("export-a", coord(), 30),
+            &id("a"),
+            export_request(&slot, "lane-w1", 100_000),
+        )
+        .unwrap();
+    assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
+    assert!(
+        receipt.cold_storage.contains("stay local only")
+            && receipt.cold_storage.contains("nothing was uploaded"),
+        "{}",
+        receipt.cold_storage
+    );
+    let evidence = &receipt.exported[1];
+    assert!(
+        matches!(evidence.destination, OutputDestination::LocalOnly(_)),
+        "{}",
+        evidence.destination.label()
+    );
+    assert_eq!(evidence.assignment_id, id("a"));
+    assert_eq!(evidence.sha256, sha256_hex(b"12345678901234567890"));
+    assert_eq!(evidence.bytes, 20);
+    assert_eq!(evidence.expires_at, at(100_000));
+    assert_eq!(cold_bytes(&cold, evidence), b"12345678901234567890");
+    let json = serde_json::to_value(&receipt).unwrap();
+    assert_eq!(json["exported"][1]["destination"]["store"], "local-only");
+    assert!(json["cold_storage"]
+        .as_str()
+        .unwrap()
+        .contains("local only"));
+    // The reconciliation reading doesn't sound more uploaded either.
+    let reading = f.store.export_status(&op("export-a")).unwrap();
+    assert_eq!(reading.cold_storage, receipt.cold_storage);
+
+    // Local only isn't a way around a bound: 30 present bytes plus one
+    // more lane export refuses by quota and keeps the slot.
+    f.dispatch_with("b", |facts| {
+        facts.outputs = vec![declared("evidence", OutputKind::LargeEvidence, "e.bin")];
+    });
+    let slot_b = slot_with(&f, "slot-b", &[("e.bin", b"x")]);
+    let refused = f
+        .store
+        .export_outputs(
+            &manual("export-b", coord(), 40),
+            &id("b"),
+            export_request(&slot_b, "lane-w1", 100_000),
+        )
+        .unwrap();
+    assert_eq!(
+        refusal_names(&refused),
+        ["outputs-lane-quota"],
+        "{refused:?}"
+    );
+    assert!(refused.cold_storage.contains("local only"));
+    assert!(slot_b.join("e.bin").exists());
+}
+
+#[test]
+fn exported_manifold_needs_a_project_bucket_and_prefix_with_no_default() {
+    let f = Fixture::new();
+    let attempt = |change: &dyn Fn(&mut OutputsConfig)| {
+        let mut config = outputs_config(&f, 10_000, 100_000, 10_000);
+        config.cold_root = None;
+        change(&mut config);
+        init_outputs(&f, config)
+    };
+    error_named(attempt(&|_| {}), "outputs-cold-not-configured");
+    error_named(
+        attempt(&|c| c.manifold = Some(manifold("", "agent-utils/outputs"))),
+        "manifold-bucket-required",
+    );
+    error_named(
+        attempt(&|c| c.manifold = Some(manifold("   ", "agent-utils/outputs"))),
+        "manifold-bucket-required",
+    );
+    error_named(
+        attempt(&|c| c.manifold = Some(manifold("project-bucket", ""))),
+        "manifold-prefix-required",
+    );
+    error_named(
+        attempt(&|c| c.manifold = Some(manifold("a/b", "outputs"))),
+        "manifold-bucket-invalid",
+    );
+    error_named(
+        attempt(&|c| c.manifold = Some(manifold("project-bucket", "../outputs"))),
+        "manifold-prefix-invalid",
+    );
+    error_named(
+        attempt(&|c| c.manifold = Some(manifold("project-bucket", "/outputs"))),
+        "manifold-prefix-invalid",
+    );
+    // A bucket with a local directory beside it would invite the quiet
+    // fallback the receipt mustn't hide.
+    let mut both = outputs_config(&f, 10_000, 100_000, 10_000);
+    both.manifold = Some(manifold("project-bucket", "agent-utils/outputs"));
+    error_named(init_outputs(&f, both), "outputs-cold-ambiguous");
+
+    // The pair the coordinators named stands, a re-init with the same
+    // spelling changes nothing, and another bucket can't take the store
+    // over once provenance points at the first.
+    configure_manifold(&f, 10_000, 100_000, 10_000);
+    let config = f.store.config().unwrap().outputs.unwrap();
+    assert_eq!(
+        config.manifold,
+        Some(manifold("project-bucket", "agent-utils/outputs"))
+    );
+    assert!(config.cold_root.is_none());
+    let mut same = outputs_config(&f, 10_000, 100_000, 10_000);
+    same.cold_root = None;
+    same.manifold = Some(manifold("project-bucket", "agent-utils/outputs"));
+    assert!(init_outputs(&f, same).unwrap().added.is_empty());
+    let mut other = outputs_config(&f, 10_000, 100_000, 10_000);
+    other.cold_root = None;
+    other.manifold = Some(manifold("other-bucket", "agent-utils/outputs"));
+    error_named(init_outputs(&f, other), "outputs-config-conflict");
+}
+
+#[test]
+fn exported_a_configured_bucket_without_a_client_refuses_by_name() {
+    let f = Fixture::new();
+    let tree = configure_manifold(&f, 10_000, 100_000, 10_000);
+    f.dispatch_with("a", |facts| {
+        facts.outputs = vec![
+            declared("handoff", OutputKind::CoordinationText, "h.md"),
+            declared("evidence", OutputKind::LargeEvidence, "e.bin"),
+            declared("rescue", OutputKind::RescueBundle, "r.bundle"),
+        ];
+    });
+    let slot = slot_with(
+        &f,
+        "slot-a",
+        &[
+            ("h.md", b"the handoff\n"),
+            ("e.bin", b"evidence bytes"),
+            ("r.bundle", b"unpushed work"),
+        ],
+    );
+    let mut request = export_request(&slot, "lane-w1", 100_000);
+    request.rescue = RescueRequirement::Required;
+    let receipt = f
+        .store
+        .export_outputs(&manual("export-a", coord(), 30), &id("a"), request)
+        .unwrap();
+    // The handoff lands and the cold objects refuse. Nothing falls back
+    // to a local directory under a Manifold name, and teardown doesn't
+    // get an exported answer from half a harvest.
+    assert_eq!(receipt.status, ExportStatus::Partial, "{receipt:?}");
+    assert!(!receipt.teardown_allowed);
+    assert_eq!(receipt.exported.len(), 1);
+    assert_eq!(
+        refusal_names(&receipt),
+        ["manifold-client-unavailable", "manifold-client-unavailable"]
+    );
+    assert!(
+        receipt.refused[0].detail.contains("project-bucket")
+            && receipt.refused[0].detail.contains("agent-utils/outputs"),
+        "{}",
+        receipt.refused[0].detail
+    );
+    assert!(
+        receipt.cold_storage.contains("project-bucket")
+            && receipt.cold_storage.contains("no real Manifold client"),
+        "{}",
+        receipt.cold_storage
+    );
+    assert_eq!(snapshot(&tree).len(), 1);
+    assert!(!f
+        .work_root()
+        .join("ignored/experiments/outputs-cold")
+        .exists());
+    assert!(slot.join("e.bin").exists() && slot.join("r.bundle").exists());
+    assert_eq!(f.store.show(&id("a")).unwrap().exported_outputs.len(), 1);
+}
+
+#[test]
+fn exported_a_fake_manifold_client_carries_hash_size_assignment_and_expiry() {
+    let f = Fixture::new();
+    configure_manifold(&f, 10_000, 100_000, 10_000);
+    f.dispatch_with("a", |facts| {
+        facts.outputs = vec![
+            declared("handoff", OutputKind::CoordinationText, "h.md"),
+            declared("evidence", OutputKind::LargeEvidence, "e.bin"),
+        ];
+    });
+    let slot = slot_with(
+        &f,
+        "slot-a",
+        &[("h.md", b"the handoff\n"), ("e.bin", b"evidence bytes")],
+    );
+    let fake = FakeManifold::default();
+    let receipt = f
+        .store
+        .export_with(
+            &manual("export-a", coord(), 30),
+            &id("a"),
+            export_request(&slot, "lane-w1", 100),
+            Some(InjectedCold::Manifold(&fake)),
+        )
+        .unwrap();
+    assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
+    let evidence = &receipt.exported[1];
+    let hash = sha256_hex(b"evidence bytes");
+    assert_eq!(evidence.assignment_id, id("a"));
+    assert_eq!(evidence.sha256, hash);
+    assert_eq!(evidence.bytes, 14);
+    assert_eq!(evidence.expires_at, at(100));
+    assert_eq!(
+        evidence.destination,
+        OutputDestination::Manifold(format!("project-bucket/agent-utils/outputs/{hash}"))
+    );
+    assert_eq!(
+        fake.objects
+            .borrow()
+            .get(&(
+                "project-bucket".to_owned(),
+                format!("agent-utils/outputs/{hash}")
+            ))
+            .map(Vec::as_slice),
+        Some(b"evidence bytes".as_slice())
+    );
+    let json = serde_json::to_value(&receipt).unwrap();
+    assert_eq!(json["exported"][1]["destination"]["store"], "manifold");
+    assert_eq!(json["exported"][1]["assignment_id"], "a");
+    assert_eq!(json["exported"][1]["sha256"], hash);
+    assert_eq!(json["exported"][1]["bytes"], 14);
+    assert!(json["exported"][1].get("expires_at").is_some());
+
+    // A later operation without a client doesn't answer exported from
+    // the journal's memory of the bucket.
+    let again = f
+        .store
+        .export_outputs(
+            &manual("export-a2", coord(), 35),
+            &id("a"),
+            export_request(&slot, "lane-w1", 100),
+        )
+        .unwrap();
+    assert_eq!(again.status, ExportStatus::Partial, "{again:?}");
+    assert_eq!(refusal_names(&again), ["manifold-client-unavailable"]);
+
+    // Status reads it back through the client, and without one it says
+    // unreachable rather than absent.
+    let reading = f
+        .store
+        .export_status_with(&op("export-a"), Some(InjectedCold::Manifold(&fake)))
+        .unwrap();
+    assert_eq!(reading.status, ExportStatus::Exported, "{reading:?}");
+    let reading = f.store.export_status(&op("export-a")).unwrap();
+    assert_eq!(reading.status, ExportStatus::Partial, "{reading:?}");
+    assert_eq!(remaining_names(&reading), ["manifold-client-unavailable"]);
+    assert!(!reading.teardown_allowed);
+
+    // A prune without a client proves nothing about the bucket, so the
+    // evidence stays and keeps counting. The handoff still goes.
+    let prune = f
+        .store
+        .prune_outputs(&manual("prune-1", coord(), 200))
+        .unwrap();
+    assert_eq!(prune.pruned.len(), 1, "{prune:?}");
+    assert_eq!(prune.kept.len(), 1);
+    assert_eq!(prune.kept[0].name, "manifold-client-unavailable");
+    assert_eq!(fake.objects.borrow().len(), 1);
+    let prune = f
+        .store
+        .prune_outputs_with(
+            &manual("prune-2", coord(), 300),
+            Some(InjectedCold::Manifold(&fake)),
+        )
+        .unwrap();
+    assert_eq!(prune.pruned.len(), 1, "{prune:?}");
+    assert!(prune.kept.is_empty());
+    assert!(fake.objects.borrow().is_empty());
+}
+
+#[test]
+fn exported_only_a_coordinator_raises_a_lane_bound_and_history_keeps_it() {
+    let f = Fixture::new();
+    configure_outputs(&f, 20, 40, 10_000);
+    let dispatch = |name: &str, bytes: &[u8]| {
+        f.dispatch_with(name, |facts| {
+            facts.outputs = vec![declared("evidence", OutputKind::LargeEvidence, "e.bin")];
+        });
+        slot_with(&f, &format!("slot-{name}"), &[("e.bin", bytes)])
+    };
+    let export = |operation: &str, name: &str, slot: &Path, seconds: i64| {
+        f.store
+            .export_outputs(
+                &manual(operation, coord(), seconds),
+                &id(name),
+                export_request(slot, "lane-w1", 100_000),
+            )
+            .unwrap()
+    };
+    let raise = |operation: &str, who: Actor, name: &str, bound: u64, reason: &str, at_s: i64| {
+        f.store.raise_outputs_lane_bound(
+            &manual(operation, who, at_s),
+            &id(name),
+            OwnerRecordRef::parse("lane-w1").unwrap(),
+            bound,
+            reason,
+        )
+    };
+    let slot_a = dispatch("a", b"123456789012345678901");
+    let refused = export("export-a", "a", &slot_a, 30);
+    assert_eq!(
+        refusal_names(&refused),
+        ["outputs-lane-quota"],
+        "{refused:?}"
+    );
+    assert!(refused.refused[0].detail.contains("coordinator to raise"));
+
+    // Neither the holder's lane nor a stranger takes this door, and a
+    // raise that doesn't go up or gives no reason isn't one.
+    error_named(
+        raise("raise-w", worker(), "a", 30, "I need it", 31),
+        "not-the-coordinator",
+    );
+    error_named(
+        raise("raise-s", stranger(), "a", 30, "trust me", 31),
+        "not-the-coordinator",
+    );
+    error_named(
+        raise("raise-flat", coord(), "a", 20, "the same bound", 31),
+        "outputs-lane-bound-not-a-raise",
+    );
+    error_named(
+        raise("raise-blank", coord(), "a", 30, "  ", 31),
+        "needs a reason",
+    );
+    assert!(f
+        .store
+        .show(&id("a"))
+        .unwrap()
+        .output_lane_bound_raises
+        .is_empty());
+
+    let view = raise(
+        "raise-1",
+        coord(),
+        "a",
+        30,
+        "the gate evidence is the deliverable",
+        32,
+    )
+    .unwrap();
+    assert_eq!(view.output_lane_bound_raises.len(), 1);
+    let recorded = &view.output_lane_bound_raises[0];
+    assert_eq!(recorded.owner.as_str(), "lane-w1");
+    assert_eq!(recorded.previous_bound_bytes, 20);
+    assert_eq!(recorded.bound_bytes, 30);
+    assert_eq!(recorded.reason, "the gate evidence is the deliverable");
+    assert_eq!(recorded.raised_by.lane.to_string(), "coord");
+    assert!(view.history.contains(&recorded.event_id));
+    let events = f.store.events(Some(&id("a"))).unwrap();
+    let event = events
+        .iter()
+        .find(|e| e.event.name() == "output-lane-bound-raised")
+        .expect("the raise is history, not a config edit");
+    assert_eq!(event.event_id, recorded.event_id);
+    assert_eq!(event.op_id, op("raise-1"));
+    // A retry finds its own raise standing, and a smaller raise after
+    // it refuses rather than shrinking the bound by spelling.
+    let view = raise(
+        "raise-1",
+        coord(),
+        "a",
+        30,
+        "the gate evidence is the deliverable",
+        33,
+    )
+    .unwrap();
+    assert_eq!(view.output_lane_bound_raises.len(), 1);
+    error_named(
+        raise("raise-down", coord(), "a", 25, "actually less", 34),
+        "outputs-lane-bound-not-a-raise",
+    );
+
+    // The refused export now lands under its own operation, and the
+    // bound follows the owner to another assignment.
+    let receipt = export("export-a", "a", &slot_a, 40);
+    assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
+    let slot_b = dispatch("b", b"12345678");
+    let receipt = export("export-b", "b", &slot_b, 41);
+    assert_eq!(receipt.status, ExportStatus::Exported, "{receipt:?}");
+
+    // Raising the lane doesn't raise the harness.
+    raise("raise-2", coord(), "b", 100, "more evidence coming", 42).unwrap();
+    let slot_c = dispatch("c", b"123456789012");
+    let refused = export("export-c", "c", &slot_c, 43);
+    assert_eq!(
+        refusal_names(&refused),
+        ["outputs-aggregate-quota"],
+        "{refused:?}"
+    );
+    assert!(slot_c.join("e.bin").exists());
+
+    // The fold won't free room on a sealed hand-written raise that goes
+    // backwards, whatever the door would have said.
+    let base = f
+        .store
+        .events(Some(&id("a")))
+        .unwrap()
+        .into_iter()
+        .find(|e| e.event.name() == "output-lane-bound-raised")
+        .unwrap();
+    let mut hand = f.craft(&base, "raise-hand");
+    hand.event = EventKind::OutputLaneBoundRaised {
+        owner: OwnerRecordRef::parse("lane-w1").unwrap(),
+        previous_bound_bytes: 500,
+        bound_bytes: 400,
+        reason: "backwards".into(),
+        extra: Default::default(),
+    };
+    hand.seal().unwrap();
+    f.hand_write(&hand);
+    assert_eq!(
+        f.store
+            .show(&id("a"))
+            .unwrap()
+            .output_lane_bound_raises
+            .len(),
+        1
+    );
+    assert!(
+        conflict_names(&f).contains(&"output-lane-bound-raise-invalid".to_owned()),
+        "{:?}",
+        conflict_names(&f)
+    );
 }

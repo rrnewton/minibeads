@@ -2621,8 +2621,9 @@ fn export_and_export_status_run_through_the_real_binary() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     run(dir, None, &["init", "--prefix", "human"]);
-    let outputs = dir.join("outputs");
-    let cold = dir.join("cold");
+    // The tempdir stands in for the project harness.
+    let outputs = dir.join("ignored/experiments/outputs");
+    let cold = dir.join("ignored/experiments/outputs-cold");
     run(
         dir,
         None,
@@ -2700,8 +2701,16 @@ fn export_and_export_status_run_through_the_real_binary() {
         receipt.contains("a1: exported (teardown allowed)"),
         "{receipt}"
     );
-    assert!(receipt.contains("exported handoff"), "{receipt}");
-    assert!(receipt.contains("exported evidence"), "{receipt}");
+    assert!(receipt.contains("exported a1 handoff"), "{receipt}");
+    assert!(receipt.contains("exported a1 evidence"), "{receipt}");
+    assert!(
+        receipt.contains("sha256=") && receipt.contains("local-only:"),
+        "{receipt}"
+    );
+    assert!(
+        receipt.contains("stay local only") && receipt.contains("nothing was uploaded"),
+        "no bucket means the receipt says so: {receipt}"
+    );
     assert!(
         receipt.contains("deadline 2026-01-01T00:25:00"),
         "the attempt's own deadline: {receipt}"
@@ -2717,7 +2726,8 @@ fn export_and_export_status_run_through_the_real_binary() {
         reading.contains("a1: exported (teardown allowed)"),
         "{reading}"
     );
-    assert!(reading.contains("exported handoff"), "{reading}");
+    assert!(reading.contains("exported a1 handoff"), "{reading}");
+    assert!(reading.contains("stay local only"), "{reading}");
     assert!(
         !reading.contains("deadline"),
         "a reading isn't an attempt: {reading}"
@@ -2730,6 +2740,114 @@ fn export_and_export_status_run_through_the_real_binary() {
     assert_eq!(reading["status"], "exported");
     assert_eq!(reading["teardown_allowed"], true);
     assert!(reading.get("deadline").is_none(), "{reading}");
+    // Only the coordinator raises the lane's bound, and the raise shows
+    // in the assignment's history rather than in a config edit.
+    let refused = mb(
+        dir,
+        Some("w1"),
+        &[
+            "assignment",
+            "raise-outputs-lane-bound",
+            "a1",
+            "--op",
+            "raise-w",
+            "--at",
+            "2026-01-01T00:02:00Z",
+            "--owner-record",
+            "lane-w1",
+            "--bound-bytes",
+            "20000",
+            "--reason",
+            "I need it",
+        ],
+    );
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(
+        text(&refused).contains("not-the-coordinator"),
+        "{}",
+        text(&refused)
+    );
+    let raised = run(
+        dir,
+        Some("coord"),
+        &[
+            "assignment",
+            "raise-outputs-lane-bound",
+            "a1",
+            "--op",
+            "raise-1",
+            "--at",
+            "2026-01-01T00:03:00Z",
+            "--owner-record",
+            "lane-w1",
+            "--bound-bytes",
+            "20000",
+            "--reason",
+            "the evidence is the deliverable",
+        ],
+    );
+    assert!(
+        raised.contains("lane bound 10000 -> 20000 bytes"),
+        "{raised}"
+    );
+    let view = json(&mb(dir, None, &["--json", "assignment", "show", "a1"]));
+    assert_eq!(view["output_lane_bound_raises"][0]["bound_bytes"], 20000);
+    assert_eq!(
+        view["output_lane_bound_raises"][0]["previous_bound_bytes"],
+        10000
+    );
+    assert_eq!(view["output_lane_bound_raises"][0]["owner"], "lane-w1");
+
+    // Half a Manifold pair names the missing half, on a store of its own.
+    let temp2 = tempfile::tempdir().unwrap();
+    let dir2 = temp2.path();
+    run(dir2, None, &["init", "--prefix", "human"]);
+    let init = |cold: &[&str]| {
+        let mut args = vec![
+            "assignment",
+            "init",
+            "--partition",
+            "p1",
+            "--outputs-root",
+            "../ignored/experiments/outputs",
+            "--outputs-lane-quota-bytes",
+            "10000",
+            "--outputs-aggregate-quota-bytes",
+            "100000",
+            "--outputs-salvage-quota-bytes",
+            "10000",
+        ];
+        args.extend_from_slice(cold);
+        mb(dir2, None, &args)
+    };
+    let refused = init(&["--manifold-bucket", "project-bucket"]);
+    assert!(
+        text(&refused).contains("manifold-prefix-required"),
+        "{}",
+        text(&refused)
+    );
+    let refused = init(&["--manifold-prefix", "agent-utils/outputs"]);
+    assert!(
+        text(&refused).contains("manifold-bucket-required"),
+        "{}",
+        text(&refused)
+    );
+    let refused = init(&[]);
+    assert!(
+        text(&refused).contains("outputs-cold-not-configured"),
+        "{}",
+        text(&refused)
+    );
+    // A relative root resolves against the beads directory, so the
+    // leading .. is the checkout that holds the store.
+    let ok = init(&[
+        "--manifold-bucket",
+        "project-bucket",
+        "--manifold-prefix",
+        "agent-utils/outputs",
+    ]);
+    assert!(ok.status.success(), "{}", text(&ok));
+
     // An operation the channel never saw still answers, and exits 3.
     let missing = mb(dir, None, &["assignment", "export-status", "--op", "never"]);
     assert_eq!(missing.status.code(), Some(3), "{}", text(&missing));

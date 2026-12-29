@@ -49,9 +49,10 @@ pub use observations::{
 };
 pub use outputs::{
     DeclaredOutput, EmptyRescue, ExportDeadline, ExportOperation, ExportReceipt, ExportRequest,
-    ExportStatus, ExportStatusReport, ExportedOutput, KeptOutput, OutputCitation,
-    OutputDestination, OutputKind, OutputPruneReport, OutputRefusal, OutputsConfig, PrunedOutput,
-    RecordedExportOperation, RecordedOutput, RescueRequirement, DEFAULT_SMALL_TEXT_MAX_BYTES,
+    ExportStatus, ExportStatusReport, ExportedOutput, KeptOutput, ManifoldConfig, OutputCitation,
+    OutputDestination, OutputKind, OutputLaneBoundRaise, OutputPruneReport, OutputRefusal,
+    OutputsConfig, PrunedOutput, RecordedExportOperation, RecordedOutput, RescueRequirement,
+    DEFAULT_SMALL_TEXT_MAX_BYTES,
 };
 pub use redact::{RedactReport, RedactedEvent, RedactionChange};
 pub use store::{
@@ -727,8 +728,8 @@ pub struct Config {
     pub store_id: Option<String>,
     /// Where exported outputs live and what bounds them, if this store
     /// has said. Absent means the export door refuses by name, because
-    /// the output tree's home and its quotas are coordinator decisions
-    /// rather than defaults this code invents.
+    /// the quotas and the cold home are coordinator decisions rather
+    /// than defaults this code invents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outputs: Option<OutputsConfig>,
     #[serde(flatten)]
@@ -2187,6 +2188,22 @@ pub enum EventKind {
         #[serde(flatten)]
         extra: Map<String, Value>,
     },
+    /// A coordinator raising one lane's output bound, with the bound
+    /// that stood and the reason. A new kind rather than a config edit,
+    /// because the raise is history a lane and a later reader both need,
+    /// and an older binary that merely preserved it would go on refusing
+    /// exports the coordinator already freed. It isn't a growing record
+    /// either: exported bytes are facts, while a bound is authority, so
+    /// a raise written under a claim that didn't stand quarantines with
+    /// the other coordinator verbs.
+    OutputLaneBoundRaised {
+        owner: OwnerRecordRef,
+        previous_bound_bytes: u64,
+        bound_bytes: u64,
+        reason: String,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    },
 }
 
 impl EventKind {
@@ -2225,6 +2242,9 @@ impl EventKind {
                 check_portable_ref("exported output commit", output.commit.as_str())?;
                 check_portable_ref("exported output owner record", output.owner.as_str())
             }
+            Self::OutputLaneBoundRaised { owner, .. } => {
+                check_portable_ref("raised lane owner record", owner.as_str())
+            }
             _ => Ok(()),
         }
     }
@@ -2260,6 +2280,7 @@ impl EventKind {
             Self::OutputExported { .. } => "output-exported",
             Self::OutputPruned { .. } => "output-pruned",
             Self::OutputCited { .. } => "output-cited",
+            Self::OutputLaneBoundRaised { .. } => "output-lane-bound-raised",
         }
     }
 }

@@ -2,13 +2,22 @@
 //! slot before the slot dies (#3486, first slice).
 //!
 //! A dispatch declares its outputs by name, kind, and slot-relative path.
-//! The export door collects only those, writes coordination text and small
-//! text to a configured output tree keyed by assignment, sends large
-//! evidence through a cold-store interface (a local directory stands in
-//! until the coordinators pick a real backend), reads every object back
-//! before calling it exported, and records the provenance as typed history.
-//! Quotas bound the lane and the aggregate before any byte moves, and
-//! expired bytes keep counting until a prune proves they're gone.
+//! The export door collects only those. Coordination text goes to the
+//! project harness's output tree under `ignored/experiments/`, in a
+//! subdirectory for its assignment, while small tracked text belongs in
+//! `ai_docs` and this channel refuses to quietly become its home. Cold
+//! storage is Manifold under a project bucket and prefix the store has to
+//! name, since this code has no default for either and invents no
+//! credentials. Without a bucket, large evidence and rescue bundles stay
+//! local only under the same quotas and the receipt says so plainly. A
+//! configured bucket gets no such fallback: this slice ships the client
+//! interface and a fake for tests but no real client, so a cold object
+//! refuses as `manifold-client-unavailable` rather than landing locally
+//! under a Manifold name. Every object that does land reads back before
+//! it counts as exported, and the journal records its provenance. Quotas
+//! bound the lane and the aggregate before any byte moves, expired bytes
+//! keep counting until a prune proves they're gone, and only a declared
+//! coordinator may raise a lane's bound, in history.
 //!
 //! The receipt is the hook contract a teardown or remote adapter reads:
 //! exported, refused, or partial, with `teardown_allowed` true only for the
@@ -50,7 +59,12 @@ pub enum OutputKind {
     /// Handoffs, briefs, packets, claim files: live work a coordinator
     /// has to find by asking the record, never by remembering a path.
     CoordinationText,
-    /// Small text that's a deliverable rather than coordination.
+    /// Small tracked text that's a deliverable rather than coordination.
+    /// The variant stays so a journal written before the decision still
+    /// reads, but no dispatch may declare it now and the export door
+    /// refuses one it finds: that text belongs in `ai_docs`, committed
+    /// where a reader looks for it, and the output tree holds only the
+    /// coordination a coordinator has to find by asking the record.
     SmallText,
     /// Large or binary evidence. It goes to the cold store, and the
     /// journal keeps the local metadata that points at it.
@@ -92,7 +106,7 @@ impl std::str::FromStr for OutputKind {
             "large-evidence" => Ok(Self::LargeEvidence),
             "rescue-bundle" => Ok(Self::RescueBundle),
             _ => Err(invalid(format!(
-                "invalid output kind {value:?}; expected coordination-text (a handoff, brief, packet, or claim file), small-text, large-evidence, or rescue-bundle"
+                "invalid output kind {value:?}; expected coordination-text (a handoff, brief, packet, or claim file), large-evidence, or rescue-bundle; small tracked text belongs in ai_docs"
             ))),
         }
     }
@@ -127,24 +141,110 @@ impl DeclaredOutput {
     }
 }
 
+/// The Manifold home a project configured for its cold objects.
+///
+/// Both fields are required and neither has a default. A bucket this
+/// code guessed would upload a project's evidence into somebody else's
+/// namespace, and a prefix it guessed would scatter it where nobody
+/// budgeted for it, so the coordinators name the project bucket and the
+/// prefix under it or the store has no Manifold home at all. Missing
+/// fields read as empty here rather than failing the config's parse,
+/// because the refusal has to name which half is missing. Credentials
+/// don't live in this struct: a real client will bring its own, and this
+/// slice ships no real client.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ManifoldConfig {
+    #[serde(default)]
+    pub bucket: String,
+    /// A plain relative prefix inside the bucket, for example
+    /// `agent-utils/outputs`. Objects land under their hash beneath it,
+    /// which is what lets two lanes exporting the same evidence share one
+    /// object.
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl ManifoldConfig {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.bucket.trim().is_empty() {
+            return Err(conflict(
+                "manifold-bucket-required",
+                "a Manifold config needs the project bucket, and this code has no default bucket to fall back on; name the bucket the project owns, or leave Manifold out and name a local cold root instead",
+            ));
+        }
+        if self.prefix.trim().is_empty() {
+            return Err(conflict(
+                "manifold-prefix-required",
+                format!(
+                    "Manifold bucket {} needs a prefix for this project's cold objects, and this code has no default prefix; name one, for example agent-utils/outputs",
+                    self.bucket
+                ),
+            ));
+        }
+        if self.bucket != self.bucket.trim()
+            || self
+                .bucket
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\'))
+        {
+            return Err(conflict(
+                "manifold-bucket-invalid",
+                format!(
+                    "Manifold bucket {:?} carries spacing, a control character, or a slash, so it doesn't name one bucket; the prefix is where the path inside it goes",
+                    self.bucket
+                ),
+            ));
+        }
+        if let Some(problem) = lexical_path_problem("Manifold prefix", &self.prefix, false) {
+            return Err(conflict("manifold-prefix-invalid", problem));
+        }
+        Ok(())
+    }
+
+    /// The locator one hash lands at: bucket, then the key, which is the
+    /// configured prefix with the hash beneath it.
+    fn locator(&self, sha256: &str) -> String {
+        format!("{}/{}/{sha256}", self.bucket, self.prefix)
+    }
+}
+
 /// Where a store's exported outputs live and what bounds them.
 ///
-/// There's no default home and no default quota, on purpose: both are open
-/// coordinator decisions, so a store that exports has to have said where
-/// and how much. Relative roots resolve against the beads directory, the
-/// same way a scratch root does.
+/// The output tree lives in the project harness under
+/// `ignored/experiments/`, in a subdirectory of its own, and
+/// [`AssignmentStore::expect_outputs_safe`] refuses a tree anywhere
+/// else once the path resolves. There's still no default quota, because
+/// the aggregate a harness may hold is the coordinators' number, so a
+/// store that exports has to have said how much. Relative roots resolve
+/// against the beads directory, the same way a scratch root does.
+///
+/// Cold storage names exactly one home. `manifold` is the project bucket
+/// and prefix, while `cold_root` is the local directory large evidence
+/// stays in when no bucket is configured. Naming both would invite a
+/// quiet local fallback behind a Manifold receipt, and naming neither
+/// would leave large evidence with nowhere the store agreed to bound.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OutputsConfig {
-    /// The output tree, keyed by assignment inside.
+    /// The output tree under the harness's `ignored/experiments/`, keyed
+    /// by assignment inside.
     pub root: PathBuf,
-    /// The local directory standing in for cold storage.
-    pub cold_root: PathBuf,
-    /// Bytes one owner record (one lane) may hold, expired included.
+    /// The local directory cold objects stay in when no Manifold bucket
+    /// is configured. Absent when Manifold is the cold home.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold_root: Option<PathBuf>,
+    /// The project bucket and prefix, if this store configured Manifold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifold: Option<ManifoldConfig>,
+    /// Bytes one owner record (one lane) may hold, expired included. A
+    /// coordinator may raise a lane's bound above this, in history.
     pub lane_quota_bytes: u64,
     /// Bytes every lane together may hold, expired included. A cold
     /// object two lanes share counts once here, since the disk spent it
     /// once, and in full against each lane, since a lane's quota is its
-    /// entitlement rather than its share of a deduplication win.
+    /// entitlement rather than its share of a deduplication win. Raising
+    /// a lane doesn't raise this.
     pub aggregate_quota_bytes: u64,
     /// Rescue bundles together, under a bound of their own. Lane and
     /// aggregate evidence quotas don't see them.
@@ -155,11 +255,52 @@ pub struct OutputsConfig {
 }
 
 impl OutputsConfig {
+    /// How a receipt names the cold home without claiming an upload.
+    pub(crate) fn cold_label(&self) -> String {
+        match (&self.manifold, &self.cold_root) {
+            (Some(manifold), _) => {
+                format!(
+                    "Manifold bucket {} under {}",
+                    manifold.bucket, manifold.prefix
+                )
+            }
+            (None, Some(cold)) => format!("local cold root {} (local only)", cold.display()),
+            (None, None) => "no cold home".into(),
+        }
+    }
     pub(crate) fn validate(&self) -> Result<()> {
-        if self.root.as_os_str().is_empty() || self.cold_root.as_os_str().is_empty() {
+        if self.root.as_os_str().is_empty() {
             return Err(invalid(
-                "an outputs config needs both an output tree and a cold root; name directories of their own",
+                "an outputs config needs an output tree under the project harness's ignored/experiments/; name a subdirectory of its own there",
             ));
+        }
+        match (&self.cold_root, &self.manifold) {
+            (Some(cold), None) if cold.as_os_str().is_empty() => {
+                return Err(invalid(
+                    "a local cold root can't be empty; name the directory large evidence stays in when no Manifold bucket is configured",
+                ));
+            }
+            (Some(_), None) => {}
+            (None, Some(manifold)) => manifold.validate()?,
+            (Some(_), Some(manifold)) => {
+                // Judge the Manifold half first, so a config that names
+                // both homes and forgets its prefix hears about the
+                // prefix its coordinators have to supply either way.
+                manifold.validate()?;
+                return Err(conflict(
+                    "outputs-cold-ambiguous",
+                    format!(
+                        "this store names both a local cold root and Manifold bucket {} under {}, and cold objects need exactly one home; a bucket with a local directory beside it would invite a quiet local fallback, so keep the bucket and prefix or keep the local root and say the bytes stay local only",
+                        manifold.bucket, manifold.prefix
+                    ),
+                ));
+            }
+            (None, None) => {
+                return Err(conflict(
+                    "outputs-cold-not-configured",
+                    "this store names neither a Manifold bucket and prefix nor a local cold root, so large evidence has nowhere bounded to go; name the project bucket and prefix, or name a local cold root and the bytes will stay local only under quota",
+                ));
+            }
         }
         if self.lane_quota_bytes == 0
             || self.aggregate_quota_bytes == 0
@@ -175,13 +316,28 @@ impl OutputsConfig {
 }
 
 /// Where one exported object actually is. A tree locator is relative to
-/// the configured output root and a cold locator is the object's hash, so
-/// provenance carries no machine's home directory.
+/// the configured output root and a local locator is the object's hash,
+/// so provenance carries no machine's home directory. A Manifold locator
+/// is the bucket and then the key beneath it, since those are the facts
+/// a reader needs once the machine that exported the bytes is gone.
+///
+/// Local and Manifold are different variants on purpose. Bytes that
+/// stayed local because no bucket was configured mustn't read later as
+/// bytes a project can fetch from cold storage, and `cold` stays only
+/// for provenance written before the decision named the two homes apart;
+/// this code reads one of those from the local root and mints no new one.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "store", content = "locator", rename_all = "kebab-case")]
 pub enum OutputDestination {
     Tree(String),
+    /// A local cold object from before local and Manifold split.
     Cold(String),
+    /// A cold object no bucket was configured for. It stays in this
+    /// harness's local cold root, under quota, and nothing uploaded it.
+    LocalOnly(String),
+    /// `bucket/prefix/hash`, minted only from a configured bucket and
+    /// prefix and landed only through a Manifold client.
+    Manifold(String),
 }
 
 impl OutputDestination {
@@ -189,8 +345,34 @@ impl OutputDestination {
         match self {
             Self::Tree(locator) => format!("tree:{locator}"),
             Self::Cold(locator) => format!("cold:{locator}"),
+            Self::LocalOnly(locator) => format!("local-only:{locator}"),
+            Self::Manifold(locator) => format!("manifold:{locator}"),
         }
     }
+    fn is_cold(&self) -> bool {
+        !matches!(self, Self::Tree(_))
+    }
+}
+
+/// One coordinator's raise of a lane's output bound, as the fold recorded
+/// it. The raise rides on an assignment's history because that's the
+/// journal this store has, but it bounds the owner record rather than
+/// that one assignment: a lane's quota already counts its bytes across
+/// assignments, so a raise that stopped at one assignment would free
+/// room the next export couldn't use. There's no lowering verb here. A
+/// bound that could shrink under bytes already exported needs its own
+/// decision, and this slice doesn't invent one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OutputLaneBoundRaise {
+    pub event_id: EventId,
+    pub op_id: OpId,
+    pub raised_by: Actor,
+    pub recorded_at: Timestamp,
+    /// The lane whose bound moved, by the owner record its quota rides on.
+    pub owner: OwnerRecordRef,
+    pub previous_bound_bytes: u64,
+    pub bound_bytes: u64,
+    pub reason: String,
 }
 
 /// The provenance every export records: whose it is, what commit it
@@ -555,6 +737,12 @@ pub struct ExportReceipt {
     /// What happened to everything the assignment didn't declare, said
     /// out loud rather than left for the caller to assume.
     pub undeclared: String,
+    /// Where cold objects go for this store, said out loud on every
+    /// receipt. Without a bucket it says the bytes stay local only and
+    /// nothing was uploaded, because a destination label alone is too
+    /// easy to read as cold storage somewhere else. With a bucket this
+    /// mb can't reach, it names the refusal instead.
+    pub cold_storage: String,
 }
 
 /// What the channel holds under one operation, asked after the fact.
@@ -585,6 +773,9 @@ pub struct ExportStatusReport {
     pub remaining: Vec<OutputRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub empty_rescue: Option<EmptyRescue>,
+    /// The same plain sentence the receipt carries, so a reconciliation
+    /// reading can't sound more uploaded than the export was.
+    pub cold_storage: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -613,15 +804,124 @@ pub struct OutputPruneReport {
     pub kept: Vec<KeptOutput>,
 }
 
-/// Cold storage, as little of it as the export door needs: put an object
-/// under its hash, read it back, say whether it's there, and delete it.
-/// The real backend is an open coordinator decision, so this slice ships
-/// a local directory behind the same interface a fake uses in tests.
+/// Local cold storage, as little of it as the export door needs: put an
+/// object under its hash, read it back, say whether it's there, and
+/// delete it. The production form is one directory in the harness, and
+/// tests wrap it when they need an upload that lands half its bytes.
 pub(crate) trait ColdStore {
     fn put(&self, sha256: &str, bytes: &[u8]) -> Result<String>;
     fn get(&self, locator: &str) -> Result<Option<Vec<u8>>>;
     fn contains(&self, locator: &str) -> bool;
     fn delete(&self, locator: &str) -> Result<()>;
+}
+
+/// A real Manifold client, as little of it as the channel needs.
+///
+/// This slice ships no implementation that touches a network. A fake in
+/// the tests stands behind it so the export, status, and prune paths
+/// prove they address objects by the configured bucket and key and read
+/// them back, while the public doors pass no client at all and refuse
+/// cold objects by name. Whoever lands the real client brings its
+/// credentials and its reservation phase with it; nothing here guesses
+/// either, and a put mustn't overwrite an object that's already there,
+/// because the read-back is what judges a corrupt one.
+pub(crate) trait ManifoldClient {
+    fn put(&self, bucket: &str, key: &str, bytes: &[u8]) -> Result<()>;
+    fn get(&self, bucket: &str, key: &str) -> Result<Option<Vec<u8>>>;
+    fn contains(&self, bucket: &str, key: &str) -> bool;
+    fn delete(&self, bucket: &str, key: &str) -> Result<()>;
+}
+
+/// Which cold backend a caller injected, for tests only. The tag
+/// matters: a fake local store mustn't answer for Manifold objects, and
+/// a fake Manifold client mustn't make local bytes sound uploaded.
+/// Production constructs neither variant yet, which is the point: the
+/// public doors carry no client, so only tests inject one.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum InjectedCold<'a> {
+    Local(&'a dyn ColdStore),
+    Manifold(&'a dyn ManifoldClient),
+}
+
+/// The cold backends one call can actually reach. `manifold` stays
+/// absent in production until a real client exists, which is the whole
+/// reason a configured bucket refuses instead of pretending.
+struct ColdAccess<'a> {
+    local: Option<LocalColdStore>,
+    injected_local: Option<&'a dyn ColdStore>,
+    manifold: Option<&'a dyn ManifoldClient>,
+}
+
+impl<'a> ColdAccess<'a> {
+    fn new(
+        store: &AssignmentStore,
+        config: &OutputsConfig,
+        injected: Option<InjectedCold<'a>>,
+    ) -> Self {
+        let (injected_local, manifold) = match injected {
+            Some(InjectedCold::Local(cold)) => (Some(cold), None),
+            Some(InjectedCold::Manifold(client)) => (None, Some(client)),
+            None => (None, None),
+        };
+        Self {
+            local: config
+                .cold_root
+                .as_ref()
+                .map(|root| LocalColdStore::new(store.resolve_root(root))),
+            injected_local,
+            manifold,
+        }
+    }
+    fn local(&self) -> Option<&dyn ColdStore> {
+        self.injected_local
+            .or_else(|| self.local.as_ref().map(|cold| cold as &dyn ColdStore))
+    }
+    /// Why this call can't touch a destination at all, if it can't. The
+    /// name rides in the receipt or the prune report, so an unreachable
+    /// bucket never reads as missing bytes.
+    fn unavailable(&self, destination: &OutputDestination) -> Option<(String, String)> {
+        match destination {
+            OutputDestination::Manifold(locator) if self.manifold.is_none() => {
+                let home = manifold_parts(locator)
+                    .map(|(bucket, key)| format!("bucket {bucket} under {key}"))
+                    .unwrap_or_else(|| locator.clone());
+                Some((
+                    "manifold-client-unavailable".into(),
+                    format!(
+                        "Manifold {home} is configured, but this mb has no real Manifold client, so the channel won't land or judge cold bytes locally under a Manifold name, and nothing here proves them present or gone"
+                    ),
+                ))
+            }
+            OutputDestination::Cold(_) | OutputDestination::LocalOnly(_)
+                if self.local().is_none() =>
+            {
+                Some((
+                    "local-cold-not-configured".into(),
+                    format!(
+                        "{} names local cold bytes and this store configures no local cold root, so the channel can't read or delete what it can't find",
+                        destination.label()
+                    ),
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What a receipt says about cold storage for this store and this call.
+fn cold_storage_note(config: &OutputsConfig, client: bool) -> String {
+    match &config.manifold {
+        None => "no Manifold bucket is configured, so large evidence and rescue bundles stay local only under the configured quotas; nothing was uploaded".into(),
+        Some(manifold) if client => format!(
+            "cold objects go to Manifold bucket {} under prefix {}, by hash, and each one reads back before it counts as exported",
+            manifold.bucket, manifold.prefix
+        ),
+        Some(manifold) => format!(
+            "Manifold bucket {} under prefix {} is configured, but this mb has no real Manifold client, so cold objects refuse as manifold-client-unavailable rather than staying local under a Manifold name",
+            manifold.bucket, manifold.prefix
+        ),
+    }
 }
 
 /// A locator is a hash this code minted. Anything else is refused rather
@@ -632,6 +932,20 @@ fn cold_locator_ok(locator: &str) -> bool {
         && locator
             .chars()
             .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+}
+
+/// The bucket and key of a Manifold locator this code could have minted:
+/// one bucket segment, a plain prefix, and the object's hash last.
+/// Anything else out of a hand-edited journal doesn't reach a client.
+fn manifold_parts(locator: &str) -> Option<(&str, &str)> {
+    let (bucket, key) = locator.split_once('/')?;
+    let (prefix, hash) = key.rsplit_once('/')?;
+    let config = ManifoldConfig {
+        bucket: bucket.to_owned(),
+        prefix: prefix.to_owned(),
+        extra: Map::new(),
+    };
+    (config.validate().is_ok() && cold_locator_ok(hash)).then_some((bucket, key))
 }
 
 /// A tree locator is one this code minted: assignment, output, hash.
@@ -649,10 +963,13 @@ fn tree_locator_ok(locator: &str) -> bool {
 /// What a destination produces now, if it produces anything. The export
 /// door reads an object back this way before calling it exported, and a
 /// status reading asks the same question later, so the two can't
-/// disagree about what counts as held.
+/// disagree about what counts as held. An unreachable backend produces
+/// nothing here; callers ask [`ColdAccess::unavailable`] first when the
+/// difference between absent and unreachable matters, which is always
+/// when they name a refusal.
 fn destination_bytes(
     tree: &Path,
-    cold: &dyn ColdStore,
+    cold: &ColdAccess<'_>,
     destination: &OutputDestination,
 ) -> Option<Vec<u8>> {
     match destination {
@@ -660,7 +977,13 @@ fn destination_bytes(
             fs::read(tree.join(locator)).ok()
         }
         OutputDestination::Tree(_) => None,
-        OutputDestination::Cold(locator) => cold.get(locator).ok().flatten(),
+        OutputDestination::Cold(locator) | OutputDestination::LocalOnly(locator) => {
+            cold.local()?.get(locator).ok().flatten()
+        }
+        OutputDestination::Manifold(locator) => {
+            let (bucket, key) = manifold_parts(locator)?;
+            cold.manifold?.get(bucket, key).ok().flatten()
+        }
     }
 }
 
@@ -719,7 +1042,9 @@ impl ColdStore for LocalColdStore {
 /// two outputs sharing either one would make provenance ambiguous about
 /// which bytes left. A path inside a declared build tree is refused too:
 /// build output isn't exported, and declaring a file inside one shouldn't
-/// become the way around that.
+/// become the way around that. Small tracked text refuses here too,
+/// since `ai_docs` is its home and a declaration is exactly where the
+/// channel would quietly become that home instead.
 pub(crate) fn validate_declared(
     outputs: &[DeclaredOutput],
     build: Option<&BuildOutput>,
@@ -727,6 +1052,15 @@ pub(crate) fn validate_declared(
     let mut names = BTreeSet::new();
     let mut paths = BTreeSet::new();
     for output in outputs {
+        if output.kind == OutputKind::SmallText {
+            return Err(conflict(
+                "small-text-belongs-in-ai-docs",
+                format!(
+                    "output {} is small tracked text, and that belongs in ai_docs committed where a reader looks for it; the output tree holds coordination a coordinator finds by asking the record, so declare a handoff, brief, packet, or claim file as coordination-text and commit the rest",
+                    output.output_id
+                ),
+            ));
+        }
         if !names.insert(output.output_id.clone()) {
             return Err(invalid(format!(
                 "output {} is declared more than once, and one name has to mean one file",
@@ -756,6 +1090,19 @@ pub(crate) fn validate_declared(
     Ok(())
 }
 
+/// Whether a resolved root is a subdirectory of some harness's
+/// `ignored/experiments/`. The pair has to appear as whole components
+/// with something beneath it, so `ignored/experiments` itself and a
+/// directory that merely contains the words both refuse: sweeps already
+/// write there, and exported bytes need a directory of their own before
+/// the per-assignment subdirectories start.
+fn under_experiments(root: &Path) -> bool {
+    let parts: Vec<&std::ffi::OsStr> = root.components().map(|part| part.as_os_str()).collect();
+    parts
+        .windows(3)
+        .any(|window| window[0] == "ignored" && window[1] == "experiments" && !window[2].is_empty())
+}
+
 impl AssignmentStore {
     fn resolve_root(&self, root: &Path) -> PathBuf {
         if root.is_absolute() {
@@ -769,29 +1116,52 @@ impl AssignmentStore {
     /// compare after resolution, the way a scratch root does, and every
     /// bound has to agree.
     pub(super) fn same_outputs(&self, a: &OutputsConfig, b: &OutputsConfig) -> bool {
+        let cold = |config: &OutputsConfig| {
+            config
+                .cold_root
+                .as_ref()
+                .map(|root| resolved_path(&self.resolve_root(root)))
+        };
         resolved_path(&self.resolve_root(&a.root)) == resolved_path(&self.resolve_root(&b.root))
-            && resolved_path(&self.resolve_root(&a.cold_root))
-                == resolved_path(&self.resolve_root(&b.cold_root))
+            && cold(a) == cold(b)
+            && a.manifold.as_ref().map(|m| (&m.bucket, &m.prefix))
+                == b.manifold.as_ref().map(|m| (&m.bucket, &m.prefix))
             && a.lane_quota_bytes == b.lane_quota_bytes
             && a.aggregate_quota_bytes == b.aggregate_quota_bytes
             && a.salvage_quota_bytes == b.salvage_quota_bytes
             && a.small_text_max_bytes == b.small_text_max_bytes
     }
 
-    /// The output tree and the cold root may not overlap the store, the
-    /// scratch, or each other, in either direction and however they're
-    /// spelled. Coordination state lives outside every slot and outside
-    /// scratch, and a root inside the journal would let a prune delete
-    /// history.
+    /// The tree and any local cold root live under the project harness's
+    /// `ignored/experiments/`, each in a subdirectory of its own, and
+    /// they may not overlap the store, the scratch, or each other in
+    /// either direction and however they're spelled. Judging the
+    /// resolved path is what catches a link that spells the home right
+    /// and lands the bytes elsewhere. What this can't prove is that the
+    /// harness a coordinator named is this project's; minibeads doesn't
+    /// know where a harness ends, so the config is the coordinators'
+    /// statement and this check holds its shape. A root inside the
+    /// journal would let a prune delete history, whatever it spelled.
     pub(super) fn expect_outputs_safe(
         &self,
         outputs: &OutputsConfig,
         scratch_root: Option<&Path>,
     ) -> Result<()> {
-        let roots = [
-            ("outputs tree", self.resolve_root(&outputs.root)),
-            ("cold root", self.resolve_root(&outputs.cold_root)),
-        ];
+        let mut roots = vec![("outputs tree", self.resolve_root(&outputs.root))];
+        if let Some(cold) = &outputs.cold_root {
+            roots.push(("cold root", self.resolve_root(cold)));
+        }
+        for (what, root) in &roots {
+            if !under_experiments(&resolved_path(root)) {
+                return Err(conflict(
+                    "outputs-root-outside-experiments",
+                    format!(
+                        "{what} {} isn't a subdirectory of a project harness's ignored/experiments/, which is where exported bytes live so they stay untracked, budgeted, and findable per project; name one there, for example ignored/experiments/outputs, and commit small tracked text in ai_docs instead",
+                        root.display()
+                    ),
+                ));
+            }
+        }
         for (what, root) in &roots {
             if let Some(path) = self.scratch_overlap(root) {
                 return Err(conflict(
@@ -834,7 +1204,7 @@ impl AssignmentStore {
         let outputs = loaded.config.outputs.clone().ok_or_else(|| {
             conflict(
                 "outputs-not-configured",
-                "this store has no output tree, cold root, or quotas, so nothing can export yet; a coordinator names them with `mb assignment init --outputs-root DIR --cold-root DIR --outputs-lane-quota-bytes N --outputs-aggregate-quota-bytes N`, because where outputs live and how much they may hold aren't defaults this code invents",
+                "this store has no output tree, cold home, or quotas, so nothing can export yet; a coordinator names them with `mb assignment init --outputs-root ../ignored/experiments/outputs --outputs-lane-quota-bytes N --outputs-aggregate-quota-bytes N --outputs-salvage-quota-bytes N`, plus either the project Manifold bucket and prefix or a local --cold-root, because how much a harness may hold isn't a default this code invents",
             )
         })?;
         outputs.validate()?;
@@ -952,6 +1322,19 @@ fn prepare(
     declared: &DeclaredOutput,
     config: &OutputsConfig,
 ) -> std::result::Result<Prepared, OutputRefusal> {
+    if declared.kind == OutputKind::SmallText {
+        // Dispatch refuses this kind now, and a journal written before
+        // the decision gets the same answer at the door rather than a
+        // quiet copy into the tree.
+        return Err(refusal(
+            declared,
+            "small-text-belongs-in-ai-docs",
+            format!(
+                "{} is small tracked text, and that belongs in ai_docs committed where a reader looks for it; this channel holds coordination, large evidence, and rescues, so the slot stays until the text is committed and the declaration settled",
+                declared.path
+            ),
+        ));
+    }
     let candidate = slot.join(&declared.path);
     let meta = fs::symlink_metadata(&candidate).map_err(|_| {
         refusal(
@@ -1042,9 +1425,13 @@ fn prepare(
     }
     let sha256 = sha256_hex(&bytes);
     let destination = match declared.kind {
-        OutputKind::LargeEvidence | OutputKind::RescueBundle => {
-            OutputDestination::Cold(sha256.clone())
-        }
+        OutputKind::LargeEvidence | OutputKind::RescueBundle => match &config.manifold {
+            Some(manifold) => OutputDestination::Manifold(manifold.locator(&sha256)),
+            // No bucket, no upload, and the variant says so. The quotas
+            // judged below are the same ones a Manifold object would
+            // have faced, since local only isn't a way around a bound.
+            None => OutputDestination::LocalOnly(sha256.clone()),
+        },
         // Keyed by assignment, then output, then hash: a coordinator finds
         // the current packet by asking the record, and a newer version of
         // the same handoff doesn't overwrite the one a review cited.
@@ -1058,7 +1445,89 @@ fn prepare(
     })
 }
 
+/// One lane's bound as the journal has it: the configured quota, or the
+/// largest raise a coordinator recorded for that owner record on any
+/// assignment. The largest rather than the latest is what lets two
+/// machines raise one lane without the fold picking a winner by clock,
+/// and it's also why this slice has no lowering verb to argue with.
+fn lane_bound(
+    loaded: &super::store::Loaded,
+    config: &OutputsConfig,
+    owner: &OwnerRecordRef,
+) -> u64 {
+    loaded
+        .folded
+        .assignments
+        .values()
+        .flat_map(|view| view.output_lane_bound_raises.iter())
+        .filter(|raise| &raise.owner == owner)
+        .map(|raise| raise.bound_bytes)
+        .max()
+        .unwrap_or(0)
+        .max(config.lane_quota_bytes)
+}
+
 impl AssignmentStore {
+    /// Raise one lane's output bound, as a declared coordinator and with
+    /// a reason.
+    ///
+    /// The holder never takes this door, since a lane that could raise
+    /// its own bound would have none. The raise lands in this
+    /// assignment's history as `output-lane-bound-raised`, naming the
+    /// owner record, the bound that stood, the bound that stands now,
+    /// and why, while the bound itself follows the owner across
+    /// assignments the way its bytes already do. It only goes up: a
+    /// value at or under the bound in force refuses as
+    /// `outputs-lane-bound-not-a-raise`, and the aggregate and salvage
+    /// quotas don't move at all, so a lane with more room can still meet
+    /// the harness's own ceiling. Finished work may take a raise,
+    /// because salvage after a finish is exactly when a coordinator may
+    /// need the room.
+    pub fn raise_outputs_lane_bound(
+        &self,
+        m: &Mutation,
+        id: &AssignmentId,
+        owner: OwnerRecordRef,
+        bound_bytes: u64,
+        reason: &str,
+    ) -> Result<AssignmentView> {
+        if reason.trim().is_empty() {
+            return Err(invalid(
+                "raising a lane's output bound needs a reason: the lane reads it beside the quota refusal that sent it here, and a later reader reads it to learn why the harness spent the room",
+            ));
+        }
+        let _lock = self.lock()?;
+        let fingerprint = fp(
+            "raise-outputs-lane-bound",
+            m,
+            id,
+            json!({
+                "owner": owner.as_str(),
+                "bound_bytes": bound_bytes,
+                "reason": reason,
+            }),
+        );
+        self.simple(m, id, fingerprint, Authority::Coordinator, |loaded, _view| {
+            let config = self.outputs_config(loaded)?;
+            let current = lane_bound(loaded, &config, &owner);
+            if bound_bytes <= current {
+                return Err(conflict(
+                    "outputs-lane-bound-not-a-raise",
+                    format!(
+                        "owner {owner} already holds a {current} byte lane bound, so {bound_bytes} bytes doesn't raise it; this door only goes up, and a bound that should shrink needs its own decision rather than a raise spelled backwards"
+                    ),
+                ));
+            }
+            Ok(Some(EventKind::OutputLaneBoundRaised {
+                owner,
+                previous_bound_bytes: current,
+                bound_bytes,
+                reason: reason.to_owned(),
+                extra: Default::default(),
+            }))
+        })
+    }
+
     /// Export every output this assignment declared, and nothing else.
     ///
     /// The holder may export its own work and a coordinator may export
@@ -1089,7 +1558,10 @@ impl AssignmentStore {
     /// couldn't race another export any less than a claim could. A real
     /// cold backend will want a reservation phase so a slow upload doesn't
     /// hold every claim; the local directory in this slice doesn't need
-    /// one, and the interface doesn't pretend otherwise.
+    /// one, and the interface doesn't pretend otherwise. This public
+    /// door carries no Manifold client, because none exists yet, so a
+    /// store that configured a bucket gets `manifold-client-unavailable`
+    /// for its cold objects while its coordination text still lands.
     pub fn export_outputs(
         &self,
         m: &Mutation,
@@ -1169,7 +1641,7 @@ impl AssignmentStore {
         m: &Mutation,
         id: &AssignmentId,
         request: ExportRequest,
-        cold: Option<&dyn ColdStore>,
+        cold: Option<InjectedCold<'_>>,
     ) -> Result<ExportReceipt> {
         let _lock = self.lock()?;
         let mut loaded = self.load_mutable()?;
@@ -1195,6 +1667,8 @@ impl AssignmentStore {
         Self::expect_uncontested(&view)?;
         Self::authorize(&loaded, &view, m, Authority::HolderOrCoordinator)?;
         let undeclared = "anything the assignment didn't declare stays in the slot and dies with it; this export copied only the declared outputs".to_owned();
+        let cold = ColdAccess::new(self, &config, cold);
+        let cold_storage = cold_storage_note(&config, cold.manifold.is_some());
         let receipt = |exported: Vec<ExportedOutput>,
                        refused: Vec<OutputRefusal>,
                        empty_rescue: Option<EmptyRescue>| {
@@ -1209,6 +1683,7 @@ impl AssignmentStore {
                 empty_rescue,
                 deadline,
                 undeclared: undeclared.clone(),
+                cold_storage: cold_storage.clone(),
             }
         };
         // The frame first, before a byte is collected and before any
@@ -1478,6 +1953,7 @@ impl AssignmentStore {
                 return Ok(receipt(exported, refused, empty_rescue));
             }
         };
+        let tree = self.resolve_root(&config.root);
         let mut prepared = Vec::new();
         let mut refused = already_pruned;
         let mut deduped: Vec<(DeclaredOutput, ExportedOutput)> = Vec::new();
@@ -1486,7 +1962,8 @@ impl AssignmentStore {
             match prepare(id, &slot, declared, &config) {
                 Ok(item) => {
                     // The same bytes already exported for this assignment
-                    // under another operation are already true, and
+                    // under another operation are already true while the
+                    // destination still produces their hash, and
                     // extending an expiry isn't a verb this slice has.
                     // The operation still gets its own event below, since
                     // a status reading has to know this operation holds
@@ -1498,11 +1975,20 @@ impl AssignmentStore {
                             && recorded.output.output_id == item.declared.output_id
                             && recorded.output.destination == item.destination
                     }) {
-                        Some(recorded) => {
+                        // A journal record whose destination doesn't
+                        // read back, a bucket this mb has no client for
+                        // included, goes through landing again instead
+                        // of answering exported from memory. Landing
+                        // rewrites what's missing locally and refuses
+                        // an unreachable bucket by name.
+                        Some(recorded)
+                            if destination_bytes(&tree, &cold, &item.destination)
+                                .is_some_and(|bytes| sha256_hex(&bytes) == item.sha256) =>
+                        {
                             deduped.push((item.declared.clone(), recorded.output.clone()));
                             exported.push(recorded.output.clone());
                         }
-                        None => prepared.push(item),
+                        _ => prepared.push(item),
                     }
                 }
                 Err(problem)
@@ -1602,13 +2088,17 @@ impl AssignmentStore {
             accounting.aggregate() + Accounting::added(&accounting.objects, &objects(&rest));
         let salvage_after = accounting.salvage.values().copied().sum::<u64>()
             + Accounting::added(&accounting.salvage, &objects(&rescue));
+        // The lane's bound is the configured quota or the largest raise
+        // a coordinator recorded for it, whichever stands higher. The
+        // aggregate below doesn't move with a raise.
+        let bound = lane_bound(&loaded, &config, &request.owner);
         let mut landing = Vec::new();
-        if lane_after > config.lane_quota_bytes || aggregate_after > config.aggregate_quota_bytes {
-            let (name, detail) = if lane_after > config.lane_quota_bytes {
+        if lane_after > bound || aggregate_after > config.aggregate_quota_bytes {
+            let (name, detail) = if lane_after > bound {
                 (
                     "outputs-lane-quota",
                     format!(
-                        "owner {} would hold {lane_after} bytes, over its {} byte lane quota (aggregate {aggregate_after} of {}); expired bytes count until a prune proves them gone, so shrink the evidence, let older items expire and prune them, or ask a coordinator about the bound",
+                        "owner {} would hold {lane_after} bytes, over its {bound} byte lane bound (configured {}, aggregate {aggregate_after} of {}); expired bytes count until a prune proves them gone, so shrink the evidence, let older items expire and prune them, or ask a coordinator to raise the lane's bound in history",
                         request.owner, config.lane_quota_bytes, config.aggregate_quota_bytes
                     ),
                 )
@@ -1616,8 +2106,8 @@ impl AssignmentStore {
                 (
                     "outputs-aggregate-quota",
                     format!(
-                        "every lane together would hold {aggregate_after} bytes, over the {} byte aggregate quota (this lane {lane_after} of {}); expired bytes count until a prune proves them gone, so the slot stays until a prune frees room or a coordinator changes the bound",
-                        config.aggregate_quota_bytes, config.lane_quota_bytes
+                        "every lane together would hold {aggregate_after} bytes, over the {} byte aggregate quota (this lane {lane_after} of {bound}); expired bytes count until a prune proves them gone, and raising a lane doesn't raise the harness, so the slot stays until a prune frees room",
+                        config.aggregate_quota_bytes
                     ),
                 )
             };
@@ -1643,11 +2133,8 @@ impl AssignmentStore {
             landing.extend(rescue);
         }
         let prepared = landing;
-        let local = LocalColdStore::new(self.resolve_root(&config.cold_root));
-        let cold: &dyn ColdStore = cold.unwrap_or(&local);
-        let tree = self.resolve_root(&config.root);
         for item in prepared {
-            match self.land(&tree, cold, &item) {
+            match self.land(&tree, &cold, &item) {
                 Ok(()) => {
                     let output = ExportedOutput {
                         assignment_id: id.clone(),
@@ -1709,9 +2196,15 @@ impl AssignmentStore {
     fn land(
         &self,
         tree: &Path,
-        cold: &dyn ColdStore,
+        cold: &ColdAccess<'_>,
         item: &Prepared,
     ) -> std::result::Result<(), OutputRefusal> {
+        // An unreachable backend refuses before anything moves, by its
+        // own name. Coordination text in the same export still lands,
+        // because a bucket this mb can't reach shouldn't lose a handoff.
+        if let Some((name, detail)) = cold.unavailable(&item.destination) {
+            return Err(refusal(&item.declared, &name, detail));
+        }
         let read_back = match &item.destination {
             OutputDestination::Tree(locator) => {
                 let path = tree.join(locator);
@@ -1729,17 +2222,38 @@ impl AssignmentStore {
                 }
                 destination_bytes(tree, cold, &item.destination)
             }
-            OutputDestination::Cold(locator) => {
-                cold.put(locator, &item.bytes).map_err(|error| {
-                    refusal(
-                        &item.declared,
-                        "cold-store-refused",
-                        format!(
-                            "the cold store didn't take {} ({error}), so the local copy stays and a retry under the same operation attempts it again",
-                            item.declared.path
-                        ),
-                    )
-                })?;
+            OutputDestination::Cold(locator) | OutputDestination::LocalOnly(locator) => {
+                cold.local()
+                    .expect("unavailable local cold refused above")
+                    .put(locator, &item.bytes)
+                    .map_err(|error| {
+                        refusal(
+                            &item.declared,
+                            "cold-store-refused",
+                            format!(
+                                "the local cold root didn't take {} ({error}), so the slot keeps its copy and a retry under the same operation attempts it again",
+                                item.declared.path
+                            ),
+                        )
+                    })?;
+                destination_bytes(tree, cold, &item.destination)
+            }
+            OutputDestination::Manifold(locator) => {
+                let (bucket, key) = manifold_parts(locator)
+                    .expect("the door minted this locator from a validated config");
+                cold.manifold
+                    .expect("an unavailable Manifold client refused above")
+                    .put(bucket, key, &item.bytes)
+                    .map_err(|error| {
+                        refusal(
+                            &item.declared,
+                            "cold-store-refused",
+                            format!(
+                                "Manifold bucket {bucket} didn't take {} under {key} ({error}), so the slot keeps its copy and a retry under the same operation attempts it again",
+                                item.declared.path
+                            ),
+                        )
+                    })?;
                 destination_bytes(tree, cold, &item.destination)
             }
         };
@@ -1790,7 +2304,7 @@ impl AssignmentStore {
     pub(crate) fn export_status_with(
         &self,
         operation_id: &OpId,
-        cold: Option<&dyn ColdStore>,
+        cold: Option<InjectedCold<'_>>,
     ) -> Result<ExportStatusReport> {
         let _lock = self.lock()?;
         let loaded = self.load()?;
@@ -1799,6 +2313,8 @@ impl AssignmentStore {
         // could be the frame, an object, or the proof itself.
         Self::expect_readable_journal(&loaded)?;
         let config = self.outputs_config(&loaded)?;
+        let cold = ColdAccess::new(self, &config, cold);
+        let cold_storage = cold_storage_note(&config, cold.manifold.is_some());
         let report = |assignment_id: Option<AssignmentId>,
                       exported: Vec<ExportedOutput>,
                       remaining: Vec<OutputRefusal>,
@@ -1812,6 +2328,7 @@ impl AssignmentStore {
                 exported,
                 remaining,
                 empty_rescue,
+                cold_storage: cold_storage.clone(),
             }
         };
         // This operation's landed objects, by the event that links each
@@ -1873,8 +2390,6 @@ impl AssignmentStore {
                 )
             }
         };
-        let local = LocalColdStore::new(self.resolve_root(&config.cold_root));
-        let cold: &dyn ColdStore = cold.unwrap_or(&local);
         let tree = self.resolve_root(&config.root);
         let mut exported = Vec::new();
         let mut remaining = Vec::new();
@@ -1929,7 +2444,17 @@ impl AssignmentStore {
                         declared.output_id
                     ),
                 )),
-                Some(_) => match destination_bytes(&tree, cold, &output.destination) {
+                // Unreachable isn't absent. A bucket this mb has no
+                // client for can't produce the hash, and calling that
+                // not-held would send a coordinator looking for bytes
+                // that may be exactly where the journal says.
+                Some(_) if cold.unavailable(&output.destination).is_some() => {
+                    let (name, detail) = cold
+                        .unavailable(&output.destination)
+                        .expect("the guard found it");
+                    remaining.push(refusal(declared, &name, detail))
+                }
+                Some(_) => match destination_bytes(&tree, &cold, &output.destination) {
                     Some(bytes) if sha256_hex(&bytes) == output.sha256 => {
                         exported.push(output.clone())
                     }
@@ -2053,11 +2578,12 @@ impl AssignmentStore {
     pub(crate) fn prune_outputs_with(
         &self,
         m: &Mutation,
-        cold: Option<&dyn ColdStore>,
+        cold: Option<InjectedCold<'_>>,
     ) -> Result<OutputPruneReport> {
         let _lock = self.lock()?;
         let loaded = self.load_mutable()?;
         let config = self.outputs_config(&loaded)?;
+        let cold = ColdAccess::new(self, &config, cold);
         if !Self::is_coordinator(&loaded.config, &m.actor) {
             return Err(conflict(
                 "not-the-coordinator",
@@ -2158,7 +2684,7 @@ impl AssignmentStore {
         let shared: BTreeSet<OutputDestination> = present
             .iter()
             .filter(|output| {
-                matches!(output.destination, OutputDestination::Cold(_))
+                output.destination.is_cold()
                     && eligible_destinations.contains(&output.destination)
                     && !eligible.contains(output)
             })
@@ -2181,21 +2707,19 @@ impl AssignmentStore {
                 true
             }
         });
-        let local = LocalColdStore::new(self.resolve_root(&config.cold_root));
-        let cold: &dyn ColdStore = cold.unwrap_or(&local);
         let tree = self.resolve_root(&config.root);
-        let mut gone: BTreeMap<OutputDestination, std::result::Result<(), String>> =
+        let mut gone: BTreeMap<OutputDestination, std::result::Result<(), (String, String)>> =
             BTreeMap::new();
         for output in eligible {
             let outcome = gone
                 .entry(output.destination.clone())
-                .or_insert_with(|| delete_object(&tree, cold, &output.destination))
+                .or_insert_with(|| delete_object(&tree, &cold, &output.destination))
                 .clone();
-            if let Err(detail) = outcome {
+            if let Err((name, detail)) = outcome {
                 kept.push(KeptOutput {
                     assignment_id: output.assignment_id.clone(),
                     output_id: output.output_id.clone(),
-                    name: "output-still-present".into(),
+                    name,
                     detail,
                 });
                 continue;
@@ -2261,49 +2785,80 @@ impl AssignmentStore {
 
 /// Delete one object and prove it absent. Already absent is gone, which
 /// is how a delete that outran its journal write recovers on the next run.
+/// An unreachable backend keeps the item under its own name, because a
+/// prune that couldn't ask Manifold anything hasn't proved a byte gone
+/// and the quota has to keep counting it.
 fn delete_object(
     tree: &Path,
-    cold: &dyn ColdStore,
+    cold: &ColdAccess<'_>,
     destination: &OutputDestination,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<(), (String, String)> {
+    let still = |detail: String| ("output-still-present".to_owned(), detail);
+    if let Some(unavailable) = cold.unavailable(destination) {
+        return Err(unavailable);
+    }
     match destination {
         OutputDestination::Tree(locator) => {
             if !tree_locator_ok(locator) {
-                return Err(format!(
+                return Err(still(format!(
                     "tree locator {locator:?} isn't assignment/output/hash, so a prune won't join it onto the output root"
-                ));
+                )));
             }
             let path = tree.join(locator);
             match fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
-                    return Err(format!(
+                    return Err(still(format!(
                         "{} couldn't be deleted ({error}), so its bytes keep counting",
                         destination.label()
-                    ))
+                    )))
                 }
             }
             if path.exists() {
-                return Err(format!(
+                return Err(still(format!(
                     "{} is still present after its delete, so its bytes keep counting",
                     destination.label()
-                ));
+                )));
             }
             Ok(())
         }
-        OutputDestination::Cold(locator) => {
-            cold.delete(locator).map_err(|error| {
-                format!(
+        OutputDestination::Cold(locator) | OutputDestination::LocalOnly(locator) => {
+            let local = cold.local().expect("unavailable local cold kept above");
+            local.delete(locator).map_err(|error| {
+                still(format!(
                     "{} couldn't be deleted ({error}), so its bytes keep counting",
                     destination.label()
-                )
+                ))
             })?;
-            if cold.contains(locator) {
-                return Err(format!(
+            if local.contains(locator) {
+                return Err(still(format!(
                     "{} is still present after its delete, so its bytes keep counting",
                     destination.label()
-                ));
+                )));
+            }
+            Ok(())
+        }
+        OutputDestination::Manifold(locator) => {
+            let Some((bucket, key)) = manifold_parts(locator) else {
+                return Err(still(format!(
+                    "Manifold locator {locator:?} isn't bucket/prefix/hash, so a prune won't hand it to a client"
+                )));
+            };
+            let client = cold
+                .manifold
+                .expect("an unavailable Manifold client kept above");
+            client.delete(bucket, key).map_err(|error| {
+                still(format!(
+                    "{} couldn't be deleted ({error}), so its bytes keep counting",
+                    destination.label()
+                ))
+            })?;
+            if client.contains(bucket, key) {
+                return Err(still(format!(
+                    "{} is still present after its delete, so its bytes keep counting",
+                    destination.label()
+                )));
             }
             Ok(())
         }

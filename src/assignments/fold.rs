@@ -319,6 +319,12 @@ pub struct AssignmentView {
     /// item's expiry waits while a citing record like this one is live.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub output_citations: Vec<OutputCitation>,
+    /// Raises of a lane's output bound a coordinator recorded on this
+    /// assignment, oldest first. The bound follows the owner record
+    /// across assignments, so the export door reads these from every
+    /// view rather than only its own. Skipped while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_lane_bound_raises: Vec<OutputLaneBoundRaise>,
     pub history: Vec<EventId>,
     pub created_at: Timestamp,
     pub created_by: Actor,
@@ -1898,6 +1904,7 @@ fn apply(
             exported_outputs: Vec::new(),
             export_operations: Vec::new(),
             output_citations: Vec::new(),
+            output_lane_bound_raises: Vec::new(),
             history: vec![event.event_id.clone()],
             created_at: event.recorded_at,
             created_by: event.actor.clone(),
@@ -2707,6 +2714,42 @@ fn apply_growing(
             reason,
             ..
         } => apply_amendment(view, conflicts, event, added, removed, reason),
+        EventKind::OutputLaneBoundRaised {
+            owner,
+            previous_bound_bytes,
+            bound_bytes,
+            reason,
+            ..
+        } => {
+            // The fold can't check that the actor is a declared
+            // coordinator, because it doesn't see the config; that limit
+            // is the one amendments and merge resolutions carry, and the
+            // door checks the lane. What it can check is the shape, so a
+            // sealed hand-written event that lowers a bound or gives no
+            // reason frees no room here.
+            if reason.trim().is_empty()
+                || *previous_bound_bytes == 0
+                || bound_bytes <= previous_bound_bytes
+            {
+                conflicts.push(
+                    Conflict::new("output-lane-bound-raise-invalid", ConflictCategory::Illegal, format!("{} carries a lane bound raise for {owner} from {previous_bound_bytes} to {bound_bytes} bytes without a reason or without going up, so the fold won't free room on it", view.assignment_id))
+                        .on(event)
+                        .held_by(event.actor.label()),
+                );
+                return false;
+            }
+            view.output_lane_bound_raises.push(OutputLaneBoundRaise {
+                event_id: event.event_id.clone(),
+                op_id: event.op_id.clone(),
+                raised_by: event.actor.clone(),
+                recorded_at: event.recorded_at,
+                owner: owner.clone(),
+                previous_bound_bytes: *previous_bound_bytes,
+                bound_bytes: *bound_bytes,
+                reason: reason.clone(),
+            });
+            true
+        }
         EventKind::Recycled {
             removed,
             build_output_removed,
